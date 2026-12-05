@@ -12,13 +12,13 @@ Drag-and-drop install, quality-of-life plugin for **Enslaved: Odyssey to the Wes
   (1680x720, 2560x1080, 3440x1440, 3840x1600).
 - **Borderless window.** A monitor-sized window while the render resolution changes
   independently.
-- **Ultrawide (21:9).** Pre-rendered cutscenes stay pillarboxed.
+- **Ultrawide (21:9).** renders the world with a Hor+ field of view
 - **HUD scaling.** Health/shield bars and glyphs, Trip's Status and the locator ring keep their
   proportion at 720p/1080p/1440p/4K, with an optional gameplay HUD hide toggle.
 - **Text and subtitles.** Frontend, EXTRAS and HUD text stay legible at high resolution. Subtitles
   are larger, exactly centred, and can use the game's original font or Eurostile.
-- **Frame cap and Chapter 13 softlock guard.**
-- **Startup logo skip.**
+- **Frame cap and Chapter 13 softlock guard.** Caps the frame rate only around the Chapter 13 where Pigsy can stall above 60 FPS.
+- **Startup logo skip.** Skips the startup logo movies.
 - **Optional debug menu.** Set `DebugMenu=1` in `EnslavedEnhanced.ini`.
 
 ## Screenshots
@@ -82,3 +82,7 @@ The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the previous 
 - **FrankenSama** - project and tuning.
 - **Dear ImGui 1.93.1** - MIT; bundled with its licence; see `THIRD-PARTY-NOTICES.md`.
 - Everything else is original work, MIT licensed; see `LICENSE`.
+
+## Disclaimer
+
+**AI disclosure**. All source, including the hooks, scaling math and install scripts, was generated from my directions. My role was to set the goals, supply reference captures and targets, test every change in the game on real hardware and reject what didn't work, tune values by eye against reference images, and to have the final say.
