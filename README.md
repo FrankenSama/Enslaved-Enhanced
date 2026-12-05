@@ -78,4 +78,4 @@ The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the previous 
 
 ## Disclaimer
 
-**AI disclosure**. All source, including the hooks, scaling math and install scripts, was generated from my directions. My role was to set the goals, supply reference captures and targets, test every change in the game on real hardware and reject what didn't work, tune values by eye against reference images, and to have the final say.
+**AI disclosure**. Most source, including the hooks, scaling math and install scripts, was generated from my directions. My role was to set the goals, supply reference captures and targets, test every change in the game on real hardware and reject what didn't work, tune values by eye against reference images, and to have the final say.
