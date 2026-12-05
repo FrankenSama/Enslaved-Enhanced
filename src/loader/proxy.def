@@ -1,0 +1,20 @@
+; ---------------------------------------------------------------------------
+; Enslaved Enhanced - proxy export table
+; ---------------------------------------------------------------------------
+; Enslaved.exe imports one function from dinput8.dll, by name:
+;
+;     DirectInput8Create
+;
+; The game is 32-bit, so the compiler emits the stdcall-decorated symbol
+; _DirectInput8Create@20 (five 4-byte arguments, 20 bytes). This file maps the
+; undecorated name the game asks for onto that symbol.
+;
+; If a future game build ever imports another function from dinput8.dll, the
+; import table in BINARY_NOTES.md must be re-checked and the export added
+; here - a missing export makes the game fail to start, which is exactly what
+; we are trying to prevent.
+; ---------------------------------------------------------------------------
+LIBRARY dinput8
+
+EXPORTS
+    DirectInput8Create=_DirectInput8Create@20

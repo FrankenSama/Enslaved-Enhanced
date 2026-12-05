@@ -1,0 +1,36 @@
+# Build output (Stage 3 onward). Anchored to the repo root so the
+# src/features/release/ plugin sources are not caught by `release/`.
+/build/
+/release/
+/out/
+/bin/
+/obj/
+*.obj
+*.pdb
+*.exp
+*.lib
+*.ilk
+*.res
+
+# Logs and captures — never committed, they are machine-specific
+*.log
+*.db
+
+# OS and editor noise
+Thumbs.db
+desktop.ini
+.DS_Store
+__pycache__/
+*.pyc
+
+# Extracted console game data - read for reference only, never committed or shipped.
+ps3_files/
+
+# Game-derived reference data - kept locally, never committed or shipped.
+# Screenshots, captures and extracted assets stay on disk for reference only.
+research/
+
+# Internal development notes and reverse-engineering helpers: kept local, not
+# part of the public source release.
+/docs/
+/tools/
