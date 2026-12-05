@@ -4,22 +4,17 @@ Drag-and-drop install, quality-of-life plugin for **Enslaved: Odyssey to the Wes
 
 ## What it does
 
-- **Resolution ownership.** The render size is set by `display.ini` / the F10 Display tab, not by
-  the game's own RESOLUTION row, which is intentionally inert. Borderless rendering above the
-  monitor's maximum resolution is supported.
-- **Automatic resolution.** On first boot the patch reads the primary monitor's current 16:9 or
-  21:9 mode and picks the matching preset: 720p, 1080p, 1440p or 4K, plus the 21:9 row
-  (1680x720, 2560x1080, 3440x1440, 3840x1600).
-- **Borderless window.** A monitor-sized window while the render resolution changes
-  independently.
-- **Ultrawide (21:9).** renders the world with a Hor+ field of view
-- **HUD scaling.** Health/shield bars and glyphs, Trip's Status and the locator ring keep their
-  proportion at 720p/1080p/1440p/4K, with an optional gameplay HUD hide toggle.
-- **Text and subtitles.** Frontend, EXTRAS and HUD text stay legible at high resolution. Subtitles
-  are larger, exactly centred, and can use the game's original font or Eurostile.
-- **Frame cap and Chapter 13 softlock guard.** Caps the frame rate only around the Chapter 13 where Pigsy can stall above 60 FPS.
-- **Startup logo skip.** Skips the startup logo movies.
-- **Optional debug menu.** Set `DebugMenu=1` in `EnslavedEnhanced.ini`.
+- **Proper Resolution Scaling:** the in-game menu is inert, but with the patch, you can scale the game at any 16:9 or 21:9 resolution
+- **Borderless Window:** Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
+- **Ultrawide 21:9 Support:** It now scales properly with a Hor+ field of view, showing more on the sides instead of cropping top and bottom
+- **HUD Scaling fixes**
+- **Hide HUD**
+- **Text Scaling (including subtitles)**
+- **VSync toggle**
+- **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
+- **F10 Settings panel**
+- **Startup logos skip**
+- **Optional debug menu**
 
 ## Screenshots
 
