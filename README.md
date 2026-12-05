@@ -23,30 +23,18 @@ Drag-and-drop install, quality-of-life plugin for **Enslaved: Odyssey to the Wes
 
 ## Screenshots
 
-**HUD fixes at 4K** - the authored HUD versus the 92% scaled HUD:
-
-![HUD fixes comparison](assets/hud-compare.gif)
-
-**16:9 versus 21:9** - the same camera. The 21:9 frame shows the extra horizontal view; the 16:9 frame is pillarboxed:
-
-![Ultrawide comparison](assets/ultrawide-compare.gif)
-
 **F10 settings panel:**
 
 ![F10 settings panel](assets/panel-1080.jpg)
 
-<details>
-<summary>Static comparison</summary>
+**HUD fixes**
 
-| HUD fixes off (4K) | HUD fixes on (4K) |
-|---|---|
-| ![](assets/hud-off-1080.jpg) | ![](assets/hud-on-1080.jpg) |
+![HUD fixes comparison](assets/hud-compare.gif)
 
-| 16:9 | 21:9 |
-|---|---|
-| ![](assets/16x9-1080.jpg) | ![](assets/21x9-1080.jpg) |
+**16:9 vs 21:9**
 
-</details>
+![Ultrawide comparison](assets/ultrawide-compare.gif)
+
 
 ## Install
 1. Extract the release zip into `Enslaved\Binaries\Win32` - the folder containing `Enslaved.exe`.
