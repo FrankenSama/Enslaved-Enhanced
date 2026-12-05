@@ -74,8 +74,6 @@ The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the previous 
   stretched.
 - The Chapter 13 frame-cap guard is verified through the next two checkpoints; the tram puzzle at
   uncapped rates remains a separate known issue.
-- Shadow-edge polish and motion blur are planned for a later phase; character shadow acne has an
-  optional `ShadowDepthBias=0.036` config fix.
 
 ## Credits and licence
 
