@@ -65,6 +65,16 @@ const int kVtableCreateDevice = 16;
 const int kVtableReset        = 16;
 const int kVtablePresent      = 17;
 
+/* Resource and state slots, counted the same way. The five after Present are
+   the ones a depth effect lives or dies on: the two that create a surface and
+   the two that bind it (plus the colour target, so the summary can say which
+   pass was being drawn when the frame was presented). */
+const int kVtableCreateTexture       = 23;
+const int kVtableCreateRenderTarget  = 28;
+const int kVtableCreateDepthStencil  = 29;
+const int kVtableSetRenderTarget     = 37;
+const int kVtableSetDepthStencil     = 39;
+
 typedef IDirect3D9* (WINAPI *Direct3DCreate9Fn)(UINT sdkVersion);
 typedef HRESULT (STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9*, UINT, D3DDEVTYPE,
                                                     HWND, DWORD,
@@ -75,11 +85,36 @@ typedef HRESULT (STDMETHODCALLTYPE *ResetFn)(IDirect3DDevice9*,
 typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9*, const RECT*,
                                                const RECT*, HWND,
                                                const RGNDATA*);
+typedef HRESULT (STDMETHODCALLTYPE *CreateTextureFn)(IDirect3DDevice9*, UINT, UINT,
+                                                     UINT, DWORD, D3DFORMAT,
+                                                     D3DPOOL, IDirect3DTexture9**,
+                                                     HANDLE*);
+typedef HRESULT (STDMETHODCALLTYPE *CreateRenderTargetFn)(IDirect3DDevice9*, UINT,
+                                                          UINT, D3DFORMAT,
+                                                          D3DMULTISAMPLE_TYPE,
+                                                          DWORD, BOOL,
+                                                          IDirect3DSurface9**,
+                                                          HANDLE*);
+typedef HRESULT (STDMETHODCALLTYPE *CreateDepthStencilFn)(IDirect3DDevice9*, UINT,
+                                                          UINT, D3DFORMAT,
+                                                          D3DMULTISAMPLE_TYPE,
+                                                          DWORD, BOOL,
+                                                          IDirect3DSurface9**,
+                                                          HANDLE*);
+typedef HRESULT (STDMETHODCALLTYPE *SetRenderTargetFn)(IDirect3DDevice9*, DWORD,
+                                                       IDirect3DSurface9*);
+typedef HRESULT (STDMETHODCALLTYPE *SetDepthStencilFn)(IDirect3DDevice9*,
+                                                       IDirect3DSurface9*);
 
 Direct3DCreate9Fn g_realDirect3DCreate9 = NULL;
 CreateDeviceFn    g_realCreateDevice = NULL;
 ResetFn           g_realReset = NULL;
 PresentFn         g_realPresent = NULL;
+CreateTextureFn       g_realCreateTexture = NULL;
+CreateRenderTargetFn  g_realCreateRenderTarget = NULL;
+CreateDepthStencilFn  g_realCreateDepthStencil = NULL;
+SetRenderTargetFn     g_realSetRenderTarget = NULL;
+SetDepthStencilFn     g_realSetDepthStencil = NULL;
 
 struct FrameStats {
     LARGE_INTEGER frequency;
@@ -103,6 +138,55 @@ bool g_reportedAdapters = false;
 /* The device the game is drawing into. The frame summary reads its state, so a
    change that arrives after CreateDevice or Reset is still noticed. */
 IDirect3DDevice9* g_lastDevice = NULL;
+
+/* ---- depth and render-target tracking -------------------------------------
+   A surface is described once, when it is created or first bound, and the
+   record is only ever read afterwards. The pointers are borrowed, never
+   AddRef'd: recording a resource must not keep it alive, or the diagnostic
+   changes the game's memory behaviour. A pointer is dereferenced only at the
+   moment the game hands it to us, when it is by definition still alive.
+
+   The table is fixed-size because shadow cascades and post-process targets are
+   created in bursts and a vector here would allocate inside a render call. */
+const int kMaxTrackedSurfaces = 128;
+
+struct TrackedSurface {
+    IDirect3DSurface9* surface;
+    D3DSURFACE_DESC desc;
+    bool depthStencil;
+    unsigned long long binds;
+};
+
+TrackedSurface g_trackedSurfaces[kMaxTrackedSurfaces];
+int g_trackedSurfaceCount = 0;
+
+IDirect3DSurface9* g_autoDepth = NULL;       /* the device's own depth stencil */
+IDirect3DSurface9* g_boundDepth = NULL;      /* last successful depth bind     */
+IDirect3DSurface9* g_boundColor0 = NULL;     /* last successful rt0 bind       */
+
+unsigned long long g_depthBinds = 0;
+unsigned long long g_colorBinds = 0;
+/* (colour, depth) pairs seen while depth binds. One line per pair at the next
+   summary tells which colour target each depth pass actually draws into. */
+struct PairStat {
+    IDirect3DSurface9* rt;
+    IDirect3DSurface9* depth;
+    unsigned long long count;
+    D3DSURFACE_DESC rtDesc;
+};
+const int kMaxPairs = 24;
+PairStat g_pairs[kMaxPairs];
+int g_pairCount = 0;
+unsigned long long g_depthCreatedLogs = 0;
+unsigned long long g_depthBindLogs = 0;
+unsigned long long g_colorCreatedLogs = 0;
+unsigned long long g_colorBindLogs = 0;
+bool g_reportedDepthConvention = false;
+
+/* The frame summary is driven by 600 frames, which is ten seconds only at 60
+   fps. An uncapped menu presents several hundred times a second, so the depth
+   summary gets its own wall-clock throttle instead. */
+LARGE_INTEGER g_lastDepthSummary = {};
 
 /* Zeroed defaults would break the minimum: nothing is smaller than zero, so it
    would report 0.00 ms forever. Start it out of reach instead. */
@@ -140,8 +224,26 @@ const char* FormatName(D3DFORMAT format) {
         case D3DFMT_R5G6B5:    return "R5G6B5";
         case D3DFMT_X1R5G5B5:  return "X1R5G5B5";
         case D3DFMT_A2R10G10B10: return "A2R10G10B10";
+        case D3DFMT_A16B16G16R16:  return "A16B16G16R16";
+        case D3DFMT_A16B16G16R16F: return "A16B16G16R16F";
+        case D3DFMT_A32B32G32R32F: return "A32B32G32R32F";
+        case D3DFMT_R32F:      return "R32F";
+        case D3DFMT_R16F:      return "R16F";
+        case D3DFMT_G16R16F:   return "G16R16F";
+        case D3DFMT_G32R32F:   return "G32R32F";
+        case D3DFMT_L16:       return "L16";
+        case D3DFMT_L8:        return "L8";
+        case D3DFMT_A8:        return "A8";
+        case D3DFMT_A8L8:      return "A8L8";
         case D3DFMT_D24S8:     return "D24S8";
+        case D3DFMT_D24X8:     return "D24X8";
+        case D3DFMT_D24X4S4:   return "D24X4S4";
         case D3DFMT_D16:       return "D16";
+        case D3DFMT_D16_LOCKABLE: return "D16_LOCKABLE";
+        case D3DFMT_D32:       return "D32";
+        case D3DFMT_D15S1:     return "D15S1";
+        case D3DFMT_D32F_LOCKABLE: return "D32F_LOCKABLE";
+        case D3DFMT_D24FS8:    return "D24FS8";
         case D3DFMT_UNKNOWN:   return "UNKNOWN";
         default:               return "other";
     }
@@ -176,6 +278,104 @@ const char* SwapEffectName(D3DSWAPEFFECT effect) {
         case D3DSWAPEFFECT_COPY:      return "Copy";
         case D3DSWAPEFFECT_OVERLAY:   return "Overlay";
         default:                      return "?";
+    }
+}
+
+/* ---- surface tracking -----------------------------------------------------
+   `GetDesc` is the only call made on a game surface, and only while the game
+   has just created or bound it. Nothing here changes a return value, a
+   parameter or a piece of device state. */
+void ClearTrackedSurfaces() {
+    g_trackedSurfaceCount = 0;
+    g_autoDepth = NULL;
+    g_boundDepth = NULL;
+    g_boundColor0 = NULL;
+}
+
+void TrackSurface(IDirect3DSurface9* surface, bool depthStencil) {
+    if (!surface) {
+        return;
+    }
+
+    for (int i = 0; i < g_trackedSurfaceCount; ++i) {
+        if (g_trackedSurfaces[i].surface == surface) {
+            g_trackedSurfaces[i].depthStencil = depthStencil;
+            return;
+        }
+    }
+
+    if (g_trackedSurfaceCount >= kMaxTrackedSurfaces) {
+        return;
+    }
+
+    D3DSURFACE_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    if (FAILED(surface->GetDesc(&desc))) {
+        return;
+    }
+
+    TrackedSurface& entry = g_trackedSurfaces[g_trackedSurfaceCount++];
+    entry.surface = surface;
+    entry.desc = desc;
+    entry.depthStencil = depthStencil;
+    entry.binds = 0;
+}
+
+/* A bind is counted against the surface record, not logged every time: the game
+   rebinds depth thousands of times a second at an uncapped menu, and a per-call
+   line would bury the shape of the frame in noise. */
+void NoteSurfaceBind(IDirect3DSurface9* surface, bool depthStencil) {
+    if (!surface) {
+        return;
+    }
+    TrackSurface(surface, depthStencil);
+    for (int i = 0; i < g_trackedSurfaceCount; ++i) {
+        if (g_trackedSurfaces[i].surface == surface) {
+            ++g_trackedSurfaces[i].binds;
+            return;
+        }
+    }
+}
+
+/* One line that describes a bound surface well enough to identify it in the
+   log: size, format, usage and whether it is the device's own depth stencil.
+   The address matters because the same size and format appear many times. */
+void LogSurface(const char* label, IDirect3DSurface9* surface) {
+    if (!surface) {
+        Log(EE_LEVEL_INFO, "%s: none", label);
+        return;
+    }
+
+    D3DSURFACE_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    if (FAILED(surface->GetDesc(&desc))) {
+        Log(EE_LEVEL_WARN, "%s: %p (GetDesc failed)", label, (void*)surface);
+        return;
+    }
+
+    Log(EE_LEVEL_INFO, "%s: %p %ux%u %s, usage=0x%08X, pool=%u, ms=%u/%u%s",
+        label, (void*)surface, desc.Width, desc.Height, FormatName(desc.Format),
+        (unsigned)desc.Usage, (unsigned)desc.Pool, desc.MultiSampleType,
+        desc.MultiSampleQuality, surface == g_autoDepth ? " (auto depth stencil)" : "");
+}
+
+/* The device's own depth stencil is created by CreateDevice/CreateDeviceEx when
+   EnableAutoDepthStencil is set, not by CreateDepthStencilSurface. Ask for it
+   once after creation and after every Reset; that pointer is the one the world
+   normally renders against. */
+void CaptureAutoDepth(IDirect3DDevice9* device, const D3DPRESENT_PARAMETERS* parameters) {
+    if (!device || !parameters || !parameters->EnableAutoDepthStencil) {
+        return;
+    }
+
+    IDirect3DSurface9* depth = NULL;
+    if (SUCCEEDED(device->GetDepthStencilSurface(&depth)) && depth) {
+        g_autoDepth = depth;
+        TrackSurface(depth, true);
+        Log(EE_LEVEL_INFO, "auto depth stencil: %p (%s)",
+            (void*)depth, FormatName(parameters->AutoDepthStencilFormat));
+        LogSurface("    auto depth", depth);
+        depth->Release();
     }
 }
 
@@ -382,6 +582,89 @@ void LogWindowState(const char* label, HWND window) {
         client.right - client.left, client.bottom - client.top);
 }
 
+/* What the device is drawing into right now, and which depth surface is bound
+   when the frame reaches Present. This is the single question a depth effect
+   lives or dies on: a buffer can exist all frame and be unbound by the time the
+   frame is presented. "none bound" is therefore a result, not an error. */
+void LogDepthState() {
+    if (!g_lastDevice) {
+        return;
+    }
+
+    D3DVIEWPORT9 viewport;
+    ZeroMemory(&viewport, sizeof(viewport));
+    if (SUCCEEDED(g_lastDevice->GetViewport(&viewport))) {
+        Log(EE_LEVEL_INFO, "    viewport %ux%u at (%u,%u) z=[%.3f..%.3f]",
+            viewport.Width, viewport.Height, viewport.X, viewport.Y,
+            viewport.MinZ, viewport.MaxZ);
+    }
+
+    IDirect3DSurface9* color = NULL;
+    if (SUCCEEDED(g_lastDevice->GetRenderTarget(0, &color)) && color) {
+        LogSurface("    rt0@present", color);
+        color->Release();
+    } else {
+        Log(EE_LEVEL_INFO, "    rt0@present: none");
+    }
+
+    IDirect3DSurface9* depth = NULL;
+    if (SUCCEEDED(g_lastDevice->GetDepthStencilSurface(&depth)) && depth) {
+        LogSurface("    depth@present", depth);
+        if (!g_autoDepth) {
+            g_autoDepth = depth;
+        }
+        depth->Release();
+    } else {
+        Log(EE_LEVEL_INFO, "    depth@present: none bound");
+    }
+
+    Log(EE_LEVEL_INFO, "    binds since start: depth %llu, rt0 %llu",
+        g_depthBinds, g_colorBinds);
+
+    /* What depth surfaces were actually used, not just created. The present-time
+       line can say "none" while the frame bound a surface thousands of times;
+       this list is what tells those two facts apart. */
+    int listed = 0;
+    for (int i = 0; i < g_trackedSurfaceCount; ++i) {
+        const TrackedSurface& entry = g_trackedSurfaces[i];
+        if (!entry.depthStencil || entry.binds == 0) {
+            continue;
+        }
+        Log(EE_LEVEL_INFO, "    depth used: %p %ux%u %s, binds=%llu",
+            (void*)entry.surface, entry.desc.Width, entry.desc.Height,
+            FormatName(entry.desc.Format), entry.binds);
+        if (++listed >= 20) {
+            Log(EE_LEVEL_INFO, "    (further depth surfaces omitted)");
+            break;
+        }
+    }
+    if (listed == 0) {
+        Log(EE_LEVEL_INFO, "    depth used: none");
+    }
+
+    /* Which colour target each depth pass draws into, with the bind counts, so
+       a frame's pass structure is visible at a glance. */
+    for (int i = 0; i < g_pairCount; ++i) {
+        Log(EE_LEVEL_INFO, "    pair used: depth %p -> rt %p %ux%u %s, binds=%llu",
+            (void*)g_pairs[i].depth, (void*)g_pairs[i].rt,
+            g_pairs[i].rtDesc.Width, g_pairs[i].rtDesc.Height,
+            FormatName(g_pairs[i].rtDesc.Format), g_pairs[i].count);
+    }
+}
+
+/* The present-time summary runs on its own ten-second clock: 600 frames is less
+   than a second at the uncapped frontend, and the log has to stay readable. */
+void MaybeLogDepthState() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (g_lastDepthSummary.QuadPart != 0 &&
+        MillisecondsSince(g_lastDepthSummary, now) < 10000.0) {
+        return;
+    }
+    g_lastDepthSummary = now;
+    LogDepthState();
+}
+
 /* A snapshot of everything that can change under the game's feet, taken with
    each frame summary. Reading the state only at CreateDevice and Reset would
    miss a change that arrives later, and a frame rate stuck at a different
@@ -517,6 +800,7 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
                                         const RECT* destination, HWND window,
                                         const RGNDATA* dirty) {
     RecordFrame();
+    MaybeLogDepthState();
     return g_realPresent(device, source, destination, window, dirty);
 }
 
@@ -532,7 +816,162 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* device,
        also moves the refresh rate or the monitor, it shows up here and nowhere
        else. */
     if (SUCCEEDED(result)) {
+        /* Reset destroys every default-pool resource, including the auto depth
+           stencil. The recorded pointers describe surfaces that no longer
+           exist, so forget them before reading the new ones. */
+        ClearTrackedSurfaces();
+        CaptureAutoDepth(device, parameters);
         LogAppliedState("Reset", device);
+    }
+    return result;
+}
+
+/* ---- resource and state detours ------------------------------------------- */
+HRESULT STDMETHODCALLTYPE CreateTextureDetour(IDirect3DDevice9* device,
+                                               UINT width, UINT height, UINT levels,
+                                               DWORD usage, D3DFORMAT format,
+                                               D3DPOOL pool,
+                                               IDirect3DTexture9** texture,
+                                               HANDLE* sharedHandle) {
+    const HRESULT result = g_realCreateTexture(device, width, height, levels, usage,
+                                               format, pool, texture, sharedHandle);
+    if (SUCCEEDED(result) && texture && *texture &&
+        (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) != 0) {
+        static unsigned logged = 0;
+        if (logged < 48) {
+            ++logged;
+            IDirect3DSurface9* level0 = NULL;
+            if (SUCCEEDED((*texture)->GetSurfaceLevel(0, &level0)) && level0) {
+                D3DSURFACE_DESC sd;
+                ZeroMemory(&sd, sizeof(sd));
+                level0->GetDesc(&sd);
+                Log(EE_LEVEL_INFO,
+                    "texture created: %p level0=%p %ux%u %s usage=0x%08X levels=%u pool=%u",
+                    (void*)*texture, (void*)level0, width, height, FormatName(format),
+                    (unsigned)usage, levels, (unsigned)pool);
+                level0->Release();
+            }
+        }
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE CreateRenderTargetDetour(IDirect3DDevice9* device,
+                                                    UINT width, UINT height,
+                                                    D3DFORMAT format,
+                                                    D3DMULTISAMPLE_TYPE multisample,
+                                                    DWORD quality, BOOL lockable,
+                                                    IDirect3DSurface9** surface,
+                                                    HANDLE* sharedHandle) {
+    const HRESULT result = g_realCreateRenderTarget(device, width, height, format,
+                                                    multisample, quality, lockable,
+                                                    surface, sharedHandle);
+    if (SUCCEEDED(result) && surface && *surface) {
+        TrackSurface(*surface, false);
+        if (g_colorCreatedLogs < 24) {
+            Log(EE_LEVEL_INFO, "render target created: %p %ux%u %s, ms=%u/%u, lockable=%u",
+                (void*)*surface, width, height, FormatName(format),
+                multisample, quality, lockable);
+            ++g_colorCreatedLogs;
+        }
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE CreateDepthStencilDetour(IDirect3DDevice9* device,
+                                                    UINT width, UINT height,
+                                                    D3DFORMAT format,
+                                                    D3DMULTISAMPLE_TYPE multisample,
+                                                    DWORD quality, BOOL discard,
+                                                    IDirect3DSurface9** surface,
+                                                    HANDLE* sharedHandle) {
+    const HRESULT result = g_realCreateDepthStencil(device, width, height, format,
+                                                    multisample, quality, discard,
+                                                    surface, sharedHandle);
+    if (SUCCEEDED(result) && surface && *surface) {
+        TrackSurface(*surface, true);
+        if (g_depthCreatedLogs < 80) {
+            Log(EE_LEVEL_INFO, "depth surface created: %p %ux%u %s, ms=%u/%u, discard=%u",
+                (void*)*surface, width, height, FormatName(format),
+                multisample, quality, discard);
+            ++g_depthCreatedLogs;
+        }
+        if (!g_reportedDepthConvention) {
+            g_reportedDepthConvention = true;
+            Log(EE_LEVEL_INFO, "    depth convention: D3D9 window-space z is [0,1] with near=0;"
+                               " reversed or logarithmic depth cannot be read from the"
+                               " format alone and is decided from the projection");
+        }
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE SetRenderTargetDetour(IDirect3DDevice9* device,
+                                                 DWORD index,
+                                                 IDirect3DSurface9* target) {
+    const HRESULT result = g_realSetRenderTarget(device, index, target);
+    if (SUCCEEDED(result) && index == 0) {
+        ++g_colorBinds;
+        NoteSurfaceBind(target, false);
+        if (target != g_boundColor0) {
+            if (g_colorBindLogs < 40) {
+                LogSurface("rt0 bind", target);
+                ++g_colorBindLogs;
+            }
+            g_boundColor0 = target;
+        }
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE SetDepthStencilDetour(IDirect3DDevice9* device,
+                                                 IDirect3DSurface9* surface) {
+    const HRESULT result = g_realSetDepthStencil(device, surface);
+    if (SUCCEEDED(result)) {
+        ++g_depthBinds;
+        NoteSurfaceBind(surface, true);
+        /* Census of (colour, depth) pairs: one entry per distinct pair, counted.
+           The summary prints them, so the shape of a frame is visible without a
+           log line per draw. */
+        if (surface) {
+            IDirect3DSurface9* rt = NULL;
+            if (SUCCEEDED(device->GetRenderTarget(0, &rt)) && rt) {
+                int slot = -1;
+                for (int i = 0; i < g_pairCount; ++i) {
+                    if (g_pairs[i].rt == rt && g_pairs[i].depth == surface) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0 && g_pairCount < kMaxPairs) {
+                    slot = g_pairCount++;
+                    g_pairs[slot].rt = rt;
+                    g_pairs[slot].depth = surface;
+                    g_pairs[slot].count = 0;
+                    ZeroMemory(&g_pairs[slot].rtDesc, sizeof(D3DSURFACE_DESC));
+                    rt->GetDesc(&g_pairs[slot].rtDesc);
+                }
+                if (slot >= 0) {
+                    ++g_pairs[slot].count;
+                    if (g_pairs[slot].count == 6) {
+                        Log(EE_LEVEL_INFO,
+                            "pair: depth %p -> rt %p %ux%u %s usage=0x%08X",
+                            (void*)surface, (void*)rt, g_pairs[slot].rtDesc.Width,
+                            g_pairs[slot].rtDesc.Height,
+                            FormatName(g_pairs[slot].rtDesc.Format),
+                            (unsigned)g_pairs[slot].rtDesc.Usage);
+                    }
+                }
+                rt->Release();
+            }
+        }
+        if (surface != g_boundDepth) {
+            if (g_depthBindLogs < 40) {
+                LogSurface("depth bind", surface);
+                ++g_depthBindLogs;
+            }
+            g_boundDepth = surface;
+        }
     }
     return result;
 }
@@ -558,6 +997,41 @@ void HookDevice(IDirect3DDevice9* device) {
         g_realReset = (ResetFn)hook::PatchVtable(vtable, kVtableReset,
                                                  (void*)&ResetDetour);
         Log(EE_LEVEL_INFO, "device: Reset hooked (real %p)", (void*)g_realReset);
+    }
+
+    /* The resource and bind slots. These are what make the difference between
+       "a depth buffer exists somewhere" and "a depth buffer is bound while the
+       world is drawn". They are installed once per shared vtable; on a second
+       device the slot already holds our thunk and is left alone. */
+    if (vtable[kVtableCreateTexture] != (void*)&CreateTextureDetour) {
+        g_realCreateTexture = (CreateTextureFn)hook::PatchVtable(
+            vtable, kVtableCreateTexture, (void*)&CreateTextureDetour);
+        Log(EE_LEVEL_INFO, "device: CreateTexture hooked (real %p)",
+            (void*)g_realCreateTexture);
+    }
+    if (vtable[kVtableCreateRenderTarget] != (void*)&CreateRenderTargetDetour) {
+        g_realCreateRenderTarget = (CreateRenderTargetFn)hook::PatchVtable(
+            vtable, kVtableCreateRenderTarget, (void*)&CreateRenderTargetDetour);
+        Log(EE_LEVEL_INFO, "device: CreateRenderTarget hooked (real %p)",
+            (void*)g_realCreateRenderTarget);
+    }
+    if (vtable[kVtableCreateDepthStencil] != (void*)&CreateDepthStencilDetour) {
+        g_realCreateDepthStencil = (CreateDepthStencilFn)hook::PatchVtable(
+            vtable, kVtableCreateDepthStencil, (void*)&CreateDepthStencilDetour);
+        Log(EE_LEVEL_INFO, "device: CreateDepthStencilSurface hooked (real %p)",
+            (void*)g_realCreateDepthStencil);
+    }
+    if (vtable[kVtableSetRenderTarget] != (void*)&SetRenderTargetDetour) {
+        g_realSetRenderTarget = (SetRenderTargetFn)hook::PatchVtable(
+            vtable, kVtableSetRenderTarget, (void*)&SetRenderTargetDetour);
+        Log(EE_LEVEL_INFO, "device: SetRenderTarget hooked (real %p)",
+            (void*)g_realSetRenderTarget);
+    }
+    if (vtable[kVtableSetDepthStencil] != (void*)&SetDepthStencilDetour) {
+        g_realSetDepthStencil = (SetDepthStencilFn)hook::PatchVtable(
+            vtable, kVtableSetDepthStencil, (void*)&SetDepthStencilDetour);
+        Log(EE_LEVEL_INFO, "device: SetDepthStencilSurface hooked (real %p)",
+            (void*)g_realSetDepthStencil);
     }
 
     D3DDEVICE_CREATION_PARAMETERS creation;
@@ -606,6 +1080,7 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
 
     if (SUCCEEDED(result) && device && *device) {
         HookDevice(*device);
+        CaptureAutoDepth(*device, parameters);
     }
 
     g_insideCreateDevice = false;

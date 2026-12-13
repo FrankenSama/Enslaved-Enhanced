@@ -47,6 +47,14 @@ void* PatchIat(uintptr_t moduleBase, const char* importedDll,
 void* ReadIat(uintptr_t moduleBase, const char* importedDll,
               const char* functionName);
 
+/* The same operation for a *delay-loaded* import. The game's D3D10 and DXGI
+   imports are delay-loaded, so they never appear in the regular import
+   directory that PatchIat walks. This returns the real function resolved from
+   the DLL (loading it if necessary), not the delay-load thunk that was in the
+   slot, because the caller needs something it can call. */
+void* PatchDelayIat(uintptr_t moduleBase, const char* importedDll,
+                    const char* functionName, void* replacement);
+
 /* The same two operations for an import that has no name, selected by ordinal.
    XInput is imported that way in this build. */
 void* PatchIatOrdinal(uintptr_t moduleBase, const char* importedDll,

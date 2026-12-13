@@ -28,7 +28,7 @@ enum Level {
 bool Open(const char* path);
 void Close();
 
-/* printf-style. A missing trailing newline is added. */
+/* printf-style. A trailing CRLF is appended. */
 void Write(int level, const char* format, ...);
 
 /* Dumps up to `maxBytes` bytes as hex, 16 per line. */

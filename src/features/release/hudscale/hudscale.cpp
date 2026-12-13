@@ -1,4 +1,4 @@
-﻿/* ---------------------------------------------------------------------------
+/* ---------------------------------------------------------------------------
    Enslaved Enhanced - HUD scale
    ---------------------------------------------------------------------------
    KI-008: the HUD is drawn in fixed pixels authored for 1280x720, so at any
@@ -108,10 +108,16 @@ struct Settings {
     bool     logBlitter;        /* diagnostic: name every text caller */
     bool     logScale;          /* diagnostic: log base adoption at a toggle */
     bool     hideHud;           /* skip the gameplay HUD draws */
+    unsigned materialBrightness; /* HUD material HUDAlpha, percent (100 = game) */
 };
 
 /* Read by the naked text detour, which cannot touch the struct directly. */
 extern "C" { unsigned g_hideHud = 0; }
+
+/* Photo-mode switch: skips every canvas UI draw (HUD, menus, pause overlay) so
+   a paused frame shows the frozen world and nothing else. Toggled live from the
+   panel; it is not persisted because it is a temporary viewing mode. */
+extern "C" { unsigned g_hideUi = 0; }
 
 /* Defaults locked in from the owner's tuning session, 2026-11-28:
    ScalePercent 92, whole sheet, BarIconOffsetX -3, BarIconOffsetY -7,
@@ -121,7 +127,7 @@ extern "C" { unsigned g_hideHud = 0; }
 Settings g_settings = { true, 720, 8, 92, false, false,
                         -3, -7, 68, 100, 81, 100, 0, 0, 0, 0, 0,
                         100, 100, 720, 100, 1440, 100, 720, 130, 0, 72, 39,
-                        false, 1234, false, false, false };
+                        false, 1234, false, false, false, 100 };
 
 void Log(int level, const char* format, ...);
 
@@ -150,7 +156,8 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                extern unsigned g_uiTileHits;
                extern unsigned g_uiTileUiHits;
                extern float g_menuCaptureDivider;
-               extern float g_menuHFov; }
+               extern float g_menuHFov;
+               }
 void LoadSettings(const std::string& path);
 extern unsigned g_textPairCount;
 
@@ -426,6 +433,7 @@ unsigned g_ringMaterialCount = 0;
 bool g_ringMaterialLogged = false;
 
 extern void* g_menuBackground;
+extern DWORD g_lastMenuBackgroundTick;
 extern void* g_ringIntroMI;
 extern void* g_ringStaticMI;
 extern void* g_ringCurrentMI;
@@ -660,11 +668,46 @@ struct BarArrayOriginals {
     float          locationY[kMaxBarElements];
     float          sizeX[kMaxBarElements];
     float          sizeY[kMaxBarElements];
+    float          parameter[kMaxBarElements];
 };
 const unsigned kMaxBarArrays = 8;
 BarArrayOriginals g_barArrays[kMaxBarArrays];
 unsigned g_barArrayCount = 0;
 unsigned g_barArraysDescribed = 0;
+unsigned g_barParameterLogs = 0;
+
+/* Defined below, but used by the bar-material probe here. */
+void LogHudMaterialScalars(unsigned material, float width, float height);
+bool MarkHudMaterialSeen(unsigned material);
+void ApplyBarMaterialScalars(void* self);
+void ProbeParentObjects(void* self);
+void MarkHudDraw(float width, float height);
+void SetActiveCanvas(void* canvas);
+void SetActiveFCanvas(void* fcanvas);
+
+void LogBarMaterialScalars(void* self) {
+    if (!self) {
+        return;
+    }
+    const unsigned offsets[4] = { 0x1C4, 0x1CC, 0x1D4, 0x1DC };
+    const char* labels[4] = { "healthBar", "shieldBar", "healthGlow",
+                              "shieldGlow" };
+    __try {
+        for (int i = 0; i < 4; ++i) {
+            void* material = *(void**)((unsigned char*)self + offsets[i]);
+            if (!material) {
+                continue;
+            }
+            const unsigned value = (unsigned)(uintptr_t)material;
+            if (!MarkHudMaterialSeen(value)) {
+                continue;
+            }
+            Log(EE_LEVEL_INFO, "hudscale: bar material %s=%08X", labels[i],
+                value);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
 bool ReadBarArray(void* self, unsigned offset, unsigned char** data, int* count) {
     __try {
@@ -745,6 +788,7 @@ BarArrayOriginals* RememberBarArray(unsigned char* data, int count) {
             entry->locationY[i] = e[1];
             entry->sizeX[i] = e[2];
             entry->sizeY[i] = e[3];
+            entry->parameter[i] = e[4];
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return NULL;
@@ -859,6 +903,8 @@ void IdentifyHealthBars(void* self, float sizeX, float sizeY) {
    was tried and made it worse (owner, 2026-11-28). Only Size is scaled. */
 
 void ScaleBarArrays(void* self, float factor) {
+    LogBarMaterialScalars(self);
+    ApplyBarMaterialScalars(self);
     for (unsigned a = 0; a < 4; ++a) {
         unsigned char* data = NULL;
         int count = 0;
@@ -889,6 +935,14 @@ void ScaleBarArrays(void* self, float factor) {
                 float* e = (float*)(data + (size_t)i * kBarStride);
                 e[kBarSizeXOffset / 4] = originals->sizeX[i] * factor;
                 e[kBarSizeYOffset / 4] = originals->sizeY[i] * factor;
+                e[4] = originals->parameter[i];
+                if (g_barParameterLogs < 8) {
+                    Log(EE_LEVEL_INFO,
+                        "hudscale: bar parameter array=%08X entry=%d %g -> %g",
+                        (unsigned)(uintptr_t)data, i, originals->parameter[i],
+                        e[4]);
+                    ++g_barParameterLogs;
+                }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             continue;
@@ -1584,11 +1638,13 @@ const char* kDefaultIni =
     "; Height the info-box copy is proportioned against.\r\n"
     "InfoTextReferenceHeight=720\r\n"
     "\r\n"
+    "; HUD material brightness (HUDAlpha), percent; 100 = the game's value.\r\n"
+    "MaterialBrightness=100\r\n"
     "; HUD authoring height; leave at 720.\r\n"
     "ReferenceHeight=720\r\n"
-    "; Main-menu capture aspect divider (650 = the PS3 framing).\r\n"
-    "MenuAspectPerMille=650\r\n"
-    "; Main-menu capture horizontal FOV in degrees (50 = the PS3 framing).\r\n"
+    "; Main-menu capture aspect divider (750 = owner-approved).\r\n"
+    "MenuAspectPerMille=750\r\n"
+    "; Main-menu capture horizontal FOV in degrees (50 = owner-approved).\r\n"
     "MenuHFov=50\r\n"
     "\r\n"
     "; Diagnostics: widgets described in the log on first scale.\r\n"
@@ -1656,6 +1712,14 @@ void LoadSettings(const std::string& path) {
         (unsigned)GetPrivateProfileIntA("HUD", "LogFirst", 8, ini);
     g_settings.scalePercent =
         (unsigned)GetPrivateProfileIntA("HUD", "ScalePercent", 100, ini);
+    g_settings.materialBrightness =
+        (unsigned)GetPrivateProfileIntA("HUD", "MaterialBrightness", 100, ini);
+    if (g_settings.materialBrightness < 10) {
+        g_settings.materialBrightness = 10;
+    }
+    if (g_settings.materialBrightness > 100) {
+        g_settings.materialBrightness = 100;
+    }
     g_settings.logTiles =
         GetPrivateProfileIntA("HUD", "LogTiles", 0, ini) != 0;
     g_settings.logTextures =
@@ -1680,18 +1744,18 @@ void LoadSettings(const std::string& path) {
     if (g_settings.captionDX < -300) g_settings.captionDX = -300;
     if (g_settings.captionDX > 300) g_settings.captionDX = 300;
 
-    /* Frontend capture aspect, locked from the owner's tuning session:
-       divider 0.650 and hFOV 50 deg reproduce the PS3 menu framing. */
+    /* Frontend capture aspect. 750 / 50 deg is the owner-approved framing;
+       keep a wide safety clamp for hand-edited values. */
     {
-        int perMille = GetPrivateProfileIntA("HUD", "MenuAspectPerMille", 650, ini);
-        if (perMille < 500) perMille = 500;
-        if (perMille > 700) perMille = 700;
+        int perMille = GetPrivateProfileIntA("HUD", "MenuAspectPerMille", 750, ini);
+        if (perMille < 400) perMille = 400;
+        if (perMille > 1200) perMille = 1200;
         g_menuCaptureDivider = (float)perMille / 1000.0f;
     }
     {
         int hfov = GetPrivateProfileIntA("HUD", "MenuHFov", 50, ini);
-        if (hfov < 40) hfov = 40;
-        if (hfov > 100) hfov = 100;
+        if (hfov < 10) hfov = 10;
+        if (hfov > 150) hfov = 150;
         g_menuHFov = (float)hfov;
     }
     g_settings.subtitleScale =
@@ -2080,6 +2144,7 @@ bool g_isRingTile = false;
 unsigned g_tileSequence = 0;
 unsigned g_ringTileSequence = 0;
 void* g_menuBackground = NULL;
+DWORD g_lastMenuBackgroundTick = 0;
 void* g_ringIntroMI = NULL;
 void* g_ringStaticMI = NULL;
 void* g_ringCurrentMI = NULL;
@@ -2203,6 +2268,8 @@ bool FindScalarParameterArray(void* mi, unsigned char** data, int* count,
 void** g_nameTable = NULL;
 int g_nameTableCount = 0;
 bool g_nameTableTried = false;
+DWORD g_nameTableNextAttempt = 0;
+bool g_nameTableWarned = false;
 unsigned g_fnameTextOffset = 0;   /* 4 or 8, learned from the "None" entry */
 
 bool ReadNameAt(void* entry, char* out, size_t size, unsigned textOffset,
@@ -2260,13 +2327,13 @@ bool ReadFNameEntry(void* entry, char* out, size_t size) {
 bool IsNoneEntryAt(void* entry, unsigned textOffset) {
     char text[16];
     if (ReadNameAt(entry, text, sizeof(text), textOffset, false) &&
-        text[0] == 'N' && text[1] == 'o' && text[2] == 'n' &&
-        text[3] == 'e' && text[4] == 0) {
+        (strcmp(text, "None") == 0 || strcmp(text, "Constants") == 0 ||
+         strcmp(text, "ByteProperty") == 0)) {
         return true;
     }
     if (ReadNameAt(entry, text, sizeof(text), textOffset, true) &&
-        text[0] == 'N' && text[1] == 'o' && text[2] == 'n' &&
-        text[3] == 'e' && text[4] == 0) {
+        (strcmp(text, "None") == 0 || strcmp(text, "Constants") == 0 ||
+         strcmp(text, "ByteProperty") == 0)) {
         return true;
     }
     return false;
@@ -2345,10 +2412,14 @@ bool ScanWritableSectionForNames(const unsigned char* start, size_t size,
 }
 
 void FindNameTable() {
-    if (g_nameTableTried) {
+    if (g_nameTable) {
         return;
     }
-    g_nameTableTried = true;
+    const DWORD now = GetTickCount();
+    if (now < g_nameTableNextAttempt) {
+        return;
+    }
+    g_nameTableNextAttempt = now + 2000;
 
     const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     std::vector<pe::Section> sections;
@@ -2373,15 +2444,18 @@ void FindNameTable() {
             return;
         }
     }
-    Log(EE_LEVEL_WARN, "hudscale: FName table not found - parameter names "
-        "will stay numeric");
+    if (!g_nameTableWarned) {
+        g_nameTableWarned = true;
+        Log(EE_LEVEL_WARN, "hudscale: FName table not found - parameter names "
+            "will stay numeric");
+    }
 }
 
 const char* ResolveFName(const UEScalarName& name) {
     static char buffer[128];
     buffer[0] = '?';
     buffer[1] = 0;
-    if (!g_nameTableTried) {
+    if (!g_nameTable) {
         FindNameTable();
     }
     if (!g_nameTable || name.index < 0 || name.index >= g_nameTableCount) {
@@ -2392,6 +2466,126 @@ const char* ResolveFName(const UEScalarName& name) {
         buffer[1] = 0;
     }
     return buffer;
+}
+
+int FindFNameIndexInRange(const char* name, int start, int end) {
+    if (!g_nameTable || !name) {
+        return -1;
+    }
+    if (start < 0) {
+        start = 0;
+    }
+    if (end > g_nameTableCount) {
+        end = g_nameTableCount;
+    }
+    char text[128];
+    for (int i = start; i < end; ++i) {
+        if (ReadFNameEntry(g_nameTable[i], text, sizeof(text)) &&
+            strcmp(text, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* HUDAlpha's runtime FName index. The engine itself builds this FName from the
+   UTF-16 literal at RVA 0x1CF7774 inside UpdateWidgetMaterials (0x1229FC0).
+   Calling the same FName constructor (0x1B2060) with the same arguments
+   returns the index, so the global name table is not needed. */
+int g_hudAlphaIndex = -1;
+bool g_hudAlphaIndexTried = false;
+bool g_barScalarApplied = false;
+
+int ResolveHudAlphaIndex() {
+    if (g_hudAlphaIndex >= 0 || g_hudAlphaIndexTried) {
+        return g_hudAlphaIndex;
+    }
+    g_hudAlphaIndexTried = true;
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    if (!base) {
+        return -1;
+    }
+    typedef void* (__thiscall *FNameCtorFn)(void*, const wchar_t*, int, int);
+    FNameCtorFn ctor = (FNameCtorFn)(base + 0x1B2060);
+    UEScalarName name;
+    name.index = -1;
+    name.number = 0;
+    __try {
+        ctor(&name, (const wchar_t*)(base + 0x1CF7774), 1, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        name.index = -1;
+    }
+    if (name.index >= 0 && name.index < 0x4000000) {
+        g_hudAlphaIndex = name.index;
+        Log(EE_LEVEL_INFO, "hudscale: HUDAlpha FName index %d", name.index);
+    } else {
+        Log(EE_LEVEL_WARN, "hudscale: could not resolve the HUDAlpha FName");
+    }
+
+    /* One-time sanity check: UE3 always has "None" at index 0. If that and the
+       known material parameters resolve to distinct indices, the constructor
+       and the 25495 reading are trustworthy. */
+    {
+        const wchar_t* probes[4] = { L"None", L"xMultiplier", L"HUDAlpha",
+                                     L"Alpha" };
+        for (int i = 0; i < 4; ++i) {
+            UEScalarName probe;
+            probe.index = -1;
+            probe.number = 0;
+            __try {
+                ctor(&probe, probes[i], 1, 1);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                probe.index = -1;
+            }
+            Log(EE_LEVEL_INFO, "hudscale: FName \"%ls\" = %d:%d", probes[i],
+                probe.index, probe.number);
+        }
+    }
+    return g_hudAlphaIndex;
+}
+
+/* The bar and glow materials inherit HUDAlpha from their parent material and
+   the game overwrites it from UpdateWidgetMaterials, so it is re-applied every
+   frame after UpdateTransitions - before the bar draw. */
+void ApplyBarMaterialScalars(void* self) {
+    if (!self) {
+        return;
+    }
+    if (g_settings.materialBrightness >= 100 && !g_barScalarApplied) {
+        return;
+    }
+    const int index = ResolveHudAlphaIndex();
+    if (index < 0) {
+        return;
+    }
+    const float value = (float)g_settings.materialBrightness / 100.0f;
+
+    const unsigned offsets[4] = { 0x1C4, 0x1CC, 0x1D4, 0x1DC };
+    int applied = 0;
+    for (int i = 0; i < 4; ++i) {
+        void* mi = NULL;
+        __try {
+            mi = *(void**)((unsigned char*)self + offsets[i]);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            mi = NULL;
+        }
+        if (!mi) {
+            continue;
+        }
+        UEScalarName name;
+        name.index = index;
+        name.number = 0;
+        if (SetRingScalar(mi, name, value)) {
+            ++applied;
+        }
+    }
+
+    if (!g_barScalarApplied && applied > 0) {
+        g_barScalarApplied = true;
+        Log(EE_LEVEL_INFO,
+            "hudscale: HUDAlpha=%g applied to %d bar/glow materials "
+            "(FName index %d)", value, applied, index);
+    }
 }
 
 /* ---- UI scene object probe ------------------------------------------------
@@ -2410,6 +2604,162 @@ bool ReadablePointer(void* pointer) {
     }
     return info.State == MEM_COMMIT &&
            (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+}
+
+bool LogScalarNameArray(void* object, const char* label) {
+    if (!object) {
+        return false;
+    }
+    for (unsigned offset = 0; offset < 0x800; offset += 4) {
+        void* data = NULL;
+        int count = 0;
+        int maximum = 0;
+        __try {
+            const unsigned char* p = (const unsigned char*)object + offset;
+            data = *(void**)p;
+            count = *(const int*)(p + 4);
+            maximum = *(const int*)(p + 8);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        if (!data || count < 2 || count > 64 || maximum < count ||
+            maximum > 4096 || !ReadablePointer(data)) {
+            continue;
+        }
+        bool hasXMultiplier = false;
+        __try {
+            for (int i = 0; i < count; ++i) {
+                const UEScalarName* entry =
+                    (const UEScalarName*)((const unsigned char*)data +
+                                          (size_t)i * sizeof(UEScalarName));
+                if (entry->index == 25495) {
+                    hasXMultiplier = true;
+                    break;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        if (!hasXMultiplier) {
+            continue;
+        }
+        Log(EE_LEVEL_INFO, "hudscale: %s scalar-name array object=%08X "
+            "field=0x%X count=%d", label, (unsigned)(uintptr_t)object, offset,
+            count);
+        __try {
+            for (int i = 0; i < count; ++i) {
+                const UEScalarName* entry =
+                    (const UEScalarName*)((const unsigned char*)data +
+                                          (size_t)i * sizeof(UEScalarName));
+                Log(EE_LEVEL_INFO, "    name[%d] = %d:%d", i, entry->index,
+                    entry->number);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ProbeObjectForNameArray(void* object, const char* label, int depth,
+                             int* budget) {
+    if (!object || depth > 4 || !budget || *budget <= 0) {
+        return false;
+    }
+    if (LogScalarNameArray(object, label)) {
+        return true;
+    }
+    for (unsigned offset = 0; offset < 0x200 && *budget > 0; offset += 4) {
+        void* pointer = NULL;
+        __try {
+            pointer = *(void**)((unsigned char*)object + offset);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        if (!pointer || !ReadablePointer(pointer) || pointer == object) {
+            continue;
+        }
+        if (depth == 0 && strcmp(label, "healthBar") == 0) {
+            Log(EE_LEVEL_INFO, "hudscale: parent field +0x%X -> %08X", offset,
+                (unsigned)(uintptr_t)pointer);
+        }
+        --(*budget);
+        if (ProbeObjectForNameArray(pointer, label, depth + 1, budget)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ProbeParentChain(void* object, const char* label) {
+    void* current = object;
+    for (int depth = 0; depth < 4 && current; ++depth) {
+        Log(EE_LEVEL_INFO, "hudscale: %s parent[%d]=%08X", label, depth,
+            (unsigned)(uintptr_t)current);
+        if (depth == 0 && strcmp(label, "healthBar") == 0) {
+            __try {
+                for (unsigned offset = 0x30; offset <= 0xD0; offset += 4) {
+                    Log(EE_LEVEL_INFO, "    mi +0x%X = %08X", offset,
+                        *(unsigned*)((unsigned char*)current + offset));
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        if (LogScalarNameArray(current, label)) {
+            return;
+        }
+        const unsigned parentOffsets[5] = { 0x70, 0x88, 0x38, 0x3C, 0x40 };
+        void* parent = NULL;
+        unsigned usedOffset = 0;
+        for (int i = 0; i < 5; ++i) {
+            void* candidate = NULL;
+            __try {
+                candidate = *(void**)((unsigned char*)current +
+                                      parentOffsets[i]);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                candidate = NULL;
+            }
+            if (candidate && candidate != current &&
+                ReadablePointer(candidate)) {
+                parent = candidate;
+                usedOffset = parentOffsets[i];
+                break;
+            }
+        }
+        if (!parent) {
+            return;
+        }
+        Log(EE_LEVEL_INFO, "hudscale: %s parent[%d] via +0x%X = %08X", label,
+            depth + 1, usedOffset, (unsigned)(uintptr_t)parent);
+        current = parent;
+    }
+}
+
+void ProbeParentObjects(void* self) {
+    if (!self) {
+        return;
+    }
+    static int probes = 0;
+    if (probes >= 4) {
+        return;
+    }
+    ++probes;
+
+    const unsigned offsets[4] = { 0x1C4, 0x1CC, 0x1D4, 0x1DC };
+    const char* labels[4] = { "healthBar", "shieldBar", "healthGlow",
+                              "shieldGlow" };
+    for (int i = 0; i < 4; ++i) {
+        void* material = NULL;
+        __try {
+            material = *(void**)((unsigned char*)self + offsets[i]);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            material = NULL;
+        }
+        if (!material) {
+            continue;
+        }
+        ProbeParentChain(material, labels[i]);
+    }
 }
 
 const char* ObjectClassName(void* object) {
@@ -3107,8 +3457,38 @@ bool IsCentreReticle(void* canvas, float x, float y, float w, float h) {
 void __fastcall TileDetour(void* canvas, void* edx, void* material,
                            float x, float y, float w, float h,
                            float u, float v, float ul, float vl) {
+    if (g_hideUi) {
+        return;
+    }
     bool ringTile = false;
     ++g_tileSequence;
+
+    /* Tell the D3D10 overlay that a HUD tile is queued. The game is
+       single-threaded, so the next D3D10 draws are this canvas flush. */
+    if (canvas != NULL && canvas == g_hudCanvas) {
+        SetActiveCanvas(canvas);
+        MarkHudDraw(w, h);
+    }
+
+    /* One-time UCanvas dump while the real draw path is active. exp-024's
+       +0x68 is not a live FCanvas here; find the render-target/SceneView fields
+       from the object itself. */
+    static bool loggedCanvas = false;
+    if (!loggedCanvas && canvas != NULL && canvas == g_hudCanvas) {
+        loggedCanvas = true;
+        Log(EE_LEVEL_INFO, "hudscale: UCanvas dump %08X (tile mat %08X)",
+            (unsigned)(uintptr_t)canvas, (unsigned)(uintptr_t)material);
+        __try {
+            for (unsigned off = 0; off <= 0x80; off += 4) {
+                const unsigned raw = *(const unsigned*)((const unsigned char*)canvas + off);
+                float f = 0.0f;
+                memcpy(&f, &raw, sizeof(f));
+                Log(EE_LEVEL_INFO, "hudscale:   canvas +0x%02X = %08X (%g)",
+                    off, raw, f);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
     if (canvas != NULL && canvas == g_hudCanvas) {
         NoteCanvasWidth(canvas);
         if (g_hideHud) {
@@ -3321,6 +3701,13 @@ extern "C" __declspec(naked) void TextDetour() {
     __asm {
         push eax
         push ecx
+        /* Photo mode: drop every canvas string, whatever canvas it targets. */
+        cmp dword ptr [g_hideUi], 0
+        je text_ui_visible
+        pop ecx
+        pop eax
+        ret 0x24
+    text_ui_visible:
         /* Hide the HUD's plain Canvas.DrawText strings (health numbers, orb
            count, prompts). Subtitles and cutscene captions use their own
            paths, so they stay. The helper at the hooked call was entered with
@@ -3800,8 +4187,8 @@ bool InstallUiTextScale() {
 extern "C" {
     float g_uiTileFactor = 1.0f;
     /* Read by the patched frontend capture projection (see
-       InstallMenuCaptureAspect). 9/16 is the correct 16:9. */
-    float g_menuCaptureDivider = 0.65f;
+       InstallMenuCaptureAspect). 750 = the owner-approved framing. */
+    float g_menuCaptureDivider = 0.75f;
     /* Horizontal FOV in degrees for the capture camera (see
        InstallMenuProjectionHook). */
     float g_menuHFov = 50.0f;
@@ -3818,6 +4205,197 @@ const char* kUiTilePattern = "55 8B EC 83 E4 F0 6A FF 68 C8 DD 96 01";
 /* Read-only probe over the tile renderer: identifies every distinct caller and
    the quad it draws. This is how we find the text class that the EXTRAS column
    and button prompts actually use. */
+/* The D3D10 overlay plugin exposes a marker for Canvas/HUD tile draws. In D3D9
+   the module is absent (or .off), so this resolves to nothing and the marker
+   stays null. */
+typedef void (__cdecl *MarkHudFn)(float, float);
+MarkHudFn g_markHud = NULL;
+bool g_markHudResolved = false;
+
+void MarkHudDraw(float width, float height) {
+    if (!g_markHudResolved) {
+        g_markHudResolved = true;
+        HMODULE module = GetModuleHandleA("d3d10diag.asi");
+        if (module) {
+            g_markHud = (MarkHudFn)GetProcAddress(module, "EED3D10MarkHud");
+        }
+    }
+    if (g_markHud) {
+        g_markHud(width, height);
+    }
+}
+
+typedef void (__cdecl *SetActiveCanvasFn)(void*);
+SetActiveCanvasFn g_setActiveCanvas = NULL;
+bool g_setActiveCanvasResolved = false;
+
+void SetActiveCanvas(void* canvas) {
+    if (!g_setActiveCanvasResolved) {
+        g_setActiveCanvasResolved = true;
+        HMODULE module = GetModuleHandleA("d3d10diag.asi");
+        if (module) {
+            g_setActiveCanvas = (SetActiveCanvasFn)GetProcAddress(
+                module, "EED3D10SetActiveCanvas");
+        }
+    }
+    if (g_setActiveCanvas) {
+        g_setActiveCanvas(canvas);
+    }
+}
+
+typedef void (__cdecl *SetActiveFCanvasFn)(void*);
+SetActiveFCanvasFn g_setActiveFCanvas = NULL;
+bool g_setActiveFCanvasResolved = false;
+
+void SetActiveFCanvas(void* fcanvas) {
+    if (!g_setActiveFCanvasResolved) {
+        g_setActiveFCanvasResolved = true;
+        HMODULE module = GetModuleHandleA("d3d10diag.asi");
+        if (module) {
+            g_setActiveFCanvas = (SetActiveFCanvasFn)GetProcAddress(
+                module, "EED3D10SetActiveFCanvas");
+        }
+        Log(EE_LEVEL_INFO, "hudscale: SetActiveFCanvas module=%08X fn=%08X",
+            (unsigned)(uintptr_t)module,
+            (unsigned)(uintptr_t)g_setActiveFCanvas);
+    }
+    if (g_setActiveFCanvas) {
+        g_setActiveFCanvas(fcanvas);
+    }
+}
+
+/* HUD tiles are drawn into the HDR target before tonemap on the D3D10 path, so
+   their bright values clip to white. Scaling the tile's draw colour at the
+   engine level keeps the authored green/teal and lets the tonemap preserve it.
+   The scale is applied from a cached base so a persistent canvas colour cannot
+   compound frame after frame. */
+const int kMaxHudTileColors = 64;
+
+struct HudTileColor {
+    unsigned material;
+    unsigned char base[16];
+    unsigned char last[16];
+    unsigned size;
+    bool valid;
+};
+
+HudTileColor g_hudTileColors[kMaxHudTileColors];
+int g_hudTileColorCount = 0;
+unsigned g_hudTileColorLogs = 0;
+
+void ScaleHudTileColor(unsigned colourPointer, unsigned material,
+                       float width, float height) {
+    if (!colourPointer || width <= 0.0f || height <= 0.0f) {
+        return;
+    }
+    /* Full-width strips, backgrounds and menu captures are left alone. */
+    if (width > 1600.0f || height > 900.0f) {
+        return;
+    }
+    if (width * height >= 500000.0f) {
+        return;
+    }
+
+    unsigned char* bytes = (unsigned char*)colourPointer;
+    __try {
+        float first = 0.0f;
+        memcpy(&first, bytes, 4);
+        const bool linear = first >= 0.0f && first <= 1.0f;
+        const unsigned size = linear ? 16u : 4u;
+
+        HudTileColor* entry = NULL;
+        for (int i = 0; i < g_hudTileColorCount; ++i) {
+            if (g_hudTileColors[i].material == material) {
+                entry = &g_hudTileColors[i];
+                break;
+            }
+        }
+        if (!entry) {
+            if (g_hudTileColorCount >= kMaxHudTileColors) {
+                return;
+            }
+            entry = &g_hudTileColors[g_hudTileColorCount++];
+            entry->material = material;
+            entry->size = 0;
+            entry->valid = false;
+        }
+
+        if (!entry->valid || entry->size != size ||
+            memcmp(bytes, entry->last, size) != 0) {
+            memcpy(entry->base, bytes, size);
+            entry->size = size;
+            entry->valid = true;
+        }
+
+        memcpy(bytes, entry->base, size);
+        if (linear) {
+            float* values = (float*)bytes;
+            values[0] *= 0.5f;
+            values[1] *= 0.5f;
+            values[2] *= 0.5f;
+        } else {
+            bytes[0] = (unsigned char)(bytes[0] / 2);
+            bytes[1] = (unsigned char)(bytes[1] / 2);
+            bytes[2] = (unsigned char)(bytes[2] / 2);
+        }
+        memcpy(entry->last, bytes, size);
+
+        if (g_hudTileColorLogs < 8) {
+            Log(EE_LEVEL_INFO,
+                "hudscale: tile colour material=%08X linear=%d scaled to 50%%",
+                material, linear ? 1 : 0);
+            ++g_hudTileColorLogs;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+unsigned g_hudMaterialScalarLogs = 0;
+unsigned g_seenHudMaterials[64];
+int g_seenHudMaterialCount = 0;
+
+bool MarkHudMaterialSeen(unsigned material) {
+    for (int i = 0; i < g_seenHudMaterialCount; ++i) {
+        if (g_seenHudMaterials[i] == material) {
+            return false;
+        }
+    }
+    if (g_seenHudMaterialCount >= 64) {
+        return false;
+    }
+    g_seenHudMaterials[g_seenHudMaterialCount++] = material;
+    return true;
+}
+
+void LogHudMaterialScalars(unsigned material, float width, float height) {
+    if (!material) {
+        return;
+    }
+    unsigned char* data = NULL;
+    int count = 0;
+    int maximum = 0;
+    unsigned headerOffset = 0;
+    if (!FindScalarParameterArray((void*)material, &data, &count, &maximum,
+                                  &headerOffset) ||
+        !data || count <= 0) {
+        Log(EE_LEVEL_INFO,
+            "hudscale: material %08X W=%g H=%g has no scalar array",
+            material, width, height);
+        return;
+    }
+    Log(EE_LEVEL_INFO,
+        "hudscale: material %08X W=%g H=%g scalars=%d header=%u",
+        material, width, height, count, headerOffset);
+    const int limit = count < 16 ? count : 16;
+    for (int i = 0; i < limit; ++i) {
+        const UEScalarValue* entry =
+            (const UEScalarValue*)(data + (size_t)i * sizeof(UEScalarValue));
+        Log(EE_LEVEL_INFO, "    scalar[%d] name=%d:%d \"%s\" value=%g", i,
+            entry->name.index, entry->name.number, ResolveFName(entry->name),
+            entry->value);
+    }
+}
+
 extern "C" void NoteTileCall(const unsigned* p) {
     __try {
         /* Final safety gate: with the master switch off, no HUD/UI text or tile
@@ -3835,6 +4413,7 @@ extern "C" void NoteTileCall(const unsigned* p) {
         }
         const unsigned ret = p[0];
         const unsigned item = p[1];
+        SetActiveFCanvas((void*)(uintptr_t)item);
         const float x = *(const float*)&p[2];
         const float y = *(const float*)&p[3];
         const float w = *(const float*)&p[4];
@@ -3845,6 +4424,12 @@ extern "C" void NoteTileCall(const unsigned* p) {
         const float vl = *(const float*)&p[9];
         const unsigned colour = p[10];
         const unsigned material = p[11];
+        /* Tile-colour scaling is disabled: it dimmed menu highlights but not
+           the HUD bars. The bars use the material xMultiplier below. */
+        if (material != 0 && w >= 40.0f && w <= 800.0f &&
+            h >= 4.0f && h <= 120.0f && MarkHudMaterialSeen(material)) {
+            LogHudMaterialScalars(material, w, h);
+        }
 
         /* Diagnostic for the EXTRAS panel: the generic tile log is capped, and
            the blue panel is a large quad that can fall past it. Record every
@@ -3963,6 +4548,15 @@ extern "C" __declspec(naked) void UiTileTextDetour() {
         popad
 
         push eax
+        /* Photo mode: collapse every UI tile (menu panels, labels drawn as
+           pre-rendered line quads, button glyphs) to zero size. The args are
+           (ret, item, x, y, w, h, ...) at [esp], so after this push w is
+           [esp+0x14] and h is [esp+0x18]. */
+        cmp dword ptr [g_hideUi], 0
+        je hide_done
+        mov dword ptr [esp + 0x14], 0
+        mov dword ptr [esp + 0x18], 0
+    hide_done:
         mov eax, dword ptr [esp + 4]
         cmp eax, dword ptr [g_uiTileReturn]
         jne pass
@@ -4668,6 +5262,10 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
         if (strstr(key, "EXTRAS")) {
             g_extrasUntil = GetTickCount() + 1200;
         }
+        /* Any frontend text (Press To Start, legal strip, loading, mission
+           name, select prompt) means the frontend is still on screen. The
+           display uses this timestamp to keep the upscaler off the menu. */
+        g_lastMenuBackgroundTick = GetTickCount();
 
         float height = g_hudCanvasHeight;
         if (height <= 0.0f) {
@@ -5284,6 +5882,15 @@ extern "C" __declspec(dllexport) unsigned __cdecl EELastHudUpdateTick(void) {
     return g_lastHudUpdateTick;
 }
 
+extern "C" __declspec(dllexport) int __cdecl EEGetHideUi(void) {
+    return (int)g_hideUi;
+}
+
+extern "C" __declspec(dllexport) void __cdecl EESetHideUi(int enabled) {
+    g_hideUi = enabled ? 1u : 0u;
+    Log(EE_LEVEL_INFO, "hudscale: hide all UI %s", enabled ? "on" : "off");
+}
+
 /* ---- frontend capture aspect ----------------------------------------------
    The main-menu character is captured into a square 1024x1024 target and the UI
    then stretches it across 16:9, which widened the face by about 1.78x. The
@@ -5385,8 +5992,8 @@ extern "C" __declspec(dllexport) float __cdecl EEMenuCaptureGetHFov(void) {
 }
 
 extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetHFov(float degrees) {
-    if (degrees < 20.0f) degrees = 20.0f;
-    if (degrees > 120.0f) degrees = 120.0f;
+    if (degrees < 10.0f) degrees = 10.0f;
+    if (degrees > 150.0f) degrees = 150.0f;
     g_menuHFov = degrees;
     if (!g_iniPath.empty()) {
         char text[16];
@@ -5404,8 +6011,8 @@ extern "C" __declspec(dllexport) int __cdecl EEMenuCapturePerMille(void) {
 /* Called by hudgui's slider. Writes the live value the patched projection reads,
    so the change is immediate, and persists it for the next launch. */
 extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetPerMille(int perMille) {
-    if (perMille < 500) perMille = 500;
-    if (perMille > 700) perMille = 700;
+    if (perMille < 400) perMille = 400;
+    if (perMille > 1200) perMille = 1200;
     g_menuCaptureDivider = (float)perMille / 1000.0f;
     if (!g_iniPath.empty()) {
         char text[16];
@@ -5473,4 +6080,13 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
             "inert, so the HUD is the game's own");
     }
     return 1;
+}
+
+/* The frontend/menu is a 3D background with its own ring widget. It is drawn
+   every frontend frame; gameplay does not touch that widget. The display
+   plugin uses this to keep the upscaler and its projection jitter off the
+   menu. A 2 s window covers menu animation stalls; it clears shortly after
+   the first gameplay frame. */
+extern "C" __declspec(dllexport) int EEGameIsFrontend() {
+    return (GetTickCount() - g_lastMenuBackgroundTick) < 500 ? 1 : 0;
 }

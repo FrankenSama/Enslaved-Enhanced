@@ -31,6 +31,7 @@ typedef HRESULT (WINAPI *DirectInput8CreateFn)(HINSTANCE, DWORD, REFIID,
 
 HMODULE              g_realDll = NULL;
 DirectInput8CreateFn g_realCreate = NULL;
+bool                 g_tried = false;
 
 /* Loads %SystemRoot%\SysWOW64\dinput8.dll (System32 is redirected for a
    32-bit process) and resolves the one function we forward.
@@ -42,6 +43,10 @@ bool EnsureRealDll() {
     if (g_realCreate) {
         return true;
     }
+    if (g_tried) {
+        return false;
+    }
+    g_tried = true;
 
     char directory[MAX_PATH];
     const UINT length = GetSystemDirectoryA(directory, MAX_PATH);
