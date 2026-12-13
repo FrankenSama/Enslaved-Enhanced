@@ -433,7 +433,6 @@ unsigned g_ringMaterialCount = 0;
 bool g_ringMaterialLogged = false;
 
 extern void* g_menuBackground;
-extern DWORD g_lastMenuBackgroundTick;
 extern void* g_ringIntroMI;
 extern void* g_ringStaticMI;
 extern void* g_ringCurrentMI;
@@ -2144,7 +2143,6 @@ bool g_isRingTile = false;
 unsigned g_tileSequence = 0;
 unsigned g_ringTileSequence = 0;
 void* g_menuBackground = NULL;
-DWORD g_lastMenuBackgroundTick = 0;
 void* g_ringIntroMI = NULL;
 void* g_ringStaticMI = NULL;
 void* g_ringCurrentMI = NULL;
@@ -5263,9 +5261,7 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
             g_extrasUntil = GetTickCount() + 1200;
         }
         /* Any frontend text (Press To Start, legal strip, loading, mission
-           name, select prompt) means the frontend is still on screen. The
-           display uses this timestamp to keep the upscaler off the menu. */
-        g_lastMenuBackgroundTick = GetTickCount();
+           name, select prompt) means the frontend is still on screen. */
 
         float height = g_hudCanvasHeight;
         if (height <= 0.0f) {
@@ -6082,11 +6078,4 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     return 1;
 }
 
-/* The frontend/menu is a 3D background with its own ring widget. It is drawn
-   every frontend frame; gameplay does not touch that widget. The display
-   plugin uses this to keep the upscaler and its projection jitter off the
-   menu. A 2 s window covers menu animation stalls; it clears shortly after
-   the first gameplay frame. */
-extern "C" __declspec(dllexport) int EEGameIsFrontend() {
-    return (GetTickCount() - g_lastMenuBackgroundTick) < 500 ? 1 : 0;
-}
+/* End of plugin. */

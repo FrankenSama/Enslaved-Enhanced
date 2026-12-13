@@ -387,11 +387,6 @@ struct VisualValues {
     float saturation;
     int msaa;
     int renderScale;
-    int contactEnabled;
-    float contactStrength;
-    float contactBias;
-    float contactThickness;
-    int contactDebug;
     int bloomEnabled;
     float bloomThreshold;
     float bloomKnee;
@@ -408,19 +403,15 @@ struct VisualValues {
     float motionMaxBlur;
     float shadowBias;
     float shadowSlopeBias;
-    int upscalerEnabled;
-    int upscalerMotion;
     float mipBias;
     float sharpen;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 0.35f, 3.0f, 60.0f, 0, 1,
-                                1.15f, 0.8f, 1.0f, 1.0f, 1, 1.0f, 60.0f, 0, 0,
-                                180.0f, 1, 1.0f, 0.02f, 0.0005f, 2.0f, 1, 1, -1.0f,
-                                0.15f };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 0.35f, 3.0f, 60.0f, 0, 1,
-                                 1.15f, 0.8f, 1.0f, 1.0f, 1, 1.0f, 60.0f, 0, 0,
-                                 180.0f, 1, 1.0f, 0.02f, 0.0005f, 2.0f, 1, 1, -1.0f,
-                                 0.15f };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+                                1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
+                                0.0005f, 2.0f, -1.0f, 0.15f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+                                 1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
+                                 0.0005f, 2.0f, -1.0f, 0.15f };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -439,21 +430,6 @@ void LoadVisualValues() {
                                                 g_visualsIniPath.c_str());
     g_visualValues.renderScale = GetPrivateProfileIntA(
         "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
-    g_visualValues.contactEnabled =
-        GetPrivateProfileIntA("Visuals", "ContactShadows", 1,
-                              g_visualsIniPath.c_str());
-    GetPrivateProfileStringA("Visuals", "ContactStrength", "0.35", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.contactStrength = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "ContactBias", "3", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.contactBias = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "ContactThickness", "60", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.contactThickness = (float)atof(buffer);
-    g_visualValues.contactDebug = GetPrivateProfileIntA("Visuals", "ContactDebug",
-                                                        0,
-                                                        g_visualsIniPath.c_str());
     g_visualValues.bloomEnabled = GetPrivateProfileIntA("Visuals", "Bloom", 1,
                                                         g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "BloomThreshold", "1.15", buffer,
@@ -497,12 +473,6 @@ void LoadVisualValues() {
     GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "2.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visualValues.shadowSlopeBias = (float)atof(buffer);
-    g_visualValues.upscalerEnabled =
-        GetPrivateProfileIntA("Visuals", "Upscaler", 1,
-                              g_visualsIniPath.c_str()) != 0 ? 1 : 0;
-    g_visualValues.upscalerMotion =
-        GetPrivateProfileIntA("Visuals", "UpscalerMotion", 1,
-                              g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visualValues.mipBias = (float)atof(buffer);
@@ -553,29 +523,6 @@ void FlushVisualValues(bool force) {
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
                     g_visualValues.renderScale);
         WritePrivateProfileStringA("Visuals", "Supersampling", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.contactEnabled != g_visualWritten.contactEnabled) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.contactEnabled);
-        WritePrivateProfileStringA("Visuals", "ContactShadows", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.contactStrength != g_visualWritten.contactStrength) {
-        WriteVisualFloat("ContactStrength", g_visualValues.contactStrength);
-    }
-    if (g_visualValues.contactBias != g_visualWritten.contactBias) {
-        WriteVisualFloat("ContactBias", g_visualValues.contactBias);
-    }
-    if (g_visualValues.contactThickness != g_visualWritten.contactThickness) {
-        WriteVisualFloat("ContactThickness", g_visualValues.contactThickness);
-    }
-    if (g_visualValues.contactDebug != g_visualWritten.contactDebug) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.contactDebug);
-        WritePrivateProfileStringA("Visuals", "ContactDebug", text,
                                    g_visualsIniPath.c_str());
     }
     if (g_visualValues.bloomEnabled != g_visualWritten.bloomEnabled) {
@@ -648,20 +595,6 @@ void FlushVisualValues(bool force) {
     }
     if (g_visualValues.shadowSlopeBias != g_visualWritten.shadowSlopeBias) {
         WriteVisualFloat("ShadowSlopeBias", g_visualValues.shadowSlopeBias);
-    }
-    if (g_visualValues.upscalerEnabled != g_visualWritten.upscalerEnabled) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.upscalerEnabled);
-        WritePrivateProfileStringA("Visuals", "Upscaler", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.upscalerMotion != g_visualWritten.upscalerMotion) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.upscalerMotion);
-        WritePrivateProfileStringA("Visuals", "UpscalerMotion", text,
-                                   g_visualsIniPath.c_str());
     }
     if (g_visualValues.mipBias != g_visualWritten.mipBias) {
         WriteVisualFloat("MipBias", g_visualValues.mipBias);
@@ -1136,23 +1069,12 @@ void DrawPanel() {
             ImGui::TextDisabled("Depth guard 60; game Motion Blur must be on.");
 
             ImGui::Separator();
-            bool upscaler = g_visualValues.upscalerEnabled != 0;
-            if (ImGui::Checkbox("DLAA (upscaler)", &upscaler)) {
-                g_visualValues.upscalerEnabled = upscaler ? 1 : 0;
-            }
-            bool upscalerMotion = g_visualValues.upscalerMotion != 0;
-            if (ImGui::Checkbox("Upscaler motion (native velocity)",
-                                &upscalerMotion)) {
-                g_visualValues.upscalerMotion = upscalerMotion ? 1 : 0;
-            }
             ImGui::SliderFloat("Texture LOD bias", &g_visualValues.mipBias,
                                -3.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("Scene sharpen", &g_visualValues.sharpen,
                                0.0f, 1.0f, "%.2f");
-            ImGui::TextDisabled("Toggle DLAA live for A/B screenshots.");
-            ImGui::TextDisabled("LOD bias restores scene texture detail at 1:1.");
+            ImGui::TextDisabled("LOD bias restores scene texture detail.");
             ImGui::TextDisabled("Sharpen: pre-DOF mask on the resolved scene colour.");
-            ImGui::TextDisabled("Helper restarts on the next enabled frame.");
 
             ImGui::Separator();
             ImGui::TextDisabled("Specular AA: baked into the light shaders (0.50 / 64).");
@@ -1173,7 +1095,6 @@ void DrawPanel() {
                 }
             }
             ImGui::TextDisabled("Pause with Esc, then tick this to see the frozen world.");
-            ImGui::TextDisabled("Contact shadows: not viable in this pass; pending light-pass work.");
             ImGui::EndTabItem();
         }
 

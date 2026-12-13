@@ -64,7 +64,7 @@
 #include <vector>
 
 #include "core/hook.h"
-#include "core/upscaler_client.h"
+#include "core/dxvk_interop.h"
 #include "core/msaa_resolve.h"
 #include "include/eeloader_api.h"
 
@@ -84,18 +84,12 @@ const int kVtablePresent         = 17;
 const int kVtableSetSamplerState = 69;
 const int kVtableClear            = 43;
 /* Verified against Windows Kits 10.0.26100.0 shared\d3d9.h: SetFVF 89,
-   GetFVF 90, CreateVertexShader 91; SetIndices 104, GetIndices 105,
-   CreatePixelShader 106. (90/105 hooked GetFVF/GetIndices - the original
-   reason the shader probe never logged anything.) */
-const int kVtableCreateVertexShader = 91;
+   GetFVF 90, SetIndices 104, GetIndices 105, CreatePixelShader 106.
+   (90/105 hooked GetFVF/GetIndices - the original reason the shader probe
+   never logged anything.) */
 const int kVtableCreatePixelShader = 106;
 const int kVtableSetPixelShader = 107;
 const int kVtableSetPixelShaderConstantF = 109;
-/* SetVertexShader 92, SetVertexShaderConstantF 94. The vertex-constant hook is
-   what applies the TAA projection jitter; it is installed only when TAA is
-   enabled, so the normal path keeps its original cost. */
-const int kVtableSetVertexShader = 92;
-const int kVtableSetVertexShaderConstantF = 94;
 const int kVtableSetRenderTarget  = 37;
 const int kVtableGetRenderTarget  = 38;
 const int kVtableSetDepthStencil  = 39;
@@ -115,8 +109,6 @@ typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9*, const RECT*,
                                                const RGNDATA*);
 typedef HRESULT (STDMETHODCALLTYPE *SetSamplerStateFn)(
     IDirect3DDevice9*, DWORD, D3DSAMPLERSTATETYPE, DWORD);
-typedef HRESULT (STDMETHODCALLTYPE *CreateVertexShaderFn)(
-    IDirect3DDevice9*, const DWORD*, IDirect3DVertexShader9**);
 typedef HRESULT (STDMETHODCALLTYPE *CreatePixelShaderFn)(
     IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
 typedef HRESULT (STDMETHODCALLTYPE *SetRenderTargetFn)(
@@ -137,7 +129,6 @@ CreateDeviceFn    g_realCreateDevice = NULL;
 ResetFn           g_realReset = NULL;
 PresentFn         g_realPresent = NULL;
 SetSamplerStateFn g_realSetSamplerState = NULL;
-CreateVertexShaderFn g_realCreateVertexShader = NULL;
 CreatePixelShaderFn  g_realCreatePixelShader = NULL;
 SetRenderTargetFn    g_realSetRenderTarget = NULL;
 GetRenderTargetFn    g_realGetRenderTarget = NULL;
@@ -146,17 +137,6 @@ GetDepthStencilFn    g_realGetDepthStencil = NULL;
 SetTextureFn         g_realSetTexture = NULL;
 ClearFn              g_realClear = NULL;
 
-/* Clears the negative scene LOD bias from every sampler stage. The engine's
-   sampler-state cache still believes the stage holds its own value, so writing
-   zero back here keeps post-process and HUD textures on their normal mips. */
-void ResetSceneMipBias(IDirect3DDevice9* device) {
-    if (!g_realSetSamplerState || !device) {
-        return;
-    }
-    for (DWORD stage = 0; stage < 16; ++stage) {
-        g_realSetSamplerState(device, stage, D3DSAMP_MIPMAPLODBIAS, 0);
-    }
-}
 
 typedef HRESULT (STDMETHODCALLTYPE *SetPixelShaderFn)(
     IDirect3DDevice9*, IDirect3DPixelShader9*);
@@ -164,13 +144,6 @@ typedef HRESULT (STDMETHODCALLTYPE *SetPixelShaderConstantFFn)(
     IDirect3DDevice9*, UINT, const float*, UINT);
 SetPixelShaderFn          g_realSetPixelShader = NULL;
 SetPixelShaderConstantFFn g_realSetPixelShaderConstantF = NULL;
-
-typedef HRESULT (STDMETHODCALLTYPE *SetVertexShaderFn)(
-    IDirect3DDevice9*, IDirect3DVertexShader9*);
-typedef HRESULT (STDMETHODCALLTYPE *SetVertexShaderConstantFFn)(
-    IDirect3DDevice9*, UINT, const float*, UINT);
-SetVertexShaderFn          g_realSetVertexShader = NULL;
-SetVertexShaderConstantFFn g_realSetVertexShaderConstantF = NULL;
 
 typedef HRESULT (STDMETHODCALLTYPE *DrawPrimitiveFn)(
     IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
@@ -220,11 +193,6 @@ struct VisualSettings {
     float saturation;
     unsigned msaa;
     unsigned renderScale;   /* percent of total pixels; >100 = SSAA */
-    int contactEnabled;     /* 1 = contact shadows in the shadow pass */
-    float contactStrength;
-    float contactBias;
-    float contactThickness;
-    int contactDebug;
     int bloomEnabled;
     float bloomThreshold;
     float bloomKnee;
@@ -241,21 +209,12 @@ struct VisualSettings {
     float motionMaxBlur;
     float shadowBias;       /* receiver-side constant shadow depth bias */
     float shadowSlopeBias;  /* receiver-side slope-scaled shadow bias */
-    int taaEnabled;         /* experimental: temporal accumulation in the uber post */
-    float taaWeight;        /* history weight, 0..0.5 */
-    int taaDebug;           /* 1 = output the reprojection error instead of the blend */
-    int taaJitter;          /* 1 = Halton jitter the main view-projection */
-    int upscalerProbe;      /* 1 = one-shot 4K scene round trip through the helper */
-    int upscalerProbeFrame; /* post draws to wait before the probe runs */
-    int upscalerEnabled;    /* 1 = per-frame scene -> helper -> scene pipeline */
-    int upscalerMotion;     /* 1 = add the native velocity buffer to the motion field */
-    float mipBias;          /* negative texture LOD bias for the scene pass */
+    float mipBias;          /* negative texture LOD bias */
     float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
 };
-VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 0.35f, 3.0f, 60.0f, 0, 1, 1.15f,
-                             0.8f, 1.0f, 1.0f, 1, 1.0f, 60.0f, 0, 0, 1.0f, 1,
-                             1.0f, 0.02f, 0.0005f, 2.0f, 0, 0.10f, 0, 1, 0, 240, 0, 1,
-                             -1.0f, 0.15f };
+VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+                             1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
+                             0.0005f, 2.0f, -1.0f, 0.15f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -264,129 +223,11 @@ DWORD g_lastVisualsRead = 0;
    code further down. */
 IDirect3DPixelShader9* g_postShaders[8] = { NULL };
 unsigned g_postShaderCount = 0;
-/* The DOF-off gameplay uber post (D468B043). The frontend/menu uses
-   76621975; the upscaler skips it so the menu keeps its own look. */
+/* The DOF-off gameplay uber post (D468B043); the frontend/menu uses 76621975. */
 IDirect3DPixelShader9* g_gameplayPostShader = NULL;
 IDirect3DPixelShader9* g_menuPostShader = NULL;
 IDirect3DPixelShader9* g_currentPixelShader = NULL;
-/* UE3's MotionVelocityShader pixel shader. It writes the per-object velocity
-   buffer the motion-blur pass consumes; the TAA path can reuse that buffer for
-   dynamic objects once its render target is known. The engine creates more
-   than one instance, so keep a small list. */
 void Log(int level, const char* format, ...);
-IDirect3DPixelShader9* g_velocityShaders[4] = { NULL };
-unsigned g_velocityShaderCount = 0;
-
-/* The velocity pass writes A8R8G8B8 3840x2160 (format 21) and its own D24S8
-   depth. The plugin keeps one copy of that buffer for the TAA pass. */
-IDirect3DTexture9* g_velocityTexture = NULL;
-IDirect3DSurface9* g_velocitySurface = NULL;
-IDirect3DSurface9* g_velocityTarget = NULL;
-/* True when the world's velocity pass ran this presented frame. It is the
-   authoritative "we are in gameplay" signal: the menu/pause does not run it,
-   while HUD text does run every frame in play. */
-bool g_velocityCapturedThisFrame = false;
-unsigned g_velocityWidth = 0;
-unsigned g_velocityHeight = 0;
-D3DFORMAT g_velocityFormat = D3DFMT_UNKNOWN;
-
-void ReleaseVelocityTarget() {
-    if (g_velocityTarget) {
-        g_velocityTarget->Release();
-        g_velocityTarget = NULL;
-    }
-}
-
-void ReleaseVelocityTexture() {
-    ReleaseVelocityTarget();
-    if (g_velocitySurface) {
-        g_velocitySurface->Release();
-        g_velocitySurface = NULL;
-    }
-    if (g_velocityTexture) {
-        g_velocityTexture->Release();
-        g_velocityTexture = NULL;
-    }
-    g_velocityWidth = 0;
-    g_velocityHeight = 0;
-    g_velocityFormat = D3DFMT_UNKNOWN;
-}
-
-bool EnsureVelocityTexture(IDirect3DDevice9* device,
-                           const D3DSURFACE_DESC& desc) {
-    if (g_velocityTexture && g_velocitySurface &&
-        g_velocityWidth == desc.Width && g_velocityHeight == desc.Height &&
-        g_velocityFormat == desc.Format) {
-        return true;
-    }
-    ReleaseVelocityTexture();
-    if (FAILED(device->CreateTexture(desc.Width, desc.Height, 1,
-                                     D3DUSAGE_RENDERTARGET, desc.Format,
-                                     D3DPOOL_DEFAULT, &g_velocityTexture,
-                                     NULL)) ||
-        !g_velocityTexture) {
-        return false;
-    }
-    if (FAILED(g_velocityTexture->GetSurfaceLevel(0, &g_velocitySurface)) ||
-        !g_velocitySurface) {
-        ReleaseVelocityTexture();
-        return false;
-    }
-    g_velocityWidth = desc.Width;
-    g_velocityHeight = desc.Height;
-    g_velocityFormat = desc.Format;
-    return true;
-}
-
-void CaptureVelocityBuffer(IDirect3DDevice9* device) {
-    if (!g_velocityTarget || !g_velocitySurface) {
-        return;
-    }
-    const HRESULT result = device->StretchRect(
-        g_velocityTarget, NULL, g_velocitySurface, NULL, D3DTEXF_NONE);
-    if (result == D3D_OK) {
-        g_velocityCapturedThisFrame = true;
-    }
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        Log(result == D3D_OK ? EE_LEVEL_INFO : EE_LEVEL_WARN,
-            "display: velocity buffer capture %s (0x%08X, %ux%u format %u)",
-            result == D3D_OK ? "OK" : "failed", (unsigned)result,
-            g_velocityWidth, g_velocityHeight, (unsigned)g_velocityFormat);
-    }
-    ReleaseVelocityTarget();
-}
-
-bool IsVelocityShader(IDirect3DPixelShader9* shader) {
-    if (!shader) {
-        return false;
-    }
-    for (unsigned i = 0; i < g_velocityShaderCount; ++i) {
-        if (g_velocityShaders[i] == shader) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void RememberVelocityTarget(IDirect3DDevice9* device) {
-    if (g_velocityTarget) {
-        return;
-    }
-    IDirect3DSurface9* target = NULL;
-    if (FAILED(device->GetRenderTarget(0, &target)) || !target) {
-        return;
-    }
-    D3DSURFACE_DESC desc;
-    ZeroMemory(&desc, sizeof(desc));
-    if (SUCCEEDED(target->GetDesc(&desc)) &&
-        EnsureVelocityTexture(device, desc)) {
-        g_velocityTarget = target;   /* keep the AddRef */
-        return;
-    }
-    target->Release();
-}
 /* Shadow-projection shaders that carry EE_ShadowParams (c200). */
 IDirect3DPixelShader9* g_shadowShaders[32] = { NULL };
 unsigned g_shadowShaderCount = 0;
@@ -453,41 +294,6 @@ void ReadVisualsIni() {
     if (g_visuals.renderScale > 400) {
         g_visuals.renderScale = 400;
     }
-
-
-    g_visuals.contactEnabled =
-        GetPrivateProfileIntA("Visuals", "ContactShadows", 1,
-                              g_visualsIniPath.c_str());
-    GetPrivateProfileStringA("Visuals", "ContactStrength", "0.35", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.contactStrength = (float)atof(buffer);
-    if (g_visuals.contactStrength < 0.0f) {
-        g_visuals.contactStrength = 0.0f;
-    }
-    if (g_visuals.contactStrength > 1.0f) {
-        g_visuals.contactStrength = 1.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ContactBias", "3", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.contactBias = (float)atof(buffer);
-    if (g_visuals.contactBias < 0.0f) {
-        g_visuals.contactBias = 0.0f;
-    }
-    if (g_visuals.contactBias > 40.0f) {
-        g_visuals.contactBias = 40.0f;
-    }
-    GetPrivateProfileStringA("Visuals", "ContactThickness", "60", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.contactThickness = (float)atof(buffer);
-    if (g_visuals.contactThickness < 5.0f) {
-        g_visuals.contactThickness = 5.0f;
-    }
-    if (g_visuals.contactThickness > 300.0f) {
-        g_visuals.contactThickness = 300.0f;
-    }
-    g_visuals.contactDebug =
-        GetPrivateProfileIntA("Visuals", "ContactDebug", 0,
-                              g_visualsIniPath.c_str());
 
     g_visuals.bloomEnabled =
         GetPrivateProfileIntA("Visuals", "Bloom", 1, g_visualsIniPath.c_str());
@@ -600,37 +406,6 @@ void ReadVisualsIni() {
         g_visuals.shadowSlopeBias = 8.0f;
     }
 
-    /* Experimental temporal AA. Off by default; the shader blobs are local
-       experiment files, not part of the normal install. */
-    g_visuals.taaEnabled = GetPrivateProfileIntA(
-        "Visuals", "Taa", 0, g_visualsIniPath.c_str());
-    GetPrivateProfileStringA("Visuals", "TaaWeight", "0.10", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visuals.taaWeight = (float)atof(buffer);
-    if (g_visuals.taaWeight < 0.0f) {
-        g_visuals.taaWeight = 0.0f;
-    }
-    if (g_visuals.taaWeight > 0.5f) {
-        g_visuals.taaWeight = 0.5f;
-    }
-    g_visuals.taaDebug = GetPrivateProfileIntA(
-        "Visuals", "TaaDebug", 0, g_visualsIniPath.c_str());
-    g_visuals.taaJitter = GetPrivateProfileIntA(
-        "Visuals", "TaaJitter", 1, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
-
-    /* One-shot 4K scene-colour round trip through the 64-bit helper. Off by
-       default; it is a transport probe, not a shipping effect. */
-    g_visuals.upscalerProbe = GetPrivateProfileIntA(
-        "Visuals", "UpscalerProbe", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
-    g_visuals.upscalerProbeFrame = (int)GetPrivateProfileIntA(
-        "Visuals", "UpscalerProbeFrame", 240, g_visualsIniPath.c_str());
-    if (g_visuals.upscalerProbeFrame < 1) {
-        g_visuals.upscalerProbeFrame = 1;
-    }
-    g_visuals.upscalerEnabled = GetPrivateProfileIntA(
-        "Visuals", "Upscaler", 0, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
-    g_visuals.upscalerMotion = GetPrivateProfileIntA(
-        "Visuals", "UpscalerMotion", 1, g_visualsIniPath.c_str()) != 0 ? 1 : 0;
     GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.mipBias = (float)atof(buffer);
@@ -742,1042 +517,6 @@ void Log(int level, const char* format, ...) {
     if (g_api && g_api->Log) {
         g_api->Log(level, buffer);
     }
-}
-
-/* ---------------------------------------------------------------------------
-   Experimental temporal AA
-   ---------------------------------------------------------------------------
-   The upscaler work needs a proven jitter + reprojection path before a 64-bit
-   DLAA/FSR/XeSS helper is worth building. This block is that proof, kept in the
-   release plugin only so the DXVK build can test it locally:
-
-     - The main view-projection upload is detected by the *shader's own CTAB*
-       (`ViewProjectionMatrix` at a float4 register), not by the register number
-       alone. The shadow-depth pass uses a different uniform (`ProjectionMatrix`),
-       so it is not jittered.
-     - A Halton (2,3) sub-pixel offset is added to the projection's x/y offset
-       term before the real `SetVertexShaderConstantF`.
-     - The uber post reprojects the previous frame through the depth it already
-       carries and the previous view-projection, then blends with a clamped
-       history texture. The display plugin copies the post target into that
-       texture immediately after the post draw, before the HUD is drawn.
-
-   Everything is off unless `Visuals\Taa=1` in visuals.ini. The shader blobs are
-   `shaderinject\76621975.bin` and `shaderinject\25CB6DAD.bin`.
-   --------------------------------------------------------------------------- */
-struct TaaState {
-    bool enabled;
-    IDirect3DTexture9* history;
-    IDirect3DSurface9* historySurface;
-    IDirect3DTexture9* sceneCopy;
-    IDirect3DSurface9* sceneCopySurface;
-    unsigned width;
-    unsigned height;
-    D3DFORMAT format;
-    bool historyValid;
-    bool armed;
-    bool inCopy;
-    bool sceneCopiedThisFrame;
-    bool debug;
-    bool currentValid;
-    bool capturedThisFrame;
-    bool capturedCameraThisFrame;
-    bool prevValid;
-    bool resetNextFrame;
-    bool haveCamera;
-    bool prevCameraValid;
-    float cameraPos[3];
-    float prevCameraPos[3];
-    float screenScaleBias[4];
-    float minMaxZ[4];
-    bool havePostConstants;
-    float currentVP[4][4];
-    float prevVP[4][4];
-    /* Unjittered camera matrices for the upscaler motion field. DLAA takes
-       jitter separately, so its motion vectors must exclude the subpixel
-       offset. inverseCurrentVP is the row-vector inverse of currentVP. */
-    float currentVPUnjittered[4][4];
-    float prevVPUnjittered[4][4];
-    float inverseCurrentVPUnjittered[4][4];
-    bool currentUnjitteredValid;
-    bool prevUnjitteredValid;
-    bool inverseUnjitteredValid;
-    /* Per-frame jitter and the last main view-projection register, so the
-       display can re-upload a jittered matrix when the engine reuses its own. */
-    float frameJitterX;
-    float frameJitterY;
-    bool frameJitterValid;
-    unsigned lastVpIndex;
-    unsigned lastVpCount;
-    /* Latest ambiguous (camera-less) view-projection upload. If the matching
-       CameraPosition arrives at c4, it is re-uploaded jittered and becomes the
-       main view, replacing a shadow pass captured earlier in the frame. */
-    float pendingVP[4][4];
-    unsigned pendingVpIndex;
-    unsigned pendingVpCount;
-    bool pendingValid;
-    IDirect3DVertexShader9* pendingShader;
-    float vpScore;
-    unsigned frameIndex;
-};
-
-TaaState g_taa = {};
-bool g_taaInitialised = false;
-
-/* The projection jitter applied this frame, in input pixels. The upscaler
-   sends the same values to DLAA; 0 when jitter is off. */
-float g_upscalerJitterX = 0.0f;
-float g_upscalerJitterY = 0.0f;
-/* True only after a gameplay-post frame has run. The menu/frontend must not
-   be jittered: the upscaler is gated off there, so an uncompensated jitter
-   makes the 3D frontend hologram flicker. */
-bool g_upscalerGameplayFrame = false;
-/* True once the upscaler has run for the current presented frame. The engine
-   can draw the uber post more than once per frame; without this, DLAA ran on
-   the same frame two or three times, halving the frame rate and causing the
-   4-5 s hitches. */
-bool g_upscalerProcessedThisFrame = false;
-/* True from the main camera view-projection upload until the uber post. The
-   scene pass samples its textures through this window so the negative LOD
-   bias never touches post-process or HUD samplers. */
-bool g_sceneActive = false;
-/* MinZ_MaxZRatio.z/w from the uber post's c2; the helper's depth pass needs
-   them to turn the scene alpha (linear W) into device depth. */
-float g_upscalerMinZ = 0.1f;
-float g_upscalerMaxZ = 0.0001f;
-
-typedef void* (WINAPI *D3DXMatrixInverseFn)(void*, float*, const void*);
-D3DXMatrixInverseFn g_d3dxMatrixInverse = NULL;
-
-/* Vertex shaders that declare ViewProjectionMatrix. The lookup is a linear
-   scan: there are a few hundred shaders and the list is only read when a main
-   view-projection upload arrives. */
-struct TaaShaderInfo {
-    IDirect3DVertexShader9* shader;
-    unsigned registerIndex;
-    unsigned registerCount;
-    bool worldShader;
-};
-const int kMaxTaaShaders = 256;
-TaaShaderInfo g_taaShaders[kMaxTaaShaders];
-unsigned g_taaShaderCount = 0;
-IDirect3DVertexShader9* g_currentVertexShader = NULL;
-
-void ReleaseTaaHistory() {
-    if (g_taa.historySurface) {
-        g_taa.historySurface->Release();
-        g_taa.historySurface = NULL;
-    }
-    if (g_taa.history) {
-        g_taa.history->Release();
-        g_taa.history = NULL;
-    }
-    if (g_taa.sceneCopySurface) {
-        g_taa.sceneCopySurface->Release();
-        g_taa.sceneCopySurface = NULL;
-    }
-    if (g_taa.sceneCopy) {
-        g_taa.sceneCopy->Release();
-        g_taa.sceneCopy = NULL;
-    }
-    g_taa.width = 0;
-    g_taa.height = 0;
-    g_taa.format = D3DFMT_UNKNOWN;
-    g_taa.historyValid = false;
-    g_taa.sceneCopiedThisFrame = false;
-}
-
-void TaaReset() {
-    ReleaseTaaHistory();
-    g_taa.armed = false;
-    g_taa.inCopy = false;
-    g_taa.sceneCopiedThisFrame = false;
-    g_taa.currentValid = false;
-    g_taa.capturedThisFrame = false;
-    g_taa.capturedCameraThisFrame = false;
-    g_taa.pendingValid = false;
-    g_taa.prevValid = false;
-    g_taa.resetNextFrame = true;
-    g_taa.haveCamera = false;
-    g_taa.prevCameraValid = false;
-    g_taa.currentUnjitteredValid = false;
-    g_taa.prevUnjitteredValid = false;
-    g_taa.inverseUnjitteredValid = false;
-    g_taa.frameJitterValid = false;
-    g_taa.lastVpIndex = 0;
-    g_taa.lastVpCount = 0;
-    g_taa.vpScore = 0.0f;
-    g_taa.frameIndex = 0;
-}
-
-/* Reads the D3D9 CTAB comment in a token stream and returns the register the
-   shader gave `ViewProjectionMatrix`. The register is not assumed to be c0:
-   Enslaved's material shaders put it at c6, because the material system owns
-   the first six float4 slots. This is why the hook must ask the shader. */
-bool TaaFindViewProjection(const unsigned char* data, unsigned size,
-                           unsigned* index, unsigned* count,
-                           bool* worldShader) {
-    if (!data || size < 8) {
-        return false;
-    }
-    *worldShader = false;
-    const unsigned wordCount = size / 4;
-    const uint32_t* words = (const uint32_t*)data;
-    for (unsigned i = 0; i < wordCount; ) {
-        const uint32_t token = words[i];
-        if ((token & 0xFFFFu) == 0xFFFEu) {
-            const unsigned length = token >> 16;
-            if (i + 1u + length > wordCount) {
-                break;
-            }
-            const unsigned char* blob =
-                (const unsigned char*)(words + i + 1u);
-            const unsigned blobSize = length * 4u;
-            if (blobSize >= 28u && memcmp(blob, "CTAB", 4u) == 0) {
-                const uint32_t* header = (const uint32_t*)(blob + 4u);
-                const unsigned constants = header[3];
-                const unsigned constantInfo = header[4];
-                bool found = false;
-                bool hasCamera = false;
-                bool hasLocalToWorld = false;
-                for (unsigned c = 0; c < constants; ++c) {
-                    const unsigned char* entry =
-                        blob + 4u + constantInfo + c * 20u;
-                    if (entry + 20u > blob + blobSize) {
-                        break;
-                    }
-                    const uint32_t nameOffset =
-                        *(const uint32_t*)entry;
-                    const unsigned short registerSet =
-                        *(const unsigned short*)(entry + 4u);
-                    const unsigned short registerIndex =
-                        *(const unsigned short*)(entry + 6u);
-                    const unsigned short registerCount =
-                        *(const unsigned short*)(entry + 8u);
-                    const char* name =
-                        (const char*)(blob + 4u + nameOffset);
-                    if (name < (const char*)blob ||
-                        name >= (const char*)blob + blobSize) {
-                        continue;
-                    }
-                    if (strcmp(name, "CameraPosition") == 0) {
-                        hasCamera = true;
-                    }
-                    if (strcmp(name, "LocalToWorld") == 0) {
-                        hasLocalToWorld = true;
-                    }
-                    /* FLOAT4 = 2 in D3DXREGISTER_SET. */
-                    if (registerSet == 2u && registerCount == 4u &&
-                        strcmp(name, "ViewProjectionMatrix") == 0) {
-                        *index = registerIndex;
-                        *count = registerCount;
-                        found = true;
-                    }
-                }
-                /* The material base-pass family also binds CameraPosition and
-                   LocalToWorld; the UI/frontend shaders that reuse the name
-                   ViewProjectionMatrix do not. */
-                *worldShader = hasCamera || hasLocalToWorld;
-                return found;
-            }
-            i += 1u + length;
-        } else {
-            ++i;
-        }
-    }
-    return false;
-}
-
-void RememberTaaShader(IDirect3DVertexShader9* shader, unsigned index,
-                       unsigned count, bool worldShader) {
-    if (!shader || g_taaShaderCount >= (unsigned)kMaxTaaShaders) {
-        return;
-    }
-    g_taaShaders[g_taaShaderCount].shader = shader;
-    g_taaShaders[g_taaShaderCount].registerIndex = index;
-    g_taaShaders[g_taaShaderCount].registerCount = count;
-    g_taaShaders[g_taaShaderCount].worldShader = worldShader;
-    ++g_taaShaderCount;
-}
-
-bool GetTaaViewProjectionShader(IDirect3DVertexShader9* shader,
-                                unsigned* index, unsigned* count) {
-    if (!shader) {
-        return false;
-    }
-    for (unsigned i = 0; i < g_taaShaderCount; ++i) {
-        if (g_taaShaders[i].shader == shader) {
-            if (g_taaShaders[i].registerCount == 0 ||
-                !g_taaShaders[i].worldShader) {
-                return false;
-            }
-            *index = g_taaShaders[i].registerIndex;
-            *count = g_taaShaders[i].registerCount;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* D3DX matrix inverse returns a pointer (NULL on a singular matrix). The
-   game's own d3dx9_41.dll is already loaded, so no SDK headers are needed. */
-bool TaaInvertMatrix(const float matrix[4][4], float inverse[4][4]) {
-    if (!g_d3dxMatrixInverse) {
-        return false;
-    }
-    return g_d3dxMatrixInverse(&inverse[0][0], NULL, &matrix[0][0]) != NULL;
-}
-
-float TaaHalton(unsigned index, unsigned base) {
-    float result = 0.0f;
-    float fraction = 1.0f;
-    while (index > 0) {
-        fraction /= (float)base;
-        result += fraction * (float)(index % base);
-        index /= base;
-    }
-    return result;
-}
-
-/* Reject the degenerate 2D matrices the engine uploads before the world is
-   ready (all rotation/projection terms zero, only the 0.5/1 screen transform
-   set). They are not a camera view-projection and must not seed TAA history. */
-bool TaaMatrixIsUsable(const float* data) {
-    if (!data) {
-        return false;
-    }
-    const float magnitude =
-        fabsf(data[0]) + fabsf(data[1]) + fabsf(data[2]) +
-        fabsf(data[4]) + fabsf(data[5]) + fabsf(data[6]);
-    return magnitude > 1e-3f;
-}
-
-void TaaStoreCurrent(const float* data) {
-    for (unsigned row = 0; row < 4; ++row) {
-        for (unsigned col = 0; col < 4; ++col) {
-            g_taa.currentVP[row][col] = data[row * 4 + col];
-        }
-    }
-    g_taa.currentValid = true;
-}
-
-/* The DLAA motion field needs the camera pose without the Halton subpixel
-   offset: the helper unprojects the depth with this inverse and reprojects it
-   with the previous frame's matrix, and the jitter goes to DLSS separately. */
-void TaaStoreCurrentUnjittered(const float* data) {
-    for (unsigned row = 0; row < 4; ++row) {
-        for (unsigned col = 0; col < 4; ++col) {
-            g_taa.currentVPUnjittered[row][col] = data[row * 4 + col];
-        }
-    }
-    g_taa.currentUnjitteredValid = true;
-    g_taa.inverseUnjitteredValid =
-        TaaInvertMatrix(g_taa.currentVPUnjittered,
-                        g_taa.inverseCurrentVPUnjittered);
-}
-
-/* Applies the Halton offset to a stored row-major view-projection using the
-   same orientation tests as TaaCaptureAndJitter. */
-void TaaJitterMatrix(float matrix[4][4], float haltonX, float haltonY,
-                     unsigned width, unsigned height) {
-    if (!width || !height) {
-        return;
-    }
-    const float jitterX = haltonX * 2.0f / (float)width;
-    const float jitterY = haltonY * 2.0f / (float)height;
-    const bool rowVector =
-        fabsf(matrix[0][3]) < 1e-4f && fabsf(matrix[1][3]) < 1e-4f &&
-        fabsf(matrix[3][3] - 1.0f) < 1e-3f;
-    const bool rowMajor =
-        fabsf(matrix[0][3]) < 1e-4f && fabsf(matrix[1][3]) < 1e-4f &&
-        fabsf(matrix[3][3]) < 1e-2f &&
-        fabsf(fabsf(matrix[2][3]) - 1.0f) < 1e-3f;
-    const bool columnMajor =
-        fabsf(matrix[3][0]) < 1e-2f && fabsf(matrix[3][1]) < 1e-2f &&
-        fabsf(matrix[3][3]) < 1e-2f &&
-        fabsf(fabsf(matrix[3][2]) - 1.0f) < 1e-3f;
-    if (rowVector || rowMajor) {
-        matrix[2][0] += jitterX;
-        matrix[2][1] += jitterY;
-    } else if (columnMajor) {
-        matrix[0][2] += jitterX;
-        matrix[1][2] += jitterY;
-    }
-}
-
-/* The matrix is stored the way UE3's FMatrix is: row-major, and the shader
-   multiplies a row vector by it (`MulMatrix(Mtx,Vect) = mul(Vect,Mtx)`). The
-   translation therefore lives in the last row. For the projection jitter the
-   x/y offset term is M20/M21 (data[8]/data[9]); the older column-major case is
-   kept for completeness. */
-void TaaCaptureAndJitter(IDirect3DDevice9* device, float* data,
-                         bool includesCamera) {
-    if (!TaaMatrixIsUsable(data)) {
-        return;
-    }
-    /* Reject the two other matrices the engine also uploads to c0:
-       - the 2D/orthographic screen transform has m33 = viewport height and
-         screen-sized translation;
-       - the projection-only matrix has no camera rotation (m00 = m11 = 0). */
-    if (fabsf(data[15]) > 100.0f) {
-        return;
-    }
-    if (fabsf(data[0]) < 1e-3f && fabsf(data[5]) < 1e-3f) {
-        return;
-    }
-    /* Store this upload as the pending main-view candidate. The real camera
-       matrix is the one paired with CameraPosition at c4; the first world
-       upload of a frame is a static light/shadow matrix, and capturing that
-       made the current/previous camera pair identical every frame, zeroing
-       the motion field (the smear). */
-    for (unsigned r = 0; r < 4; ++r) {
-        for (unsigned c = 0; c < 4; ++c) {
-            g_taa.pendingVP[r][c] = data[r * 4 + c];
-        }
-    }
-    g_taa.pendingVpIndex = g_taa.lastVpIndex;
-    g_taa.pendingVpCount = g_taa.lastVpCount;
-    g_taa.pendingShader = g_currentVertexShader;
-    g_taa.pendingValid = true;
-    if (g_taa.capturedThisFrame) {
-        return;
-    }
-    if (!includesCamera) {
-        return;  /* commit when the c4 CameraPosition confirms this is the view */
-    }
-
-    const bool rowVector =
-        fabsf(data[3]) < 1e-4f && fabsf(data[7]) < 1e-4f &&
-        fabsf(data[15] - 1.0f) < 1e-3f;
-    const bool rowMajor =
-        fabsf(data[3]) < 1e-4f && fabsf(data[7]) < 1e-4f &&
-        fabsf(data[15]) < 1e-2f && fabsf(fabsf(data[11]) - 1.0f) < 1e-3f;
-    const bool columnMajor =
-        fabsf(data[12]) < 1e-2f && fabsf(data[13]) < 1e-2f &&
-        fabsf(data[15]) < 1e-2f && fabsf(fabsf(data[14]) - 1.0f) < 1e-3f;
-    /* Only claim the frame slot for a matrix that is actually a camera
-       view-projection. Before this, a bad first upload claimed the whole frame
-       and every later (correct) upload was ignored, so DLAA used the wrong
-       camera exactly on the frames where the camera moved. */
-    if (!rowVector && !rowMajor && !columnMajor) {
-        return;
-    }
-
-    unsigned width = g_activeWidth ? g_activeWidth : g_settings.width;
-    unsigned height = g_activeHeight ? g_activeHeight : g_settings.height;
-    D3DVIEWPORT9 viewport;
-    ZeroMemory(&viewport, sizeof(viewport));
-    if (device && SUCCEEDED(device->GetViewport(&viewport)) &&
-        viewport.Width && viewport.Height) {
-        width = viewport.Width;
-        height = viewport.Height;
-    }
-    if (!width || !height) {
-        return;
-    }
-
-    /* Capture the pose once per frame, but apply the subpixel jitter to EVERY
-       scene view-projection upload. The engine can bind the matrix per draw;
-       if only the first draw is jittered, DLAA is told about an offset the rest
-       of the frame never received, which is exactly what fails in motion while
-       a still camera stays perfect. */
-    if (!g_taa.capturedThisFrame) {
-        g_taa.capturedThisFrame = true;
-        TaaStoreCurrentUnjittered(data);
-        g_sceneActive = true;
-
-        static bool loggedMatrix = false;
-        if (!loggedMatrix) {
-            loggedMatrix = true;
-            Log(EE_LEVEL_INFO,
-                "display: TAA camera matrix "
-                "v0=%.4f v1=%.4f v2=%.4f v3=%.4f "
-                "v4=%.4f v5=%.4f v6=%.4f v7=%.4f "
-                "v8=%.4f v9=%.4f v10=%.4f v11=%.4f "
-                "v12=%.4f v13=%.4f v14=%.4f v15=%.4f",
-                data[0], data[1], data[2], data[3],
-                data[4], data[5], data[6], data[7],
-                data[8], data[9], data[10], data[11],
-                data[12], data[13], data[14], data[15]);
-        }
-    }
-
-    if (!g_visuals.taaJitter) {
-        /* Jitter off: the pose/MVs above stay live; only the subpixel offset
-           is skipped and reported as zero. */
-        g_upscalerJitterX = 0.0f;
-        g_upscalerJitterY = 0.0f;
-        TaaStoreCurrent(data);
-        return;
-    }
-
-    float haltonX;
-    float haltonY;
-    if (g_taa.frameJitterValid) {
-        haltonX = g_taa.frameJitterX;
-        haltonY = g_taa.frameJitterY;
-    } else {
-        haltonX = TaaHalton(g_taa.frameIndex + 1u, 2u) - 0.5f;
-        haltonY = TaaHalton(g_taa.frameIndex + 1u, 3u) - 0.5f;
-    }
-    const float jitterX = haltonX * 2.0f / (float)width;
-    const float jitterY = haltonY * 2.0f / (float)height;
-    g_upscalerJitterX = haltonX;
-    g_upscalerJitterY = haltonY;
-    static bool loggedJitter = false;
-    if (!loggedJitter) {
-        loggedJitter = true;
-        Log(EE_LEVEL_INFO, "display: upscaler jitter %.4f %.4f (frame %u)",
-            haltonX, haltonY, g_taa.frameIndex);
-    }
-
-    if (rowVector || rowMajor) {
-        data[8] += jitterX;
-        data[9] += jitterY;
-    } else {
-        data[2] += jitterX;
-        data[6] += jitterY;
-    }
-
-    /* Store the matrix that was actually uploaded: the TAA reprojection must
-       use the jittered current and previous matrices, not the unjittered pose,
-       or the history lands a fraction of a pixel off every frame. */
-    TaaStoreCurrent(data);
-}
-
-/* Commits a pending camera-less view-projection once CameraPosition arrives at
-   c4 on the same shader, and re-uploads it with this frame's jitter. This is the
-   main view: the earlier ambiguous capture in the frame was a shadow pass. */
-void TaaCommitPendingCamera(IDirect3DDevice9* device) {
-    if (!g_taa.pendingValid || !g_taa.pendingVpCount) {
-        return;
-    }
-    if (g_taa.pendingShader != g_currentVertexShader) {
-        return;
-    }
-    g_taa.pendingValid = false;
-    if (g_taa.capturedCameraThisFrame) {
-        return;
-    }
-
-    unsigned width = g_activeWidth ? g_activeWidth : g_settings.width;
-    unsigned height = g_activeHeight ? g_activeHeight : g_settings.height;
-    D3DVIEWPORT9 viewport;
-    ZeroMemory(&viewport, sizeof(viewport));
-    if (device && SUCCEEDED(device->GetViewport(&viewport)) &&
-        viewport.Width && viewport.Height) {
-        width = viewport.Width;
-        height = viewport.Height;
-    }
-
-    float haltonX;
-    float haltonY;
-    if (g_taa.frameJitterValid) {
-        haltonX = g_taa.frameJitterX;
-        haltonY = g_taa.frameJitterY;
-    } else {
-        haltonX = TaaHalton(g_taa.frameIndex + 1u, 2u) - 0.5f;
-        haltonY = TaaHalton(g_taa.frameIndex + 1u, 3u) - 0.5f;
-    }
-    g_taa.capturedThisFrame = true;
-    g_taa.capturedCameraThisFrame = true;
-    g_taa.lastVpIndex = g_taa.pendingVpIndex;
-    g_taa.lastVpCount = g_taa.pendingVpCount;
-    TaaStoreCurrentUnjittered((const float*)g_taa.pendingVP);
-    g_sceneActive = true;
-    if (!g_visuals.taaJitter) {
-        g_upscalerJitterX = 0.0f;
-        g_upscalerJitterY = 0.0f;
-        TaaStoreCurrent((const float*)g_taa.pendingVP);
-        return;
-    }
-    g_upscalerJitterX = haltonX;
-    g_upscalerJitterY = haltonY;
-
-    float jittered[4][4];
-    memcpy(jittered, g_taa.pendingVP, sizeof(jittered));
-    if (width && height) {
-        TaaJitterMatrix(jittered, haltonX, haltonY, width, height);
-    }
-    if (device && g_realSetVertexShaderConstantF) {
-        g_realSetVertexShaderConstantF(device, g_taa.pendingVpIndex,
-                                       &jittered[0][0], g_taa.pendingVpCount);
-    }
-    TaaStoreCurrent(&jittered[0][0]);
-
-    static bool loggedC4 = false;
-    if (!loggedC4) {
-        loggedC4 = true;
-        Log(EE_LEVEL_INFO,
-            "display: upscaler main view-projection selected (c4 camera) "
-            "m22=%.4f m32=%.4f m33=%.4f",
-            g_taa.pendingVP[2][2], g_taa.pendingVP[3][2],
-            g_taa.pendingVP[3][3]);
-    }
-}
-
-HRESULT STDMETHODCALLTYPE SetVertexShaderDetour(IDirect3DDevice9* self,
-                                                IDirect3DVertexShader9* shader) {
-    if (!g_realSetVertexShader) {
-        return D3DERR_INVALIDCALL;
-    }
-    const HRESULT result = g_realSetVertexShader(self, shader);
-    if (SUCCEEDED(result)) {
-        g_currentVertexShader = shader;
-    }
-    return result;
-}
-
-HRESULT STDMETHODCALLTYPE SetVertexShaderConstantFDetour(
-    IDirect3DDevice9* self, UINT startRegister, const float* data,
-    UINT vector4fCount) {
-    if (!g_realSetVertexShaderConstantF) {
-        return D3DERR_INVALIDCALL;
-    }
-    if (!data || vector4fCount == 0) {
-        return g_realSetVertexShaderConstantF(self, startRegister, data,
-                                              vector4fCount);
-    }
-
-    unsigned vpIndex = 0;
-    unsigned vpCount = 0;
-    const bool hasViewProjection =
-        (g_taa.enabled ||
-         (g_visuals.upscalerEnabled && g_upscalerGameplayFrame)) &&
-        GetTaaViewProjectionShader(g_currentVertexShader, &vpIndex, &vpCount) &&
-        vpCount >= 4;
-    if (hasViewProjection && startRegister == vpIndex &&
-        vector4fCount >= vpCount && TaaMatrixIsUsable(data)) {
-        g_taa.lastVpIndex = vpIndex;
-        g_taa.lastVpCount = vpCount;
-        std::vector<float> copy((size_t)vector4fCount * 4u);
-        memcpy(copy.data(), data, copy.size() * sizeof(float));
-        if (vector4fCount >= 5) {
-            g_taa.cameraPos[0] = copy[16];
-            g_taa.cameraPos[1] = copy[17];
-            g_taa.cameraPos[2] = copy[18];
-            g_taa.haveCamera = true;
-        }
-        TaaCaptureAndJitter(self, copy.data(), vector4fCount >= 5);
-        return g_realSetVertexShaderConstantF(self, startRegister, copy.data(),
-                                              vector4fCount);
-    }
-
-    if (hasViewProjection && startRegister == 4 && vector4fCount >= 1) {
-        g_taa.cameraPos[0] = data[0];
-        g_taa.cameraPos[1] = data[1];
-        g_taa.cameraPos[2] = data[2];
-        g_taa.haveCamera = true;
-        /* The CameraPosition upload pairs with the immediately preceding
-           view-projection: that is the real camera view. Commit it now so the
-           motion field uses the moving camera, not a static shadow matrix. */
-        TaaCommitPendingCamera(self);
-    }
-
-    return g_realSetVertexShaderConstantF(self, startRegister, data,
-                                          vector4fCount);
-}
-
-bool CreateTaaTexture(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc,
-                      IDirect3DTexture9** texture,
-                      IDirect3DSurface9** surface) {
-    if (FAILED(device->CreateTexture(desc.Width, desc.Height, 1,
-                                     D3DUSAGE_RENDERTARGET, desc.Format,
-                                     D3DPOOL_DEFAULT, texture, NULL)) ||
-        !*texture) {
-        return false;
-    }
-    if (FAILED((*texture)->GetSurfaceLevel(0, surface)) || !*surface) {
-        (*texture)->Release();
-        *texture = NULL;
-        return false;
-    }
-    return true;
-}
-
-bool TaaEnsureHistory(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc) {
-    if (g_taa.history && g_taa.historySurface &&
-        g_taa.sceneCopy && g_taa.sceneCopySurface &&
-        g_taa.width == desc.Width && g_taa.height == desc.Height &&
-        g_taa.format == desc.Format) {
-        return true;
-    }
-    ReleaseTaaHistory();
-    if (!CreateTaaTexture(device, desc, &g_taa.history,
-                          &g_taa.historySurface) ||
-        !CreateTaaTexture(device, desc, &g_taa.sceneCopy,
-                          &g_taa.sceneCopySurface)) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            Log(EE_LEVEL_WARN,
-                "display: TAA could not create the %ux%u history textures "
-                "(format %u)", desc.Width, desc.Height, (unsigned)desc.Format);
-        }
-        ReleaseTaaHistory();
-        return false;
-    }
-    g_taa.width = desc.Width;
-    g_taa.height = desc.Height;
-    g_taa.format = desc.Format;
-    Log(EE_LEVEL_INFO, "display: TAA scene-history textures %ux%u format %u",
-        desc.Width, desc.Height, (unsigned)desc.Format);
-    return true;
-}
-
-/* Called when the uber post shader is bound. It binds the previous final image
-   to s15 and publishes the current/previous matrices to c101..c109. */
-void TaaPreparePost(IDirect3DDevice9* device) {
-    if (!g_taa.enabled) {
-        if (g_realSetPixelShaderConstantF) {
-            const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            g_realSetPixelShaderConstantF(device, 101, zero, 1);
-        }
-        device->SetTexture(15, NULL);
-        device->SetTexture(14, NULL);
-        device->SetTexture(13, NULL);
-        return;
-    }
-
-    /* The DOF-off uber post (D468B043) does not declare c1/c2, so the engine
-       does not bind the screen scale-bias or the depth ratio for it. They are
-       the same values the DOF post uses; read them when they are present and
-       inject them for the variant that needs them. */
-    if (g_realSetPixelShaderConstantF) {
-        float scaleBias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float minMax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        device->GetPixelShaderConstantF(1, scaleBias, 1);
-        device->GetPixelShaderConstantF(2, minMax, 1);
-        if (fabsf(minMax[2]) > 1e-6f) {
-            memcpy(g_taa.screenScaleBias, scaleBias,
-                   sizeof(g_taa.screenScaleBias));
-            memcpy(g_taa.minMaxZ, minMax, sizeof(g_taa.minMaxZ));
-            g_taa.havePostConstants = true;
-        }
-        if (g_taa.havePostConstants) {
-            g_realSetPixelShaderConstantF(device, 1, g_taa.screenScaleBias, 1);
-            g_realSetPixelShaderConstantF(device, 2, g_taa.minMaxZ, 1);
-        }
-    }
-
-    /* The uber post reads SceneColorTexture from sampler 0. Copy that
-       texture, not the current render target: the post target is the
-       backbuffer, while the scene colour is the pre-tonemap surface the TAA
-       history must match. */
-    bool copied = false;
-    IDirect3DBaseTexture9* baseTexture = NULL;
-    if (SUCCEEDED(device->GetTexture(0, &baseTexture)) && baseTexture) {
-        IDirect3DTexture9* sceneTexture = NULL;
-        if (SUCCEEDED(baseTexture->QueryInterface(
-                __uuidof(IDirect3DTexture9), (void**)&sceneTexture)) &&
-            sceneTexture) {
-            IDirect3DSurface9* sceneSurface = NULL;
-            if (SUCCEEDED(sceneTexture->GetSurfaceLevel(0, &sceneSurface)) &&
-                sceneSurface) {
-                D3DSURFACE_DESC desc;
-                ZeroMemory(&desc, sizeof(desc));
-                if (SUCCEEDED(sceneSurface->GetDesc(&desc)) &&
-                    TaaEnsureHistory(device, desc) &&
-                    !g_taa.sceneCopiedThisFrame && g_taa.sceneCopySurface) {
-                    g_taa.inCopy = true;
-                    const HRESULT copyResult = device->StretchRect(
-                        sceneSurface, NULL, g_taa.sceneCopySurface, NULL,
-                        D3DTEXF_NONE);
-                    g_taa.inCopy = false;
-                    if (SUCCEEDED(copyResult)) {
-                        g_taa.sceneCopiedThisFrame = true;
-                        copied = true;
-                    }
-                }
-                sceneSurface->Release();
-            }
-            sceneTexture->Release();
-        }
-        baseTexture->Release();
-    }
-
-    if (!copied && !g_taa.sceneCopiedThisFrame) {
-        IDirect3DSurface9* target = NULL;
-        if (SUCCEEDED(device->GetRenderTarget(0, &target)) && target) {
-            D3DSURFACE_DESC desc;
-            ZeroMemory(&desc, sizeof(desc));
-            if (SUCCEEDED(target->GetDesc(&desc)) &&
-                TaaEnsureHistory(device, desc) &&
-                g_taa.sceneCopySurface) {
-                g_taa.inCopy = true;
-                const HRESULT copyResult = device->StretchRect(
-                    target, NULL, g_taa.sceneCopySurface, NULL,
-                    D3DTEXF_NONE);
-                g_taa.inCopy = false;
-                if (SUCCEEDED(copyResult)) {
-                    g_taa.sceneCopiedThisFrame = true;
-                }
-            }
-            target->Release();
-        }
-    }
-
-    if (g_taa.history && g_taa.historyValid) {
-        device->SetTexture(15, g_taa.history);
-        device->SetSamplerState(15, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-        device->SetSamplerState(15, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-        device->SetSamplerState(15, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(15, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    } else {
-        device->SetTexture(15, NULL);
-    }
-
-    if (g_taa.sceneCopy && g_taa.sceneCopiedThisFrame) {
-        device->SetTexture(14, g_taa.sceneCopy);
-        device->SetSamplerState(14, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-        device->SetSamplerState(14, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-        device->SetSamplerState(14, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(14, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    } else {
-        device->SetTexture(14, NULL);
-    }
-
-    if (g_velocityTexture) {
-        device->SetTexture(13, g_velocityTexture);
-        device->SetSamplerState(13, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        device->SetSamplerState(13, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        device->SetSamplerState(13, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(13, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    } else {
-        device->SetTexture(13, NULL);
-    }
-
-    float params[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (g_taa.currentValid && g_taa.historyValid && g_realSetPixelShaderConstantF) {
-        float inverse[4][4];
-        if (TaaInvertMatrix(g_taa.currentVP, inverse)) {
-            static bool loggedPixelConstants = false;
-            if (!loggedPixelConstants) {
-                loggedPixelConstants = true;
-                float scaleBias[4] = {0, 0, 0, 0};
-                float minMax[4] = {0, 0, 0, 0};
-                device->GetPixelShaderConstantF(1, scaleBias, 1);
-                device->GetPixelShaderConstantF(2, minMax, 1);
-                Log(EE_LEVEL_INFO,
-                    "display: TAA pixel constants c1=%.4f %.4f %.4f %.4f "
-                    "c2=%.4f %.4f %.4f %.4f",
-                    scaleBias[0], scaleBias[1], scaleBias[2], scaleBias[3],
-                    minMax[0], minMax[1], minMax[2], minMax[3]);
-            }
-            g_taa.debug = g_visuals.taaDebug != 0;
-            params[0] = g_visuals.taaDebug >= 2 ? 3.0f :
-                        (g_visuals.taaDebug == 1 ? 2.0f : 1.0f);
-            params[1] = g_visuals.taaWeight;
-            params[2] = 1.0f;
-            params[3] = g_taa.resetNextFrame ? 1.0f : 0.0f;
-            if (params[3] > 0.5f) {
-                static int loggedResets = 0;
-                if (loggedResets < 5) {
-                    ++loggedResets;
-                    Log(EE_LEVEL_INFO, "display: TAA reset injected");
-                }
-            }
-            g_realSetPixelShaderConstantF(device, 101, params, 1);
-            g_realSetPixelShaderConstantF(device, 102, &inverse[0][0], 4);
-            const float (*previous)[4] =
-                g_taa.prevValid ? g_taa.prevVP : g_taa.currentVP;
-            g_realSetPixelShaderConstantF(device, 106, &previous[0][0], 4);
-            float texel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (g_taa.width && g_taa.height) {
-                texel[2] = 1.0f / (float)g_taa.width;
-                texel[3] = 1.0f / (float)g_taa.height;
-            }
-            g_realSetPixelShaderConstantF(device, 110, texel, 1);
-            static bool loggedInjection = false;
-            if (!loggedInjection) {
-                loggedInjection = true;
-                Log(EE_LEVEL_INFO,
-                    "display: TAA post injected (weight %.2f, reset %u)",
-                    g_visuals.taaWeight, g_taa.resetNextFrame ? 1u : 0u);
-            }
-        } else if (g_realSetPixelShaderConstantF) {
-            g_realSetPixelShaderConstantF(device, 101, params, 1);
-        }
-    } else if (g_realSetPixelShaderConstantF) {
-        g_realSetPixelShaderConstantF(device, 101, params, 1);
-    }
-
-    g_taa.armed = true;
-}
-
-/* Runs immediately after the uber-post draw. The pre-post scene colour was
-   copied into `sceneCopy` before the draw; swap it into `history` so the next
-   frame reprojects against this frame's scene. The debug overlay uses the same
-   pre-tonemap copy, so it does not need to freeze history. */
-void TaaCopyHistory(IDirect3DDevice9* device) {
-    if (!g_taa.enabled || !g_taa.armed || g_taa.inCopy) {
-        return;
-    }
-    g_taa.armed = false;
-
-    if (g_taa.debug) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            Log(EE_LEVEL_INFO,
-                "display: TAA debug overlay on (pre-tonemap history)");
-        }
-    }
-
-    if (g_taa.sceneCopiedThisFrame && g_taa.sceneCopy &&
-        g_taa.sceneCopySurface) {
-        IDirect3DTexture9* texture = g_taa.history;
-        g_taa.history = g_taa.sceneCopy;
-        g_taa.sceneCopy = texture;
-        IDirect3DSurface9* surface = g_taa.historySurface;
-        g_taa.historySurface = g_taa.sceneCopySurface;
-        g_taa.sceneCopySurface = surface;
-        g_taa.sceneCopiedThisFrame = false;
-        g_taa.historyValid = true;
-        static bool loggedCopy = false;
-        if (!loggedCopy) {
-            loggedCopy = true;
-            Log(EE_LEVEL_INFO, "display: TAA scene history swap OK (%ux%u)",
-                g_taa.width, g_taa.height);
-        }
-    }
-
-    device->SetTexture(15, NULL);
-    device->SetTexture(14, NULL);
-    device->SetTexture(13, NULL);
-    g_taa.resetNextFrame = false;
-}
-
-void TaaEndFrame(IDirect3DDevice9* device) {
-    /* A new presented frame begins: allow the upscaler to run again. */
-    g_upscalerProcessedThisFrame = false;
-    g_velocityCapturedThisFrame = false;
-    if (g_taaInitialised) {
-        g_taa.enabled = g_visuals.taaEnabled != 0 &&
-                        g_d3dxMatrixInverse != NULL;
-        g_taa.debug = g_visuals.taaDebug != 0;
-    }
-    if (!g_taa.enabled && !g_visuals.upscalerEnabled) {
-        return;
-    }
-    if (g_taa.currentValid) {
-        /* Never reset on a raw matrix difference. Summing all 16 elements of
-           the view-projection changes by several units on an ordinary step or
-           pan, so this reset fired on every moving frame and left DLAA with a
-           single-frame image (static stayed clean only because the engine does
-           not re-upload the matrix when the camera is still). Camera cuts are
-           detected from the camera position below. */
-        memcpy(g_taa.prevVP, g_taa.currentVP, sizeof(g_taa.prevVP));
-        g_taa.prevValid = true;
-        g_taa.currentValid = false;
-    }
-    if (g_taa.currentUnjitteredValid) {
-        memcpy(g_taa.prevVPUnjittered, g_taa.currentVPUnjittered,
-               sizeof(g_taa.prevVPUnjittered));
-        g_taa.prevUnjitteredValid = g_taa.inverseUnjitteredValid;
-        if (g_visuals.upscalerEnabled && g_upscalerGameplayFrame &&
-            !g_taa.enabled) {
-            /* Keep the pose for the next frame: the engine may reuse its
-               projection matrix, and the upscaler still needs a fresh jitter
-               and a valid camera pair every frame. */
-            memcpy(g_taa.currentVPUnjittered, g_taa.prevVPUnjittered,
-                   sizeof(g_taa.currentVPUnjittered));
-            g_taa.currentUnjitteredValid = true;
-            g_taa.inverseUnjitteredValid =
-                TaaInvertMatrix(g_taa.currentVPUnjittered,
-                                g_taa.inverseCurrentVPUnjittered);
-        } else {
-            g_taa.currentUnjitteredValid = false;
-            g_taa.inverseUnjitteredValid = false;
-        }
-    }
-    if (g_taa.haveCamera) {
-        if (g_taa.prevCameraValid) {
-            const float dx = g_taa.cameraPos[0] - g_taa.prevCameraPos[0];
-            const float dy = g_taa.cameraPos[1] - g_taa.prevCameraPos[1];
-            const float dz = g_taa.cameraPos[2] - g_taa.prevCameraPos[2];
-            const float distance = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (distance > 50.0f) {
-                g_taa.resetNextFrame = true;
-                Log(EE_LEVEL_INFO, "display: TAA reset on camera jump %.1f",
-                    distance);
-            }
-        }
-        memcpy(g_taa.prevCameraPos, g_taa.cameraPos,
-               sizeof(g_taa.prevCameraPos));
-        g_taa.prevCameraValid = true;
-        g_taa.haveCamera = false;
-    }
-    g_taa.vpScore = 0.0f;
-    g_taa.capturedThisFrame = false;
-    g_taa.capturedCameraThisFrame = false;
-    g_taa.pendingValid = false;
-    /* Keep the negative LOD bias armed for the whole next scene pass, not only
-       the frames where the engine uploaded a view-projection. UpscalerPreDraw
-       clears it at the uber post, which bounds it to the scene. */
-    g_sceneActive = (g_visuals.upscalerEnabled != 0);
-    ++g_taa.frameIndex;
-
-    /* The engine only uploads the view-projection when the camera changes.
-       For DLAA we still need a new Halton sample every frame, so push the
-       next jittered pose into the main register now. If the engine uploads
-       its own pose next frame, the constant detour re-applies the same
-       stored jitter to that pose. */
-    if (device && g_realSetVertexShaderConstantF &&
-        g_visuals.upscalerEnabled && g_visuals.taaJitter &&
-        g_upscalerGameplayFrame &&
-        !g_taa.enabled && g_taa.currentUnjitteredValid &&
-        g_taa.lastVpCount >= 4) {
-        unsigned width = g_activeWidth ? g_activeWidth : g_settings.width;
-        unsigned height = g_activeHeight ? g_activeHeight : g_settings.height;
-        if (width && height) {
-            const float nextX =
-                TaaHalton(g_taa.frameIndex + 1u, 2u) - 0.5f;
-            const float nextY =
-                TaaHalton(g_taa.frameIndex + 1u, 3u) - 0.5f;
-            g_taa.frameJitterX = nextX;
-            g_taa.frameJitterY = nextY;
-            g_taa.frameJitterValid = true;
-            g_upscalerJitterX = nextX;
-            g_upscalerJitterY = nextY;
-            float jittered[4][4];
-            memcpy(jittered, g_taa.currentVPUnjittered, sizeof(jittered));
-            TaaJitterMatrix(jittered, nextX, nextY, width, height);
-            g_realSetVertexShaderConstantF(device, g_taa.lastVpIndex,
-                                           &jittered[0][0], 4);
-        }
-    }
-}
-
-bool TaaInit() {
-    if (g_taaInitialised) {
-        return g_taa.enabled;
-    }
-    g_taaInitialised = true;
-    HMODULE d3dx = LoadLibraryA("d3dx9_41.dll");
-    if (d3dx) {
-        g_d3dxMatrixInverse =
-            (D3DXMatrixInverseFn)GetProcAddress(d3dx, "D3DXMatrixInverse");
-    }
-    g_taa.enabled = g_visuals.taaEnabled != 0 && g_d3dxMatrixInverse != NULL;
-    g_taa.screenScaleBias[0] = 0.5f;
-    g_taa.screenScaleBias[1] = -0.5f;
-    g_taa.screenScaleBias[2] = 0.5f;
-    g_taa.screenScaleBias[3] = 0.5f;
-    g_taa.minMaxZ[0] = 9.99f;
-    g_taa.minMaxZ[1] = 0.001f;
-    g_taa.minMaxZ[2] = 0.1001f;
-    g_taa.minMaxZ[3] = 0.0001f;
-    g_taa.havePostConstants = true;
-    if (g_visuals.taaEnabled && !g_d3dxMatrixInverse) {
-        Log(EE_LEVEL_WARN, "display: TAA requested but D3DXMatrixInverse is "
-                           "unavailable; TAA stays off");
-    }
-    if (g_taa.enabled) {
-        Log(EE_LEVEL_INFO, "display: TAA enabled (history weight %.2f)",
-            g_visuals.taaWeight);
-    }
-    return g_taa.enabled;
 }
 
 const char* IntervalName(DWORD interval) {
@@ -3022,10 +1761,8 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
     return result;
 }
 
-void UpscalerStop();
 void MsaaReleaseAll();
 void MsaaFlushResolves(IDirect3DDevice9* device);
-void ReleaseSceneDepthInterop();
 extern unsigned g_msaaColorResolveCount;
 
 HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
@@ -3064,14 +1801,9 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
         }
     }
 
-    /* DEFAULT-pool shadow-blur and TAA history targets must be gone before Reset. */
+    /* DEFAULT-pool shadow-blur targets must be gone before Reset. */
     ReleaseShadowBlurTextures();
-    TaaReset();
-    ReleaseVelocityTexture();
     MsaaReleaseAll();
-    ReleaseSceneDepthInterop();
-    /* The upscaler's imported images point at the old scene textures. */
-    UpscalerStop();
 
     const HRESULT result = g_realReset(self, parameters);
     g_insideReset = false;
@@ -3084,10 +1816,7 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
         g_bloomShaderCount = 0;
         g_motionShaderCount = 0;
         g_worldShadowShader = NULL;
-        g_velocityShaderCount = 0;
         g_shadowBlurArmed = false;
-        g_taaShaderCount = 0;
-        g_currentVertexShader = NULL;
     }
 
     Log(SUCCEEDED(result) ? EE_LEVEL_INFO : EE_LEVEL_WARN,
@@ -3179,14 +1908,7 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
         }
     }
 
-    if (g_velocityTarget) {
-        CaptureVelocityBuffer(self);
-    }
-
-    const HRESULT presentResult =
-        g_realPresent(self, source, destination, window, dirty);
-    TaaEndFrame(self);
-    return presentResult;
+    return g_realPresent(self, source, destination, window, dirty);
 }
 
 HRESULT STDMETHODCALLTYPE SetSamplerStateDetour(IDirect3DDevice9* self,
@@ -3218,12 +1940,10 @@ HRESULT STDMETHODCALLTYPE SetSamplerStateDetour(IDirect3DDevice9* self,
             value = g_settings.maxAnisotropy;
         }
     }
-    /* Negative texture LOD bias for the scene pass only. DLSS/DLAA reconstructs
-       at the render resolution, and NVIDIA's guide requires a -1.0 bias at 1:1
-       so textures are sampled at display detail instead of their lower mips.
-       The engine sets MIPFILTER for every sampler it binds; MIPMAPLODBIAS may
-       or may not follow, so cover both. */
-    if (g_sceneActive && g_visuals.mipBias < 0.0f) {
+    /* Negative texture LOD bias: sample the scene textures at display detail
+       instead of their lower mips. The engine sets MIPFILTER for every sampler
+       it binds; MIPMAPLODBIAS may or may not follow, so cover both. */
+    if (g_visuals.mipBias != 0.0f) {
         if (type == D3DSAMP_MIPFILTER) {
             const HRESULT filtered =
                 g_realSetSamplerState(self, sampler, type, value);
@@ -3366,24 +2086,6 @@ void RememberPostShader(IDirect3DPixelShader9* shader) {
                       shader);
 }
 
-void RememberVelocityShader(IDirect3DPixelShader9* shader) {
-    if (!shader) {
-        return;
-    }
-    for (unsigned i = 0; i < g_velocityShaderCount; ++i) {
-        if (g_velocityShaders[i] == shader) {
-            return;
-        }
-    }
-    if (g_velocityShaderCount >=
-        sizeof(g_velocityShaders) / sizeof(g_velocityShaders[0])) {
-        return;
-    }
-    g_velocityShaders[g_velocityShaderCount++] = shader;
-    Log(EE_LEVEL_INFO, "display: velocity shader registered (%p)",
-        (void*)shader);
-}
-
 bool IsPostShader(IDirect3DPixelShader9* shader) {
     for (unsigned i = 0; i < g_postShaderCount; ++i) {
         if (g_postShaders[i] == shader) {
@@ -3391,202 +2093,6 @@ bool IsPostShader(IDirect3DPixelShader9* shader) {
         }
     }
     return false;
-}
-
-/* ---- 4K scene-colour transport -------------------------------------------
-   `UpscalerProbe=1` runs the one-shot readback check; `Upscaler=1` runs the
-   streaming pipeline every post draw (scene -> input, helper copy, output ->
-   scene in place). Both are off by default; the game keeps its normal path
-   when they are. */
-struct SceneColorInfo {
-    ee_upscaler::VkImage image;
-    ee_upscaler::VkImageLayout layout;
-    ee_upscaler::VkFormat format;
-    uint32_t width;
-    uint32_t height;
-    ee_upscaler::ID3D9VkInteropDevice* interopDevice;
-};
-
-void ReleaseSceneColorInfo(SceneColorInfo* info) {
-    if (info->interopDevice) {
-        info->interopDevice->Release();
-        info->interopDevice = NULL;
-    }
-}
-
-/* The native velocity buffer is an ordinary D3D9 texture, so it exposes the
-   same interop interface. It is A8R8G8B8 (DXVK: B8G8R8A8_UNORM) and is black
-   where only the camera moves. */
-struct VelocityInfo {
-    ee_upscaler::VkImage image;
-    ee_upscaler::VkImageLayout layout;
-    ee_upscaler::VkFormat format;
-    uint32_t width;
-    uint32_t height;
-};
-
-bool GetVelocityInfo(VelocityInfo* out) {
-    ZeroMemory(out, sizeof(*out));
-    if (!g_velocityTexture) {
-        return false;
-    }
-    ee_upscaler::ID3D9VkInteropTexture* interopTexture = NULL;
-    if (FAILED(g_velocityTexture->QueryInterface(
-            ee_upscaler::kIID_ID3D9VkInteropTexture,
-            (void**)&interopTexture)) ||
-        !interopTexture) {
-        return false;
-    }
-    bool ok = false;
-    ee_upscaler::VkImageCreateInfo info = {};
-    info.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    if (SUCCEEDED(interopTexture->GetVulkanImageInfo(
-            &out->image, &out->layout, &info)) &&
-        out->image && info.extent.width && info.extent.height) {
-        out->format = info.format;
-        out->width = info.extent.width;
-        out->height = info.extent.height;
-        ok = true;
-    }
-    interopTexture->Release();
-    return ok;
-}
-
-bool GetSceneColorInfo(IDirect3DDevice9* device, SceneColorInfo* out) {
-    ZeroMemory(out, sizeof(*out));
-    IDirect3DBaseTexture9* base = NULL;
-    if (FAILED(device->GetTexture(0, &base)) || !base) {
-        return false;
-    }
-    IDirect3DTexture9* scene = NULL;
-    ee_upscaler::ID3D9VkInteropTexture* interopTexture = NULL;
-    bool ok = false;
-    if (SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9),
-                                       (void**)&scene)) &&
-        scene &&
-        SUCCEEDED(scene->QueryInterface(ee_upscaler::kIID_ID3D9VkInteropTexture,
-                                        (void**)&interopTexture)) &&
-        interopTexture) {
-        ee_upscaler::VkImageCreateInfo info = {};
-        info.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        if (SUCCEEDED(interopTexture->GetVulkanImageInfo(
-                &out->image, &out->layout, &info)) &&
-            out->image && info.extent.width && info.extent.height) {
-            out->format = info.format;
-            out->width = info.extent.width;
-            out->height = info.extent.height;
-            if (SUCCEEDED(device->QueryInterface(
-                    ee_upscaler::kIID_ID3D9VkInteropDevice,
-                    (void**)&out->interopDevice)) &&
-                out->interopDevice) {
-                ok = true;
-            }
-        }
-    }
-    if (interopTexture) interopTexture->Release();
-    if (scene) scene->Release();
-    base->Release();
-    return ok;
-}
-
-void UpscalerProbeLog(int level, const char* message) {
-    Log(level, "%s", message);
-}
-
-void BuildHelperPath(char* out, size_t outSize) {
-    char exePath[MAX_PATH] = {0};
-    GetModuleFileNameA(NULL, exePath, MAX_PATH);
-    char* slash = strrchr(exePath, '\\');
-    if (slash) {
-        *slash = '\0';
-    }
-    _snprintf_s(out, outSize, _TRUNCATE,
-                "%s\\EnslavedEnhanced\\upscaler\\helper.exe", exePath);
-}
-
-ee_upscaler::Client g_upscalerClient;
-bool g_upscalerProbeDone = false;
-int g_upscalerProbeFrames = 0;
-
-void UpscalerProbePreDraw(IDirect3DDevice9* device) {
-    if (!g_visuals.upscalerProbe || g_upscalerProbeDone || !device) {
-        return;
-    }
-    if (!g_currentPixelShader || !IsPostShader(g_currentPixelShader)) {
-        return;
-    }
-    if (++g_upscalerProbeFrames < g_visuals.upscalerProbeFrame) {
-        return;
-    }
-    g_upscalerProbeDone = true;
-
-    SceneColorInfo info;
-    if (!GetSceneColorInfo(device, &info)) {
-        Log(EE_LEVEL_ERROR, "display: upscaler probe: no scene colour at sampler 0");
-        return;
-    }
-    Log(EE_LEVEL_INFO,
-        "display: upscaler probe scene image=%llu %ux%u fmt=%u layout=%u",
-        (unsigned long long)info.image, info.width, info.height,
-        (unsigned)info.format, (unsigned)info.layout);
-
-    char helperPath[MAX_PATH];
-    BuildHelperPath(helperPath, sizeof(helperPath));
-    if (GetFileAttributesA(helperPath) == INVALID_FILE_ATTRIBUTES) {
-        Log(EE_LEVEL_ERROR, "display: upscaler probe: helper missing at %s",
-            helperPath);
-    } else if (g_upscalerClient.Start(helperPath, info.width, info.height,
-                                      info.width, info.height,
-                                      ee_upscaler::VK_FORMAT_B8G8R8A8_UNORM,
-                                      info.interopDevice, UpscalerProbeLog)) {
-        g_upscalerClient.RoundTrip(info.image, info.layout, info.format,
-                                   "4K scene");
-        g_upscalerClient.Stop();
-    } else {
-        Log(EE_LEVEL_ERROR, "display: upscaler probe: client start failed");
-    }
-    ReleaseSceneColorInfo(&info);
-}
-
-ee_upscaler::Client g_upscalerSwapClient;
-bool g_upscalerSwapStarted = false;
-bool g_upscalerSwapFailed = false;
-bool g_upscalerSwapReset = false;
-DWORD g_upscalerSwapRetryTick = 0;
-uint32_t g_upscalerSwapWidth = 0;
-uint32_t g_upscalerSwapHeight = 0;
-
-/* Motion startup gate. The helper faults if the native velocity buffer is used
-   from the first frames after the client starts (`frame wait ~303 ->
-   VK_ERROR_DEVICE_LOST`), but enabling motion live, once the client has been
-   streaming, is stable. Withhold hasMotion for a grace window after every
-   client start so the ini can keep UpscalerMotion=1 and a device reset (for
-   example, toggling the debug camera) cannot drop into the fault loop. */
-constexpr uint32_t kMotionStartupGateFrames = 600;
-uint32_t g_upscalerClientFrames = 0;
-
-/* hudscale sees the frontend ring every menu frame and exports this probe.
-   Resolve it lazily: display loads before hudscale. */
-typedef int (*FrontendProbeFn)();
-FrontendProbeFn g_frontendProbe = NULL;
-bool g_frontendProbeResolved = false;
-bool GameIsFrontend() {
-    if (!g_frontendProbeResolved) {
-        g_frontendProbeResolved = true;
-        HMODULE hudscale = GetModuleHandleA("hudscale.asi");
-        if (hudscale) {
-            g_frontendProbe = (FrontendProbeFn)GetProcAddress(
-                hudscale, "EEGameIsFrontend");
-        }
-    }
-    const bool frontend = g_frontendProbe && g_frontendProbe() != 0;
-    static bool loggedProbe = false;
-    if (!loggedProbe) {
-        loggedProbe = true;
-        Log(EE_LEVEL_INFO, "display: frontend probe %s -> %d",
-            g_frontendProbe ? "loaded" : "missing", frontend ? 1 : 0);
-    }
-    return frontend;
 }
 
 /* One-shot: can the GPU multisample the scene colour and depth formats? MSAA
@@ -3670,27 +2176,11 @@ unsigned g_msaaSamples = 0;
 bool g_msaaSamplesRead = false;
 bool g_msaaUnavailable = false;
 bool g_msaaExtraTargetLogged = false;
-bool g_depthInteropProbed = false;
-/* The engine's true scene depth surface and its Vk interop handle; the frozen
-   VkImage is passed to the upscaler so the helper can use 24-bit depth. */
-IDirect3DSurface9* g_sceneDepthSurface = NULL;
-ee_upscaler::ID3D9VkInteropTexture* g_sceneDepthInterop = NULL;
-
-void ReleaseSceneDepthInterop() {
-    if (g_sceneDepthInterop) {
-        g_sceneDepthInterop->Release();
-        g_sceneDepthInterop = NULL;
-    }
-    if (g_sceneDepthSurface) {
-        g_sceneDepthSurface->Release();
-        g_sceneDepthSurface = NULL;
-    }
-}
 
 /* Twins created by the D3D9 device. The resolve stages their four samples
    through an image the module owns and samples that (the render-target image
    carries TRANSFER_SRC but not SAMPLED). */
-ee_upscaler::ID3D9VkInteropDevice* g_msaaInterop = NULL;
+dxvk_interop::ID3D9VkInteropDevice* g_msaaInterop = NULL;
 ee_msaa::Resolve g_msaaResolve;
 ee_msaa::Resolve g_msaaDepthResolve;
 bool g_msaaConventionLogged = false;
@@ -3819,7 +2309,7 @@ IDirect3DSurface9* MsaaCreateSurface(IDirect3DDevice9* device,
     /* The interop device is needed later by the Vulkan resolve. */
     if (!g_msaaInterop) {
         if (FAILED(device->QueryInterface(
-                ee_upscaler::kIID_ID3D9VkInteropDevice,
+                dxvk_interop::kIID_ID3D9VkInteropDevice,
                 (void**)&g_msaaInterop))) {
             g_msaaInterop = NULL;
         }
@@ -3851,16 +2341,16 @@ void MsaaLogInterop(const char* label, IDirect3DSurface9* surface) {
     if (!surface) {
         return;
     }
-    ee_upscaler::ID3D9VkInteropTexture* interop = NULL;
-    if (FAILED(surface->QueryInterface(ee_upscaler::kIID_ID3D9VkInteropTexture,
+    dxvk_interop::ID3D9VkInteropTexture* interop = NULL;
+    if (FAILED(surface->QueryInterface(dxvk_interop::kIID_ID3D9VkInteropTexture,
                                        (void**)&interop)) || !interop) {
         Log(EE_LEVEL_INFO, "display: msaa: %s has no Vk interop", label);
         return;
     }
-    ee_upscaler::VkImage image = 0;
-    ee_upscaler::VkImageLayout layout = 0;
-    ee_upscaler::VkImageCreateInfo info = {};
-    info.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dxvk_interop::VkImage image = 0;
+    dxvk_interop::VkImageLayout layout = 0;
+    dxvk_interop::VkImageCreateInfo info = {};
+    info.sType = dxvk_interop::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     const HRESULT hr = interop->GetVulkanImageInfo(&image, &layout, &info);
     Log(EE_LEVEL_INFO,
         "display: msaa: %s interop hr=0x%08X image=0x%llX samples=%u format=%u layout=%u usage=0x%X",
@@ -3874,16 +2364,16 @@ void MsaaLogInteropTexture(const char* label, IDirect3DBaseTexture9* texture) {
         Log(EE_LEVEL_INFO, "display: msaa: %s has no texture container", label);
         return;
     }
-    ee_upscaler::ID3D9VkInteropTexture* interop = NULL;
-    if (FAILED(texture->QueryInterface(ee_upscaler::kIID_ID3D9VkInteropTexture,
+    dxvk_interop::ID3D9VkInteropTexture* interop = NULL;
+    if (FAILED(texture->QueryInterface(dxvk_interop::kIID_ID3D9VkInteropTexture,
                                        (void**)&interop)) || !interop) {
         Log(EE_LEVEL_INFO, "display: msaa: %s container has no Vk interop", label);
         return;
     }
-    ee_upscaler::VkImage image = 0;
-    ee_upscaler::VkImageLayout layout = 0;
-    ee_upscaler::VkImageCreateInfo info = {};
-    info.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dxvk_interop::VkImage image = 0;
+    dxvk_interop::VkImageLayout layout = 0;
+    dxvk_interop::VkImageCreateInfo info = {};
+    info.sType = dxvk_interop::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     const HRESULT hr = interop->GetVulkanImageInfo(&image, &layout, &info);
     Log(EE_LEVEL_INFO,
         "display: msaa: %s interop hr=0x%08X image=0x%llX samples=%u format=%u layout=%u usage=0x%X",
@@ -3893,9 +2383,9 @@ void MsaaLogInteropTexture(const char* label, IDirect3DBaseTexture9* texture) {
 }
 
 void MsaaResolveLog(int level, const char* text) {
-    Log(level == ee_upscaler::kLogError
+    Log(level == dxvk_interop::kLogError
             ? EE_LEVEL_ERROR
-            : (level == ee_upscaler::kLogWarn ? EE_LEVEL_WARN : EE_LEVEL_INFO),
+            : (level == dxvk_interop::kLogWarn ? EE_LEVEL_WARN : EE_LEVEL_INFO),
         "%s", text);
 }
 
@@ -3933,21 +2423,21 @@ bool MsaaVulkanResolve(IDirect3DDevice9* device, MsaaPair& pair) {
        queries below return the post-flush state. */
     g_msaaInterop->FlushRenderingCommands();
 
-    ee_upscaler::ID3D9VkInteropTexture* sourceInterop = NULL;
+    dxvk_interop::ID3D9VkInteropTexture* sourceInterop = NULL;
     if (FAILED(pair.samples->QueryInterface(
-            ee_upscaler::kIID_ID3D9VkInteropTexture,
+            dxvk_interop::kIID_ID3D9VkInteropTexture,
             (void**)&sourceInterop)) || !sourceInterop) {
         return false;
     }
-    ee_upscaler::VkImage sourceImage = 0;
-    ee_upscaler::VkImageLayout sourceLayout = 0;
-    ee_upscaler::VkImageCreateInfo sourceInfo = {};
-    sourceInfo.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dxvk_interop::VkImage sourceImage = 0;
+    dxvk_interop::VkImageLayout sourceLayout = 0;
+    dxvk_interop::VkImageCreateInfo sourceInfo = {};
+    sourceInfo.sType = dxvk_interop::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     const HRESULT sourceHr = sourceInterop->GetVulkanImageInfo(
         &sourceImage, &sourceLayout, &sourceInfo);
     sourceInterop->Release();
     if (FAILED(sourceHr) || !sourceImage || sourceInfo.samples != 4 ||
-        sourceInfo.format != ee_upscaler::VK_FORMAT_R16G16B16A16_SFLOAT) {
+        sourceInfo.format != dxvk_interop::VK_FORMAT_R16G16B16A16_SFLOAT) {
         return false;
     }
 
@@ -3957,28 +2447,28 @@ bool MsaaVulkanResolve(IDirect3DDevice9* device, MsaaPair& pair) {
         !container) {
         return false;
     }
-    ee_upscaler::ID3D9VkInteropTexture* targetInterop = NULL;
+    dxvk_interop::ID3D9VkInteropTexture* targetInterop = NULL;
     if (FAILED(container->QueryInterface(
-            ee_upscaler::kIID_ID3D9VkInteropTexture,
+            dxvk_interop::kIID_ID3D9VkInteropTexture,
             (void**)&targetInterop)) || !targetInterop) {
         container->Release();
         return false;
     }
     container->Release();
-    ee_upscaler::VkImage targetImage = 0;
-    ee_upscaler::VkImageLayout targetLayout = 0;
-    ee_upscaler::VkImageCreateInfo targetInfo = {};
-    targetInfo.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dxvk_interop::VkImage targetImage = 0;
+    dxvk_interop::VkImageLayout targetLayout = 0;
+    dxvk_interop::VkImageCreateInfo targetInfo = {};
+    targetInfo.sType = dxvk_interop::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     const HRESULT targetHr = targetInterop->GetVulkanImageInfo(
         &targetImage, &targetLayout, &targetInfo);
     targetInterop->Release();
     if (FAILED(targetHr) || !targetImage || targetInfo.samples != 1 ||
-        targetInfo.format != ee_upscaler::VK_FORMAT_R16G16B16A16_SFLOAT) {
+        targetInfo.format != dxvk_interop::VK_FORMAT_R16G16B16A16_SFLOAT) {
         return false;
     }
 
     const bool sampleable =
-        (sourceInfo.usage & ee_upscaler::VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+        (sourceInfo.usage & dxvk_interop::VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
     if (!g_msaaConventionLogged) {
         g_msaaConventionLogged = true;
         Log(EE_LEVEL_INFO, "display: msaa: reversed depth -> maximum alpha "
@@ -4023,16 +2513,16 @@ bool MsaaVulkanResolveDepth(IDirect3DDevice9* device, MsaaPair& pair) {
 
     g_msaaInterop->FlushRenderingCommands();
 
-    ee_upscaler::ID3D9VkInteropTexture* sourceInterop = NULL;
+    dxvk_interop::ID3D9VkInteropTexture* sourceInterop = NULL;
     if (FAILED(pair.samples->QueryInterface(
-            ee_upscaler::kIID_ID3D9VkInteropTexture,
+            dxvk_interop::kIID_ID3D9VkInteropTexture,
             (void**)&sourceInterop)) || !sourceInterop) {
         return false;
     }
-    ee_upscaler::VkImage sourceImage = 0;
-    ee_upscaler::VkImageLayout sourceLayout = 0;
-    ee_upscaler::VkImageCreateInfo sourceInfo = {};
-    sourceInfo.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dxvk_interop::VkImage sourceImage = 0;
+    dxvk_interop::VkImageLayout sourceLayout = 0;
+    dxvk_interop::VkImageCreateInfo sourceInfo = {};
+    sourceInfo.sType = dxvk_interop::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     const HRESULT sourceHr = sourceInterop->GetVulkanImageInfo(
         &sourceImage, &sourceLayout, &sourceInfo);
     sourceInterop->Release();
@@ -4040,16 +2530,16 @@ bool MsaaVulkanResolveDepth(IDirect3DDevice9* device, MsaaPair& pair) {
         return false;
     }
 
-    ee_upscaler::ID3D9VkInteropTexture* targetInterop = NULL;
+    dxvk_interop::ID3D9VkInteropTexture* targetInterop = NULL;
     if (FAILED(pair.original->QueryInterface(
-            ee_upscaler::kIID_ID3D9VkInteropTexture,
+            dxvk_interop::kIID_ID3D9VkInteropTexture,
             (void**)&targetInterop)) || !targetInterop) {
         return false;
     }
-    ee_upscaler::VkImage targetImage = 0;
-    ee_upscaler::VkImageLayout targetLayout = 0;
-    ee_upscaler::VkImageCreateInfo targetInfo = {};
-    targetInfo.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dxvk_interop::VkImage targetImage = 0;
+    dxvk_interop::VkImageLayout targetLayout = 0;
+    dxvk_interop::VkImageCreateInfo targetInfo = {};
+    targetInfo.sType = dxvk_interop::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     const HRESULT targetHr = targetInterop->GetVulkanImageInfo(
         &targetImage, &targetLayout, &targetInfo);
     targetInterop->Release();
@@ -4428,76 +2918,6 @@ HRESULT STDMETHODCALLTYPE SetDepthStencilDetour(IDirect3DDevice9* device,
     if (!g_realSetDepthStencil) {
         return D3DERR_INVALIDCALL;
     }
-    /* One-shot probe plus per-surface capture: the engine's real scene depth
-       (D24S8) is reachable as a VkImage, so the upscaler can use 24-bit depth
-       instead of deriving it from the scene alpha. */
-    if (surface) {
-        D3DSURFACE_DESC probeDesc;
-        ZeroMemory(&probeDesc, sizeof(probeDesc));
-        if (SUCCEEDED(surface->GetDesc(&probeDesc)) &&
-            MsaaIsWorldDepth(probeDesc)) {
-            if (g_sceneDepthSurface != surface) {
-                ee_upscaler::VkImage previousImage = 0;
-                ee_upscaler::VkImageLayout previousLayout = 0;
-                ee_upscaler::VkImageCreateInfo previousInfo = {};
-                previousInfo.sType =
-                    ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-                if (g_sceneDepthInterop) {
-                    g_sceneDepthInterop->GetVulkanImageInfo(
-                        &previousImage, &previousLayout, &previousInfo);
-                }
-                ReleaseSceneDepthInterop();
-                surface->AddRef();
-                g_sceneDepthSurface = surface;
-                if (FAILED(surface->QueryInterface(
-                        ee_upscaler::kIID_ID3D9VkInteropTexture,
-                        (void**)&g_sceneDepthInterop))) {
-                    g_sceneDepthInterop = NULL;
-                }
-                ee_upscaler::VkImage image = 0;
-                ee_upscaler::VkImageLayout layout = 0;
-                ee_upscaler::VkImageCreateInfo info = {};
-                info.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-                const HRESULT hr = g_sceneDepthInterop
-                    ? g_sceneDepthInterop->GetVulkanImageInfo(&image, &layout,
-                                                              &info)
-                    : E_FAIL;
-                static DWORD lastDepthLog = 0;
-                const DWORD depthNow = GetTickCount();
-                if (depthNow - lastDepthLog > 1000) {
-                    lastDepthLog = depthNow;
-                    Log(EE_LEVEL_INFO,
-                        "display: depth surface %p %ux%u fmt=%u -> image=0x%llX "
-                        "layout=%u hr=0x%08X (was image=0x%llX layout=%u)",
-                        surface, probeDesc.Width, probeDesc.Height,
-                        (unsigned)probeDesc.Format, (unsigned long long)image,
-                        (unsigned)layout, (unsigned)hr,
-                        (unsigned long long)previousImage,
-                        (unsigned)previousLayout);
-                }
-            }
-            if (!g_depthInteropProbed) {
-                g_depthInteropProbed = true;
-                if (g_sceneDepthInterop) {
-                    ee_upscaler::VkImage image = 0;
-                    ee_upscaler::VkImageLayout layout = 0;
-                    ee_upscaler::VkImageCreateInfo info = {};
-                    info.sType =
-                        ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-                    const HRESULT hr = g_sceneDepthInterop->GetVulkanImageInfo(
-                        &image, &layout, &info);
-                    Log(EE_LEVEL_INFO,
-                        "display: depth probe: interop hr=0x%08X image=0x%llX "
-                        "format=%u samples=%u layout=%u usage=0x%X",
-                        (unsigned)hr, (unsigned long long)image,
-                        (unsigned)info.format, (unsigned)info.samples,
-                        (unsigned)layout, (unsigned)info.usage);
-                } else {
-                    Log(EE_LEVEL_INFO, "display: depth probe: no Vk interop");
-                }
-            }
-        }
-    }
     if (!MsaaLiveEnabled()) {
         MsaaDropToPassthrough(device);
         return g_realSetDepthStencil(device, surface);
@@ -4564,7 +2984,7 @@ HRESULT STDMETHODCALLTYPE SetDepthStencilDetour(IDirect3DDevice9* device,
             /* TEST: colour resolves are left to Present, not flushed at the
                depth unbind (which happens before the lit base pass). */
         } else {
-            /* A mid-frame depth switch (shadow/velocity pass). The scene depth
+            /* A mid-frame depth switch (e.g. the shadow pass). The scene depth
                is not sampled by the engine, so only the one-shot diagnostic
                attempt remains. */
             MsaaResolveNow(device, g_msaaDepth, "depth");
@@ -4633,257 +3053,6 @@ void HookMsaaHooks(IDirect3DDevice9* device) {
     }
 }
 
-void UpscalerSwapPreDraw(IDirect3DDevice9* device) {
-    if (g_upscalerSwapFailed) {
-        if (GetTickCount() < g_upscalerSwapRetryTick) {
-            return;
-        }
-        g_upscalerSwapFailed = false;
-        Log(EE_LEVEL_INFO, "display: upscaler retrying after a failed frame");
-    }
-    if (!g_visuals.upscalerEnabled || !device) {
-        return;
-    }
-    /* The uber post can be drawn several times per presented frame. Run DLAA
-       once; later draws in the same frame already sample the resolved output. */
-    if (g_upscalerProcessedThisFrame) {
-        return;
-    }
-    const bool frontend = GameIsFrontend();
-    if (g_frontendProbe) {
-        /* Trust the world's velocity pass over the text-based probe. HUD text
-           stamps the menu tick every frame during play, which flipped DLAA off
-           for 500 ms and made the image pulse. */
-        if (frontend && !g_velocityCapturedThisFrame) {
-            return;
-        }
-    } else if (!g_currentPixelShader ||
-               g_currentPixelShader != g_gameplayPostShader) {
-        return;
-    }
-
-    SceneColorInfo info;
-    if (!GetSceneColorInfo(device, &info)) {
-        static bool saidNoScene = false;
-        if (!saidNoScene) {
-            saidNoScene = true;
-            Log(EE_LEVEL_ERROR, "display: upscaler: no scene colour at sampler 0");
-        }
-        return;
-    }
-
-    VelocityInfo velocity;
-    const bool haveVelocity = GetVelocityInfo(&velocity);
-    static bool loggedVelocity = false;
-    if (haveVelocity && !loggedVelocity) {
-        loggedVelocity = true;
-        Log(EE_LEVEL_INFO,
-            "display: upscaler velocity %ux%u fmt=%u layout=%u",
-            velocity.width, velocity.height, (unsigned)velocity.format,
-            (unsigned)velocity.layout);
-    }
-
-    float minMax[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    device->GetPixelShaderConstantF(2, minMax, 1);
-    if (fabsf(minMax[2]) > 1e-6f && fabsf(minMax[3]) > 1e-9f) {
-        g_upscalerMinZ = minMax[2];
-        g_upscalerMaxZ = minMax[3];
-    }
-
-    static bool loggedConstants = false;
-    if (!loggedConstants) {
-        loggedConstants = true;
-        float scaleBias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        device->GetPixelShaderConstantF(1, scaleBias, 1);
-        Log(EE_LEVEL_INFO,
-            "display: upscaler post c1=%.4f %.4f %.4f %.4f "
-            "c2=%.4f %.4f %.4f %.4f",
-            scaleBias[0], scaleBias[1], scaleBias[2], scaleBias[3],
-            minMax[0], minMax[1], minMax[2], minMax[3]);
-    }
-
-    if (g_upscalerSwapStarted &&
-        (info.width != g_upscalerSwapWidth ||
-         info.height != g_upscalerSwapHeight)) {
-        Log(EE_LEVEL_INFO,
-            "display: upscaler: scene resized %ux%u -> %ux%u, restarting",
-            g_upscalerSwapWidth, g_upscalerSwapHeight, info.width, info.height);
-        g_upscalerSwapClient.Stop();
-        g_upscalerSwapStarted = false;
-    }
-
-    if (!g_upscalerSwapStarted) {
-        char helperPath[MAX_PATH];
-        BuildHelperPath(helperPath, sizeof(helperPath));
-        if (GetFileAttributesA(helperPath) == INVALID_FILE_ATTRIBUTES) {
-            static DWORD lastMissing = 0;
-            if (GetTickCount() - lastMissing > 5000) {
-                lastMissing = GetTickCount();
-                Log(EE_LEVEL_ERROR, "display: upscaler: helper missing at %s",
-                    helperPath);
-            }
-            g_upscalerSwapFailed = true;
-            g_upscalerSwapRetryTick = GetTickCount() + 3000;
-            ReleaseSceneColorInfo(&info);
-            return;
-        }
-        if (!g_upscalerSwapClient.Start(helperPath, info.width, info.height,
-                                        haveVelocity ? velocity.width : info.width,
-                                        haveVelocity ? velocity.height : info.height,
-                                        haveVelocity ? velocity.format
-                                                     : ee_upscaler::VK_FORMAT_B8G8R8A8_UNORM,
-                                        info.interopDevice, UpscalerProbeLog)) {
-            Log(EE_LEVEL_ERROR, "display: upscaler: client start failed");
-            g_upscalerSwapFailed = true;
-            g_upscalerSwapRetryTick = GetTickCount() + 3000;
-            ReleaseSceneColorInfo(&info);
-            return;
-        }
-        g_upscalerSwapWidth = info.width;
-        g_upscalerSwapHeight = info.height;
-        g_upscalerSwapStarted = true;
-        g_upscalerSwapReset = true;
-        g_upscalerClientFrames = 0;
-        Log(EE_LEVEL_INFO, "display: upscaler: streaming %ux%u started",
-            info.width, info.height);
-    }
-
-    if (g_taa.resetNextFrame) {
-        g_upscalerSwapReset = true;
-        g_taa.resetNextFrame = false;
-    }
-    const int reset = g_upscalerSwapReset ? 1 : 0;
-    /* The grace window counts frames since this client start, so a restart
-       (level change, device reset, debug-camera toggle) re-arms it. */
-    ++g_upscalerClientFrames;
-    const bool motionGateOpen =
-        g_upscalerClientFrames > kMotionStartupGateFrames;
-    if (motionGateOpen && g_visuals.upscalerMotion &&
-        g_upscalerClientFrames == kMotionStartupGateFrames + 1) {
-        Log(EE_LEVEL_INFO,
-            "display: upscaler: motion startup gate open after %u frames",
-            kMotionStartupGateFrames);
-    }
-    const bool motionSourceReady =
-        g_visuals.upscalerMotion && motionGateOpen && haveVelocity &&
-        velocity.image &&
-        velocity.width == g_upscalerSwapWidth &&
-        velocity.height == g_upscalerSwapHeight &&
-        (velocity.format == ee_upscaler::VK_FORMAT_B8G8R8A8_UNORM ||
-         velocity.format == ee_upscaler::VK_FORMAT_R8G8B8A8_UNORM);
-    const float* inverseVP =
-        (g_taa.currentUnjitteredValid && g_taa.inverseUnjitteredValid)
-            ? &g_taa.inverseCurrentVPUnjittered[0][0] : NULL;
-    const float* previousVP =
-        (g_taa.currentUnjitteredValid && g_taa.prevUnjitteredValid)
-            ? &g_taa.prevVPUnjittered[0][0] : NULL;
-    const int hasCamera = (inverseVP && previousVP) ? 1 : 0;
-    {
-        /* Diagnostic: if current and previous are bit-identical, the camera
-           motion field is zero and DLAA cannot reproject in motion. */
-        static unsigned matrixLog = 0;
-        if ((++matrixLog % 120u) == 0u) {
-            const bool same = memcmp(g_taa.currentVPUnjittered,
-                                     g_taa.prevVPUnjittered,
-                                     sizeof(g_taa.currentVPUnjittered)) == 0;
-            Log(EE_LEVEL_INFO,
-                "display: motion matrices same=%d camera=%d frame=%u",
-                same ? 1 : 0, hasCamera, g_taa.frameIndex);
-        }
-    }
-    g_upscalerProcessedThisFrame = true;
-    ee_upscaler::VkImage depthImage = 0;
-    ee_upscaler::VkImageLayout depthLayout =
-        ee_upscaler::VK_IMAGE_LAYOUT_UNDEFINED;
-    ee_upscaler::VkFormat depthFormat = 0;
-    if (g_sceneDepthInterop) {
-        ee_upscaler::VkImageCreateInfo depthInfo = {};
-        depthInfo.sType = ee_upscaler::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        if (SUCCEEDED(g_sceneDepthInterop->GetVulkanImageInfo(
-                &depthImage, &depthLayout, &depthInfo))) {
-            depthFormat = depthInfo.format;
-        } else {
-            depthImage = 0;
-        }
-    }
-    const bool frameOk = g_upscalerSwapClient.ProcessFrame(
-        info.image, info.layout, info.format,
-        motionSourceReady ? velocity.image : 0,
-        motionSourceReady ? velocity.layout
-                          : ee_upscaler::VK_IMAGE_LAYOUT_UNDEFINED,
-        motionSourceReady ? velocity.format
-                          : ee_upscaler::VK_FORMAT_B8G8R8A8_UNORM,
-        depthImage, depthLayout, depthFormat,
-        inverseVP, previousVP, hasCamera, motionSourceReady ? 1 : 0,
-        g_upscalerJitterX, g_upscalerJitterY,
-        reset, g_upscalerMinZ, g_upscalerMaxZ, "4K scene");
-    g_upscalerSwapReset = false;
-    if (frameOk) {
-        /* Jitter only after a successful helper frame, so a failed DLAA
-           handoff can never leave the projection jitter running alone. */
-        g_upscalerGameplayFrame = true;
-    } else {
-        g_upscalerSwapClient.Stop();
-        g_upscalerSwapStarted = false;
-        g_upscalerSwapRetryTick = GetTickCount() + 1500;
-        static DWORD lastFailLog = 0;
-        const DWORD now = GetTickCount();
-        if (now - lastFailLog > 5000) {
-            lastFailLog = now;
-            Log(EE_LEVEL_ERROR,
-                "display: upscaler frame failed; retrying automatically");
-        }
-    }
-    ReleaseSceneColorInfo(&info);
-}
-
-/* Call from Reset: the imported images point at the old scene texture. */
-void UpscalerStop() {
-    if (g_upscalerSwapStarted) {
-        g_upscalerSwapClient.Stop();
-        g_upscalerSwapStarted = false;
-    }
-    g_upscalerSwapWidth = 0;
-    g_upscalerSwapHeight = 0;
-    g_upscalerSwapFailed = false;
-    g_upscalerProbeDone = false;
-    g_upscalerProbeFrames = 0;
-}
-
-void UpscalerPreDraw(IDirect3DDevice9* device) {
-    g_upscalerGameplayFrame = false;
-    g_sceneActive = false;
-    ProbeMsaaSupport(device);
-    if (g_visuals.mipBias < 0.0f) {
-        ResetSceneMipBias(device);
-    }
-    /* The panel toggles Upscaler live. Never tear the helper down here: a
-       restart mid-session can race into a failed frame and leave DLAA off.
-       Just refresh the history when the feature returns after a real gap. */
-    static bool upscalerWasEnabled = false;
-    static DWORD upscalerDisabledTick = 0;
-    const bool upscalerEnabled = g_visuals.upscalerEnabled != 0;
-    if (!upscalerEnabled) {
-        if (upscalerWasEnabled) {
-            upscalerDisabledTick = GetTickCount();
-            Log(EE_LEVEL_INFO, "display: upscaler off (panel)");
-        }
-    } else if (!upscalerWasEnabled) {
-        if (upscalerDisabledTick) {
-            g_upscalerSwapFailed = false;
-            g_upscalerSwapReset = true;
-        }
-        Log(EE_LEVEL_INFO, "display: upscaler on (panel)");
-    }
-    upscalerWasEnabled = upscalerEnabled;
-    if (g_visuals.upscalerEnabled) {
-        UpscalerSwapPreDraw(device);
-    }
-    if (g_visuals.upscalerProbe) {
-        UpscalerProbePreDraw(device);
-    }
-}
-
 void RememberShadowShader(IDirect3DPixelShader9* shader) {
     RememberShaderPtr(g_shadowShaders, &g_shadowShaderCount,
                       sizeof(g_shadowShaders) / sizeof(g_shadowShaders[0]),
@@ -4938,49 +3107,8 @@ HRESULT STDMETHODCALLTYPE SetPixelShaderDetour(IDirect3DDevice9* self,
         return D3DERR_INVALIDCALL;
     }
     const HRESULT result = g_realSetPixelShader(self, shader);
-    IDirect3DPixelShader9* previous = g_currentPixelShader;
-    const bool wasVelocity = IsVelocityShader(previous);
-    const bool isVelocityShader = IsVelocityShader(shader);
     if (SUCCEEDED(result)) {
-        if (wasVelocity && !isVelocityShader) {
-            CaptureVelocityBuffer(self);
-        }
-        if (isVelocityShader) {
-            RememberVelocityTarget(self);
-        }
         g_currentPixelShader = shader;
-    }
-    if (SUCCEEDED(result) && shader && isVelocityShader) {
-        static bool loggedVelocity = false;
-        if (!loggedVelocity) {
-            loggedVelocity = true;
-            IDirect3DSurface9* rt = NULL;
-            IDirect3DSurface9* depth = NULL;
-            D3DVIEWPORT9 viewport;
-            ZeroMemory(&viewport, sizeof(viewport));
-            self->GetViewport(&viewport);
-            if (SUCCEEDED(self->GetRenderTarget(0, &rt)) && rt) {
-                D3DSURFACE_DESC desc;
-                ZeroMemory(&desc, sizeof(desc));
-                rt->GetDesc(&desc);
-                Log(EE_LEVEL_INFO,
-                    "display: velocity pass rt0 %ux%u format %u, viewport %ux%u",
-                    desc.Width, desc.Height, (unsigned)desc.Format,
-                    viewport.Width, viewport.Height);
-                rt->Release();
-            } else {
-                Log(EE_LEVEL_INFO, "display: velocity pass has no rt0");
-            }
-            if (SUCCEEDED(self->GetDepthStencilSurface(&depth)) && depth) {
-                D3DSURFACE_DESC desc;
-                ZeroMemory(&desc, sizeof(desc));
-                depth->GetDesc(&desc);
-                Log(EE_LEVEL_INFO,
-                    "display: velocity pass depth %ux%u format %u",
-                    desc.Width, desc.Height, (unsigned)desc.Format);
-                depth->Release();
-            }
-        }
     }
     if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
         IsPostShader(shader)) {
@@ -5001,10 +3129,6 @@ HRESULT STDMETHODCALLTYPE SetPixelShaderDetour(IDirect3DDevice9* self,
                 "saturation=%.2f)", g_visuals.tonemapEnabled,
                 g_visuals.tonemapStrength, g_visuals.saturation);
         }
-
-        /* TAA constants and the history sampler live beside the visual
-           constant; both are scoped to the post shader. */
-        TaaPreparePost(self);
     }
 
     if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
@@ -5136,18 +3260,6 @@ HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
         }
     }
 
-    bool isVelocityShader = false;
-    {
-        static const char velocityNeedle[] = "IndividualVelocityScale";
-        const size_t velocityLen = sizeof(velocityNeedle) - 1;
-        for (unsigned i = 0; i + velocityLen <= total; ++i) {
-            if (memcmp(bytes.data() + i, velocityNeedle, velocityLen) == 0) {
-                isVelocityShader = true;
-                break;
-            }
-        }
-    }
-
     std::vector<unsigned char> replacement;
     if (!FindShaderReplacement(hash, &replacement)) {
         if (pixel && IsPostShaderHash(hash)) {
@@ -5157,9 +3269,6 @@ HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
             } else if (hash == 0x76621975u) {
                 g_menuPostShader = (IDirect3DPixelShader9*)*shaderPtr;
             }
-        }
-        if (pixel && isVelocityShader) {
-            RememberVelocityShader((IDirect3DPixelShader9*)*shaderPtr);
         }
         if (isBloomShader) {
             RememberBloomShader((IDirect3DPixelShader9*)*shaderPtr);
@@ -5173,15 +3282,6 @@ HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
                 g_worldShadowShader = (IDirect3DPixelShader9*)*shaderPtr;
             }
         }
-        if (!pixel) {
-            unsigned vpIndex = 0;
-            unsigned vpCount = 0;
-            bool worldShader = false;
-            TaaFindViewProjection(bytes.data(), total, &vpIndex, &vpCount,
-                                  &worldShader);
-            RememberTaaShader((IDirect3DVertexShader9*)*shaderPtr, vpIndex,
-                              vpCount, worldShader);
-        }
         return S_OK;
     }
 
@@ -5194,30 +3294,18 @@ HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
     *shaderPtr = NULL;
 
     HRESULT replaced;
-    if (pixel) {
-        replaced = g_realCreatePixelShader(
-            self, (const DWORD*)replacement.data(),
-            (IDirect3DPixelShader9**)shaderPtr);
-    } else {
-        replaced = g_realCreateVertexShader(
-            self, (const DWORD*)replacement.data(),
-            (IDirect3DVertexShader9**)shaderPtr);
-    }
+    replaced = g_realCreatePixelShader(
+        self, (const DWORD*)replacement.data(),
+        (IDirect3DPixelShader9**)shaderPtr);
     Log(EE_LEVEL_INFO,
         "display: shader replace %s hash=%08X original=%u replacement=%u "
         "result=%08X",
         kind, hash, total, (unsigned)replacement.size(), (unsigned)replaced);
 
     if (FAILED(replaced)) {
-        if (pixel) {
-            replaced = g_realCreatePixelShader(
-                self, (const DWORD*)bytes.data(),
-                (IDirect3DPixelShader9**)shaderPtr);
-        } else {
-            replaced = g_realCreateVertexShader(
-                self, (const DWORD*)bytes.data(),
-                (IDirect3DVertexShader9**)shaderPtr);
-        }
+        replaced = g_realCreatePixelShader(
+            self, (const DWORD*)bytes.data(),
+            (IDirect3DPixelShader9**)shaderPtr);
         Log(EE_LEVEL_WARN,
             "display: shader replacement failed for %s %08X; restored the "
             "original (result=%08X)",
@@ -5234,9 +3322,6 @@ HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
             g_menuPostShader = (IDirect3DPixelShader9*)*shaderPtr;
         }
     }
-    if (pixel && isVelocityShader) {
-        RememberVelocityShader((IDirect3DPixelShader9*)*shaderPtr);
-    }
     if (isBloomShader) {
         RememberBloomShader((IDirect3DPixelShader9*)*shaderPtr);
     }
@@ -5249,19 +3334,6 @@ HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
         if (hash == 0xB4275F22u) {
             g_worldShadowShader = (IDirect3DPixelShader9*)*shaderPtr;
         }
-    }
-    if (!pixel) {
-        const unsigned char* finalBytes =
-            SUCCEEDED(replaced) ? replacement.data() : bytes.data();
-        const unsigned finalSize =
-            SUCCEEDED(replaced) ? (unsigned)replacement.size() : total;
-        unsigned vpIndex = 0;
-        unsigned vpCount = 0;
-        bool worldShader = false;
-        TaaFindViewProjection(finalBytes, finalSize, &vpIndex, &vpCount,
-                              &worldShader);
-        RememberTaaShader((IDirect3DVertexShader9*)*shaderPtr, vpIndex,
-                          vpCount, worldShader);
     }
     return SUCCEEDED(replaced) ? S_OK : replaced;
 }
@@ -5430,18 +3502,11 @@ HRESULT STDMETHODCALLTYPE DrawPrimitiveDetour(IDirect3DDevice9* self,
     if (g_inShadowBlur) {
         return g_realDrawPrimitive(self, type, start, count);
     }
-    if (g_currentPixelShader && IsPostShader(g_currentPixelShader)) {
-        UpscalerPreDraw(self);
-        if (g_taa.enabled) {
-            TaaPreparePost(self);
-        }
-    }
     HRESULT result = g_realDrawPrimitive(self, type, start, count);
     if (g_shadowBlurArmed && !g_inShadowBlur) {
         g_shadowBlurArmed = false;
         RunShadowBlur(self);
     }
-    TaaCopyHistory(self);
     return result;
 }
 
@@ -5456,12 +3521,6 @@ HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveDetour(
             self, type, baseVertex, minIndex, numVertices, startIndex,
             primitiveCount);
     }
-    if (g_currentPixelShader && IsPostShader(g_currentPixelShader)) {
-        UpscalerPreDraw(self);
-        if (g_taa.enabled) {
-            TaaPreparePost(self);
-        }
-    }
     HRESULT result = g_realDrawIndexedPrimitive(
         self, type, baseVertex, minIndex, numVertices, startIndex,
         primitiveCount);
@@ -5469,7 +3528,6 @@ HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveDetour(
         g_shadowBlurArmed = false;
         RunShadowBlur(self);
     }
-    TaaCopyHistory(self);
     return result;
 }
 
@@ -5483,19 +3541,12 @@ HRESULT STDMETHODCALLTYPE DrawPrimitiveUPDetour(
         return g_realDrawPrimitiveUP(self, type, primitiveCount, vertexData,
                                      stride);
     }
-    if (g_currentPixelShader && IsPostShader(g_currentPixelShader)) {
-        UpscalerPreDraw(self);
-        if (g_taa.enabled) {
-            TaaPreparePost(self);
-        }
-    }
     HRESULT result =
         g_realDrawPrimitiveUP(self, type, primitiveCount, vertexData, stride);
     if (g_shadowBlurArmed && !g_inShadowBlur) {
         g_shadowBlurArmed = false;
         RunShadowBlur(self);
     }
-    TaaCopyHistory(self);
     return result;
 }
 
@@ -5511,36 +3562,12 @@ HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUPDetour(
             self, type, minVertexIndex, numVertices, primitiveCount,
             indexData, indexFormat, vertexData, stride);
     }
-    if (g_currentPixelShader && IsPostShader(g_currentPixelShader)) {
-        UpscalerPreDraw(self);
-        if (g_taa.enabled) {
-            TaaPreparePost(self);
-        }
-    }
     HRESULT result = g_realDrawIndexedPrimitiveUP(
         self, type, minVertexIndex, numVertices, primitiveCount, indexData,
         indexFormat, vertexData, stride);
     if (g_shadowBlurArmed && !g_inShadowBlur) {
         g_shadowBlurArmed = false;
         RunShadowBlur(self);
-    }
-    TaaCopyHistory(self);
-    return result;
-}
-
-HRESULT STDMETHODCALLTYPE CreateVertexShaderDetour(
-    IDirect3DDevice9* self, const DWORD* function,
-    IDirect3DVertexShader9** shader) {
-    if (!g_realCreateVertexShader) {
-        return D3DERR_INVALIDCALL;
-    }
-    HRESULT result = g_realCreateVertexShader(self, function, shader);
-    if (SUCCEEDED(result) && shader && *shader) {
-        HRESULT processed = ProcessCreatedShader(
-            self, (void**)shader, "vs", false);
-        if (FAILED(processed)) {
-            return processed;
-        }
     }
     return result;
 }
@@ -5590,7 +3617,6 @@ void HookDevice(IDirect3DDevice9* device) {
         return;
     }
 
-    TaaInit();
     HookMsaaHooks(device);
 
     if (g_settings.enabled && g_settings.maxAnisotropy > 1 &&
@@ -5609,20 +3635,6 @@ void HookDevice(IDirect3DDevice9* device) {
         }
     }
 
-    if (vtable[kVtableCreateVertexShader] != (void*)&CreateVertexShaderDetour) {
-        void* previous = hook::PatchVtable(vtable, kVtableCreateVertexShader,
-                                           (void*)&CreateVertexShaderDetour);
-        if (!previous) {
-            Log(EE_LEVEL_ERROR, "display: could not hook CreateVertexShader");
-        } else {
-            if (!g_realCreateVertexShader) {
-                g_realCreateVertexShader = (CreateVertexShaderFn)previous;
-            }
-            Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::CreateVertexShader "
-                "hooked (real %p)", previous);
-        }
-    }
-
     if (vtable[kVtableCreatePixelShader] != (void*)&CreatePixelShaderDetour) {
         void* previous = hook::PatchVtable(vtable, kVtableCreatePixelShader,
                                            (void*)&CreatePixelShaderDetour);
@@ -5638,38 +3650,6 @@ void HookDevice(IDirect3DDevice9* device) {
     }
 
     CreateShadowBlurShader(device);
-
-    if (vtable[kVtableSetVertexShader] != (void*)&SetVertexShaderDetour) {
-        void* previous = hook::PatchVtable(vtable, kVtableSetVertexShader,
-                                           (void*)&SetVertexShaderDetour);
-        if (!previous) {
-            Log(EE_LEVEL_ERROR, "display: could not hook SetVertexShader");
-        } else {
-            if (!g_realSetVertexShader) {
-                g_realSetVertexShader = (SetVertexShaderFn)previous;
-            }
-            Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::SetVertexShader "
-                "hooked (real %p)", previous);
-        }
-    }
-
-    if (vtable[kVtableSetVertexShaderConstantF] !=
-        (void*)&SetVertexShaderConstantFDetour) {
-        void* previous = hook::PatchVtable(
-            vtable, kVtableSetVertexShaderConstantF,
-            (void*)&SetVertexShaderConstantFDetour);
-        if (!previous) {
-            Log(EE_LEVEL_ERROR,
-                "display: could not hook SetVertexShaderConstantF");
-        } else {
-            if (!g_realSetVertexShaderConstantF) {
-                g_realSetVertexShaderConstantF =
-                    (SetVertexShaderConstantFFn)previous;
-            }
-            Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::"
-                "SetVertexShaderConstantF hooked (real %p)", previous);
-        }
-    }
 
     if (vtable[81] != (void*)&DrawPrimitiveDetour) {
         void* previous = hook::PatchVtable(vtable, 81, (void*)&DrawPrimitiveDetour);
@@ -6011,16 +3991,6 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         WritePrivateProfileStringA("Visuals", "MSAA", "0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "Supersampling", "100",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ContactShadows", "1",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ContactStrength", "0.35",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ContactBias", "3",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ContactThickness", "60",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ContactDebug", "0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "Bloom", "1",
                                    g_visualsIniPath.c_str());

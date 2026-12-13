@@ -21,11 +21,11 @@
 #include <string.h>
 #include <vector>
 
-#include "core/upscaler_client.h"
+#include "core/dxvk_interop.h"
 
 namespace ee_msaa {
 
-using namespace ee_upscaler;
+using namespace dxvk_interop;
 
 /* ---- extra Vulkan ABI ---------------------------------------------------- */
 typedef uint64_t VkImageView;
