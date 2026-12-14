@@ -213,8 +213,13 @@ void LimitFrame() {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     const LONGLONG interval = g_frequency.QuadPart / g_capFps;
-    if (g_nextFrame.QuadPart == 0) {
+    const bool fresh = g_nextFrame.QuadPart == 0;
+    if (fresh) {
+        /* Anchor the grid on this frame but let it present right away; waiting
+           a full interval here would add one long frame every time the cap or
+           the guard switches on. */
         g_nextFrame = now;
+        return;
     }
     g_nextFrame.QuadPart += interval;
     if (g_nextFrame.QuadPart < now.QuadPart) {
@@ -733,9 +738,6 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
 
     QueryPerformanceFrequency(&g_frequency);
     g_nextFrame.QuadPart = 0;
-    if (g_settings.lockFps || g_settings.softlock) {
-        BeginTimerResolution();
-    }
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "framecap: disabled in framecap.ini");
