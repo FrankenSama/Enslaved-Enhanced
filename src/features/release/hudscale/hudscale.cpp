@@ -5321,7 +5321,13 @@ void DrawUpgradeDescription() {
     if (k > 4.0f) k = 4.0f;
 
     const float x0 = g_upDraw.x0;
-    const float right = canvasW * 0.5f + 0.658f * canvasH;
+    /* The UI scene lays its horizontal geometry out against the screen width
+       (the 16:9 4K reference had width 3840 -> 2160 for the offset scale)
+       while vertical geometry scales with the canvas height. Using canvasH
+       here pushed the right edge 0.658 x 240 = 158 px past the orange box on
+       16:10 (3840x2400). */
+    const float layoutH = canvasW * 9.0f / 16.0f;
+    const float right = canvasW * 0.5f + 0.658f * layoutH;
     const float pitch = g_upDraw.tokens[0].itemH * 0.75f * k;
     float cursorX = x0;
     float lineY = g_upDraw.y0;
@@ -5596,8 +5602,9 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
                wheel has no Upgrades.* localisation keys of its own. */
             g_upgradeUntil = nowTick + 300;
             const float w = *(const float*)(uintptr_t)(node + 0x18);
+            const float layoutH = (float)width * 9.0f / 16.0f;
             *(float*)(uintptr_t)(item + 0x00) =
-                (float)width * 0.5f + 0.4984f * height - 0.5f * w * k;
+                (float)width * 0.5f + 0.4984f * layoutH - 0.5f * w * k;
             *(float*)(uintptr_t)(item + 0x04) = 0.16505f * height - 12.67f * k;
             *(float*)(uintptr_t)(item + 0x10) *= k;
             *(float*)(uintptr_t)(item + 0x14) *= k;
@@ -5611,10 +5618,11 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             const float ux = *(const float*)(uintptr_t)(item + 0x00);
             const float uy = *(const float*)(uintptr_t)(item + 0x04);
             const float centreX = (float)width * 0.5f;
+            const float layoutH = (float)width * 9.0f / 16.0f;
             const bool lit = authored > 0.95f && authored < 1.05f;
             const bool desc = lit &&
-                ux >= centreX + 0.19f * height &&
-                ux < centreX + 0.65f * height &&
+                ux >= centreX + 0.19f * layoutH &&
+                ux < centreX + 0.65f * layoutH &&
                 uy >= 0.51f * height && uy <= 0.72f * height;
             if (desc) {
                 return HandleUpgradeDescription(node, item, arg1, nowTick);

@@ -397,9 +397,10 @@ struct VisualValues {
     float bloomKnee;
     float bloomKaris;
     float bloomStrength;
+    float mipBias;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -430,6 +431,15 @@ void LoadVisualValues() {
     GetPrivateProfileStringA("Visuals", "BloomStrength", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visualValues.bloomStrength = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.mipBias = (float)atof(buffer);
+    if (g_visualValues.mipBias < -3.0f) {
+        g_visualValues.mipBias = -3.0f;
+    }
+    if (g_visualValues.mipBias > 1.0f) {
+        g_visualValues.mipBias = 1.0f;
+    }
     g_visualWritten = g_visualValues;
 }
 
@@ -488,6 +498,9 @@ void FlushVisualValues(bool force) {
     }
     if (g_visualValues.bloomStrength != g_visualWritten.bloomStrength) {
         WriteVisualFloat("BloomStrength", g_visualValues.bloomStrength);
+    }
+    if (g_visualValues.mipBias != g_visualWritten.mipBias) {
+        WriteVisualFloat("MipBias", g_visualValues.mipBias);
     }
     g_visualWritten = g_visualValues;
 }
@@ -1342,6 +1355,11 @@ void DrawVisualsPage() {
         g_visualValues.bloomEnabled = bloom ? 1 : 0;
     }
 
+    SectionHeader("Texture");
+    RowSliderFloat("Texture LOD bias", &g_visualValues.mipBias, -3.0f, 1.0f,
+                   "%.2f", "live");
+    Hint("Negative values sample higher-resolution mips for sharper textures; 0 = the game's default.");
+
     ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
     if (BlueButton("Reset category to defaults")) {
         g_visualValues.tonemapEnabled = 1;
@@ -1349,6 +1367,7 @@ void DrawVisualsPage() {
         g_visualValues.saturation = 1.05f;
         g_visualValues.renderScale = 100;
         g_visualValues.bloomEnabled = 1;
+        g_visualValues.mipBias = 0.0f;
     }
 }
 

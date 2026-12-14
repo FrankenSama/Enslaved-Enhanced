@@ -183,7 +183,7 @@ struct VisualSettings {
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0005f, 2.0f, -3.0f, 0.15f };
+                             0.0005f, 2.0f, 0.0f, 0.15f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -385,7 +385,7 @@ void ReadVisualsIni(bool force = false) {
         g_visuals.shadowSlopeBias = 8.0f;
     }
 
-    GetPrivateProfileStringA("Visuals", "MipBias", "-3.0", buffer,
+    GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.mipBias = (float)atof(buffer);
     if (g_visuals.mipBias < -3.0f) {
@@ -3072,7 +3072,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02",
                                    g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MipBias", "-3.0",
+        WritePrivateProfileStringA("Visuals", "MipBias", "0.0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "Sharpen", "0.0",
                                    g_visualsIniPath.c_str());
