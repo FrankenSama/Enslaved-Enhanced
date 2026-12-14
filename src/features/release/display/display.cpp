@@ -53,6 +53,7 @@
    no code path in here that can leave the game unable to start.
    --------------------------------------------------------------------------- */
 #include <windows.h>
+#include <shlobj.h>
 #include <d3d9.h>
 
 #include <math.h>
@@ -1704,6 +1705,139 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     return result;
 }
 
+/* ---- in-game motion blur persistence -------------------------------------
+   The in-game DISPLAY OPTIONS screen changes the engine's MotionBlur switch
+   through `SCALE SET MotionBlur ...` (FSystemSettings::MotionBlur, globals +
+   0x2034474). The user MonkeyEngine.ini is ReadOnly so the game cannot save
+   that change; without persisting it the next launch seeds MotionBlur from the
+   stale ini value and the blur returns behind the menu's back. */
+const uintptr_t kRvaEngineMotionBlur = 0x2034474;
+
+bool WriteUserIniMotionBlur(bool enabled) {
+    char documents[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
+        return false;
+    }
+    char path[MAX_PATH];
+    sprintf_s(path, sizeof(path),
+              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+              documents);
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > 2 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    std::vector<char> data((size_t)size.QuadPart);
+    DWORD got = 0;
+    const bool readOk =
+        ReadFile(h, data.data(), (DWORD)data.size(), &got, NULL) != 0 &&
+        got == (DWORD)data.size();
+    CloseHandle(h);
+    if (!readOk) {
+        return false;
+    }
+    const char* desired = enabled ? "MotionBlur=True" : "MotionBlur=False";
+    const size_t desiredLen = strlen(desired);
+    std::vector<char> out;
+    out.reserve(data.size() + 16);
+    bool inSystemSettings = false;
+    bool changed = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen >= 1 && data[pos] == '[') {
+            inSystemSettings =
+                lineLen == strlen("[SystemSettings]") &&
+                memcmp(data.data() + pos, "[SystemSettings]", lineLen) == 0;
+        } else if (inSystemSettings && lineLen >= 11 &&
+                   _strnicmp(data.data() + pos, "MotionBlur=", 11) == 0) {
+            const bool same = lineLen == desiredLen &&
+                              strncmp(data.data() + pos, desired,
+                                      desiredLen) == 0;
+            if (!same) {
+                out.insert(out.end(), desired, desired + desiredLen);
+                if (eol < data.size()) {
+                    out.insert(out.end(), data.begin() + contentEnd,
+                               data.begin() + eol);
+                }
+                changed = true;
+                pos = (eol < data.size()) ? eol + 1 : data.size();
+                continue;
+            }
+        }
+        out.insert(out.end(), data.begin() + pos,
+                   data.begin() + (eol < data.size() ? eol + 1 : data.size()));
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    if (!changed) {
+        return true;
+    }
+    const DWORD attrs = GetFileAttributesA(path);
+    const bool wasReadOnly = attrs != INVALID_FILE_ATTRIBUTES &&
+                             (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool wrote = false;
+    HANDLE w = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (w != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (SetFilePointer(w, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+            WriteFile(w, out.data(), (DWORD)out.size(), &written, NULL) &&
+            written == (DWORD)out.size() && SetEndOfFile(w)) {
+            wrote = true;
+        }
+        CloseHandle(w);
+    }
+    if (wasReadOnly) {
+        SetFileAttributesA(path, attrs);
+    }
+    if (wrote) {
+        Log(EE_LEVEL_INFO,
+            "display: in-game motion blur %s; persisted to the user "
+            "MonkeyEngine.ini",
+            enabled ? "ON (HQ replacement)" : "OFF");
+    } else {
+        Log(EE_LEVEL_WARN,
+            "display: could not persist in-game motion blur to "
+            "MonkeyEngine.ini");
+    }
+    return wrote;
+}
+
+void PollInGameMotionBlur() {
+    static int lastValue = -1;
+    if (!g_mainBase) {
+        return;
+    }
+    const int value = *(const int*)(g_mainBase + kRvaEngineMotionBlur);
+    const int normalized = value != 0 ? 1 : 0;
+    if (lastValue < 0) {
+        lastValue = normalized;
+        return;
+    }
+    if (normalized != lastValue) {
+        lastValue = normalized;
+        WriteUserIniMotionBlur(normalized != 0);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* source,
                                         const RECT* destination, HWND window,
                                         const RGNDATA* dirty) {
@@ -1712,6 +1846,8 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
             "never recorded. Returning D3DERR_INVALIDCALL.");
         return D3DERR_INVALIDCALL;
     }
+
+    PollInGameMotionBlur();
 
     /* Pick up Visuals-tab changes without a restart. The file is tiny and
        checked four times a second. */
