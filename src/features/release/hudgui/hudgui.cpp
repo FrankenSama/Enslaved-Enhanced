@@ -1605,6 +1605,13 @@ void DrawPanel() {
     if (g_open) {
         DrawMainPanel();
     }
+
+    /* While the panel stays open the plugins pick these ini edits up on their
+       own timers; Flush* is throttled to 120 ms and is a no-op when nothing
+       changed. Force the last drag out when the panel closes. */
+    FlushHudValues(!g_open);
+    FlushDisplayValues();
+    FlushVisualValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
