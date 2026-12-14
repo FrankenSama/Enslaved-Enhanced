@@ -71,11 +71,6 @@ typedef int (__cdecl *SubtitleFontSetFn)(int);
 SubtitleFontGetFn g_subtitleFontGet = NULL;
 SubtitleFontSetFn g_subtitleFontSet = NULL;
 
-typedef int (__cdecl *HideUiGetFn)(void);
-typedef void (__cdecl *HideUiSetFn)(int);
-HideUiGetFn g_hideUiGet = NULL;
-HideUiSetFn g_hideUiSet = NULL;
-
 void ResolveSubtitleFont() {
     if (g_subtitleFontGet) {
         return;
@@ -88,8 +83,6 @@ void ResolveSubtitleFont() {
         (SubtitleFontGetFn)GetProcAddress(hud, "EEGetSubtitleFont");
     g_subtitleFontSet =
         (SubtitleFontSetFn)GetProcAddress(hud, "EESetSubtitleFont");
-    g_hideUiGet = (HideUiGetFn)GetProcAddress(hud, "EEGetHideUi");
-    g_hideUiSet = (HideUiSetFn)GetProcAddress(hud, "EESetHideUi");
 }
 
 struct PanelSettings {
@@ -391,26 +384,9 @@ struct VisualValues {
     float bloomKnee;
     float bloomKaris;
     float bloomStrength;
-    int motionEnabled;
-    float motionStrength;
-    float motionDepth;
-    int motionForceStatic;
-    int motionDebug;
-    float motionShutterAngle;
-    int motionHighQuality;
-    float motionJitter;
-    float motionMaxBlur;
-    float shadowBias;
-    float shadowSlopeBias;
-    float mipBias;
-    float sharpen;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
-                                1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
-                                0.0005f, 2.0f, -1.0f, 0.15f };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
-                                 1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
-                                 0.0005f, 2.0f, -1.0f, 0.15f };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -441,41 +417,6 @@ void LoadVisualValues() {
     GetPrivateProfileStringA("Visuals", "BloomStrength", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visualValues.bloomStrength = (float)atof(buffer);
-    g_visualValues.motionEnabled = GetPrivateProfileIntA(
-        "Visuals", "MotionBlurQuality", 1, g_visualsIniPath.c_str());
-    GetPrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.motionStrength = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "MotionBlurDepth", "60", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.motionDepth = (float)atof(buffer);
-    g_visualValues.motionForceStatic = GetPrivateProfileIntA(
-        "Visuals", "MotionForceCamera", 0, g_visualsIniPath.c_str());
-    g_visualValues.motionDebug = GetPrivateProfileIntA(
-        "Visuals", "MotionDebug", 0, g_visualsIniPath.c_str());
-    GetPrivateProfileStringA("Visuals", "MotionShutterAngle", "180", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.motionShutterAngle = (float)atof(buffer);
-    g_visualValues.motionHighQuality = GetPrivateProfileIntA(
-        "Visuals", "MotionHighQuality", 1, g_visualsIniPath.c_str());
-    GetPrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.motionJitter = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.motionMaxBlur = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0005", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.shadowBias = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "2.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.shadowSlopeBias = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.mipBias = (float)atof(buffer);
-    GetPrivateProfileStringA("Visuals", "Sharpen", "0.15", buffer,
-                             sizeof(buffer), g_visualsIniPath.c_str());
-    g_visualValues.sharpen = (float)atof(buffer);
     g_visualWritten = g_visualValues;
 }
 
@@ -534,64 +475,6 @@ void FlushVisualValues(bool force) {
     }
     if (g_visualValues.bloomStrength != g_visualWritten.bloomStrength) {
         WriteVisualFloat("BloomStrength", g_visualValues.bloomStrength);
-    }
-    if (g_visualValues.motionEnabled != g_visualWritten.motionEnabled) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.motionEnabled);
-        WritePrivateProfileStringA("Visuals", "MotionBlurQuality", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.motionStrength != g_visualWritten.motionStrength) {
-        WriteVisualFloat("MotionBlurStrength", g_visualValues.motionStrength);
-    }
-    if (g_visualValues.motionDepth != g_visualWritten.motionDepth) {
-        WriteVisualFloat("MotionBlurDepth", g_visualValues.motionDepth);
-    }
-    if (g_visualValues.motionForceStatic != g_visualWritten.motionForceStatic) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.motionForceStatic);
-        WritePrivateProfileStringA("Visuals", "MotionForceCamera", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.motionDebug != g_visualWritten.motionDebug) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.motionDebug);
-        WritePrivateProfileStringA("Visuals", "MotionDebug", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.motionShutterAngle !=
-        g_visualWritten.motionShutterAngle) {
-        WriteVisualFloat("MotionShutterAngle",
-                         g_visualValues.motionShutterAngle);
-    }
-    if (g_visualValues.motionHighQuality !=
-        g_visualWritten.motionHighQuality) {
-        char text[16];
-        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
-                    g_visualValues.motionHighQuality);
-        WritePrivateProfileStringA("Visuals", "MotionHighQuality", text,
-                                   g_visualsIniPath.c_str());
-    }
-    if (g_visualValues.motionJitter != g_visualWritten.motionJitter) {
-        WriteVisualFloat("MotionBlurJitter", g_visualValues.motionJitter);
-    }
-    if (g_visualValues.motionMaxBlur != g_visualWritten.motionMaxBlur) {
-        WriteVisualFloat("MotionBlurMaxUV", g_visualValues.motionMaxBlur);
-    }
-    if (g_visualValues.shadowBias != g_visualWritten.shadowBias) {
-        WriteVisualFloat("ShadowBias", g_visualValues.shadowBias);
-    }
-    if (g_visualValues.shadowSlopeBias != g_visualWritten.shadowSlopeBias) {
-        WriteVisualFloat("ShadowSlopeBias", g_visualValues.shadowSlopeBias);
-    }
-    if (g_visualValues.mipBias != g_visualWritten.mipBias) {
-        WriteVisualFloat("MipBias", g_visualValues.mipBias);
-    }
-    if (g_visualValues.sharpen != g_visualWritten.sharpen) {
-        WriteVisualFloat("Sharpen", g_visualValues.sharpen);
     }
     g_visualWritten = g_visualValues;
 }
@@ -1014,7 +897,6 @@ void DrawPanel() {
                                0.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("Saturation", &g_visualValues.saturation, 0.8f,
                                1.4f, "%.2f");
-            ImGui::TextDisabled("Live: display.asi reads visuals.ini.");
 
             ImGui::Separator();
             ImGui::SliderInt("Supersampling (% pixels)",
@@ -1027,47 +909,9 @@ void DrawPanel() {
             ImGui::TextDisabled("Applies on the next level load or reset.");
             ImGui::Separator();
             bool bloom = g_visualValues.bloomEnabled != 0;
-            if (ImGui::Checkbox("Bloom (tighter extract)", &bloom)) {
+            if (ImGui::Checkbox("Bloom", &bloom)) {
                 g_visualValues.bloomEnabled = bloom ? 1 : 0;
             }
-            ImGui::TextDisabled("Locked at threshold 1.15, knee 0.80, Karis 1.0, strength 1.0.");
-            ImGui::TextDisabled("16-sample gather; values in visuals.ini.");
-
-            ImGui::Separator();
-            bool motion = g_visualValues.motionEnabled != 0;
-            if (ImGui::Checkbox("Motion blur (quality)", &motion)) {
-                g_visualValues.motionEnabled = motion ? 1 : 0;
-            }
-            ImGui::TextDisabled("Locked at 180 deg, 15 taps, jitter 1.0, max UV 0.02.");
-            ImGui::TextDisabled("Depth guard 60; game Motion Blur must be on.");
-
-            ImGui::Separator();
-            ImGui::SliderFloat("Texture LOD bias", &g_visualValues.mipBias,
-                               -3.0f, 1.0f, "%.2f");
-            ImGui::SliderFloat("Scene sharpen", &g_visualValues.sharpen,
-                               0.0f, 1.0f, "%.2f");
-            ImGui::TextDisabled("LOD bias restores scene texture detail.");
-            ImGui::TextDisabled("Sharpen: pre-DOF mask on the resolved scene colour.");
-
-            ImGui::Separator();
-            ImGui::TextDisabled("Specular AA: baked into the light shaders (0.50 / 64).");
-            ImGui::TextDisabled("Widens the specular lobe where normals vary.");
-            ImGui::TextDisabled("AA: CMAA2 via ReShade (Tier 3, post-HUD).");
-
-            ImGui::SliderFloat("Shadow bias", &g_visualValues.shadowBias,
-                               0.0f, 0.1f, "%.4f");
-            ImGui::SliderFloat("Shadow slope bias",
-                               &g_visualValues.shadowSlopeBias, 0.0f, 16.0f,
-                               "%.1f");
-            ImGui::TextDisabled("Receiver-side bias in the shadow projection.");
-            ResolveSubtitleFont();
-            bool hideUi = g_hideUiGet && g_hideUiGet() != 0;
-            if (ImGui::Checkbox("Photo mode (hide UI while paused)", &hideUi)) {
-                if (g_hideUiSet) {
-                    g_hideUiSet(hideUi ? 1 : 0);
-                }
-            }
-            ImGui::TextDisabled("Pause with Esc, then tick this to see the frozen world.");
             ImGui::EndTabItem();
         }
 

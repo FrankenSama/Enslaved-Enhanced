@@ -168,13 +168,11 @@ struct VisualSettings {
     float bloomKnee;
     float bloomKaris;
     float bloomStrength;
-    int motionEnabled;
     float motionStrength;
     float motionDepth;
     int motionForceStatic;
     int motionDebug;
     float motionShutterAngle;
-    int motionHighQuality;
     float motionJitter;
     float motionMaxBlur;
     float shadowBias;       /* receiver-side constant shadow depth bias */
@@ -183,8 +181,8 @@ struct VisualSettings {
     float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
-                             1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
-                             0.0005f, 2.0f, -1.0f, 0.15f };
+                             1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
+                             0.0005f, 2.0f, -3.0f, 0.15f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -298,8 +296,6 @@ void ReadVisualsIni() {
         g_visuals.bloomStrength = 2.0f;
     }
 
-    g_visuals.motionEnabled = GetPrivateProfileIntA(
-        "Visuals", "MotionBlurQuality", 1, g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.motionStrength = (float)atof(buffer);
@@ -331,8 +327,6 @@ void ReadVisualsIni() {
     if (g_visuals.motionShutterAngle > 360.0f) {
         g_visuals.motionShutterAngle = 360.0f;
     }
-    g_visuals.motionHighQuality = GetPrivateProfileIntA(
-        "Visuals", "MotionHighQuality", 1, g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.motionJitter = (float)atof(buffer);
@@ -370,7 +364,7 @@ void ReadVisualsIni() {
         g_visuals.shadowSlopeBias = 8.0f;
     }
 
-    GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
+    GetPrivateProfileStringA("Visuals", "MipBias", "-3.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.mipBias = (float)atof(buffer);
     if (g_visuals.mipBias < -3.0f) {
@@ -379,7 +373,7 @@ void ReadVisualsIni() {
     if (g_visuals.mipBias > 1.0f) {
         g_visuals.mipBias = 1.0f;
     }
-    GetPrivateProfileStringA("Visuals", "Sharpen", "0.15", buffer,
+    GetPrivateProfileStringA("Visuals", "Sharpen", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.sharpen = (float)atof(buffer);
     if (g_visuals.sharpen < 0.0f) {
@@ -2054,17 +2048,29 @@ HRESULT STDMETHODCALLTYPE SetPixelShaderDetour(IDirect3DDevice9* self,
 
     if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
         IsMotionShader(shader)) {
+        /* The engine only runs this pass while its own MotionBlur switch (the
+           in-game DISPLAY OPTIONS > MOTION BLUR setting) is on, so the
+           replacement always renders the high-quality 15-tap blur. */
         float motionParams[4] = {
-            g_visuals.motionEnabled ? g_visuals.motionStrength : 0.0f,
+            g_visuals.motionStrength,
             g_visuals.motionDepth,
             g_visuals.motionForceStatic ? 1.0f : 0.0f,
             g_visuals.motionDebug ? 1.0f : 0.0f};
         g_realSetPixelShaderConstantF(self, 200, motionParams, 1);
         float motionParams2[4] = {g_visuals.motionShutterAngle / 360.0f,
-                                  g_visuals.motionHighQuality ? 1.0f : 0.0f,
+                                  1.0f,
                                   g_visuals.motionJitter,
                                   g_visuals.motionMaxBlur};
         g_realSetPixelShaderConstantF(self, 201, motionParams2, 1);
+        static bool loggedMotion = false;
+        if (!loggedMotion) {
+            loggedMotion = true;
+            Log(EE_LEVEL_INFO,
+                "display: motion blur replacement active (15-tap HQ, "
+                "strength=%.2f, depth=%.0f, shutter=%.0f)",
+                g_visuals.motionStrength, g_visuals.motionDepth,
+                g_visuals.motionShutterAngle);
+        }
     }
 
     if (SUCCEEDED(result) && shader && IsShadowShader(shader)) {
@@ -2891,8 +2897,6 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "BloomStrength", "1.0",
                                    g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionBlurQuality", "1",
-                                   g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurDepth", "60",
@@ -2903,11 +2907,13 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionShutterAngle", "180",
                                    g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionHighQuality", "1",
-                                   g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MipBias", "-3.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "Sharpen", "0.0",
                                    g_visualsIniPath.c_str());
     }
     ReadVisualsIni();
