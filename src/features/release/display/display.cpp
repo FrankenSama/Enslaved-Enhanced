@@ -61,6 +61,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <vector>
 
 #include "core/hook.h"
 #include "include/eeloader_api.h"
@@ -79,6 +80,13 @@ const int kVtableCreateDevice    = 16;
 const int kVtableReset           = 16;
 const int kVtablePresent         = 17;
 const int kVtableSetSamplerState = 69;
+/* Verified against Windows Kits 10.0.26100.0 shared\d3d9.h: SetFVF 89,
+   GetFVF 90, SetIndices 104, GetIndices 105, CreatePixelShader 106.
+   (90/105 hooked GetFVF/GetIndices - the original reason the shader probe
+   never logged anything.) */
+const int kVtableCreatePixelShader = 106;
+const int kVtableSetPixelShader = 107;
+const int kVtableSetPixelShaderConstantF = 109;
 
 typedef IDirect3D9* (WINAPI *Direct3DCreate9Fn)(UINT sdkVersion);
 typedef HRESULT (STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9*, UINT, D3DDEVTYPE,
@@ -92,12 +100,36 @@ typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9*, const RECT*,
                                                const RGNDATA*);
 typedef HRESULT (STDMETHODCALLTYPE *SetSamplerStateFn)(
     IDirect3DDevice9*, DWORD, D3DSAMPLERSTATETYPE, DWORD);
-
+typedef HRESULT (STDMETHODCALLTYPE *CreatePixelShaderFn)(
+    IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
 Direct3DCreate9Fn g_realDirect3DCreate9 = NULL;
 CreateDeviceFn    g_realCreateDevice = NULL;
 ResetFn           g_realReset = NULL;
 PresentFn         g_realPresent = NULL;
 SetSamplerStateFn g_realSetSamplerState = NULL;
+CreatePixelShaderFn  g_realCreatePixelShader = NULL;
+
+
+typedef HRESULT (STDMETHODCALLTYPE *SetPixelShaderFn)(
+    IDirect3DDevice9*, IDirect3DPixelShader9*);
+typedef HRESULT (STDMETHODCALLTYPE *SetPixelShaderConstantFFn)(
+    IDirect3DDevice9*, UINT, const float*, UINT);
+SetPixelShaderFn          g_realSetPixelShader = NULL;
+SetPixelShaderConstantFFn g_realSetPixelShaderConstantF = NULL;
+
+typedef HRESULT (STDMETHODCALLTYPE *DrawPrimitiveFn)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *DrawIndexedPrimitiveFn)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *DrawPrimitiveUPFn)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *DrawIndexedPrimitiveUPFn)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*,
+    D3DFORMAT, const void*, UINT);
+DrawPrimitiveFn           g_realDrawPrimitive = NULL;
+DrawIndexedPrimitiveFn    g_realDrawIndexedPrimitive = NULL;
+DrawPrimitiveUPFn         g_realDrawPrimitiveUP = NULL;
+DrawIndexedPrimitiveUPFn  g_realDrawIndexedPrimitiveUP = NULL;
 
 struct Settings {
     bool     enabled;
@@ -124,6 +156,261 @@ struct Settings {
    anisotropic filtering, and MaxAnisotropy=0 turns it off. */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
                         1, 65.0f, 100, 0.0f, 90.0f, 16 };
+
+/* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
+struct VisualSettings {
+    int tonemapEnabled;
+    float tonemapStrength;
+    float saturation;
+    unsigned renderScale;   /* percent of total pixels; >100 = SSAA */
+    int bloomEnabled;
+    float bloomThreshold;
+    float bloomKnee;
+    float bloomKaris;
+    float bloomStrength;
+    int motionEnabled;
+    float motionStrength;
+    float motionDepth;
+    int motionForceStatic;
+    int motionDebug;
+    float motionShutterAngle;
+    int motionHighQuality;
+    float motionJitter;
+    float motionMaxBlur;
+    float shadowBias;       /* receiver-side constant shadow depth bias */
+    float shadowSlopeBias;  /* receiver-side slope-scaled shadow bias */
+    float mipBias;          /* negative texture LOD bias */
+    float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
+};
+VisualSettings g_visuals = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+                             1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
+                             0.0005f, 2.0f, -1.0f, 0.15f };
+std::string g_visualsIniPath;
+DWORD g_lastVisualsRead = 0;
+
+/* Post-process shader handles whose constant c10 is ours. Declared here
+   because ResetDetour clears the list; the helpers live with the replacement
+   code further down. */
+IDirect3DPixelShader9* g_postShaders[8] = { NULL };
+unsigned g_postShaderCount = 0;
+/* The DOF-off gameplay uber post (D468B043); the frontend/menu uses 76621975. */
+IDirect3DPixelShader9* g_gameplayPostShader = NULL;
+IDirect3DPixelShader9* g_menuPostShader = NULL;
+IDirect3DPixelShader9* g_currentPixelShader = NULL;
+void Log(int level, const char* format, ...);
+/* Shadow-projection shaders that carry EE_ShadowParams (c200). */
+IDirect3DPixelShader9* g_shadowShaders[32] = { NULL };
+unsigned g_shadowShaderCount = 0;
+
+
+/* Shadow mask denoise: after the sun projection pass draws, its target is
+   copied, 3x3 blurred and written back into the same channels the pass wrote.
+   This is the denoiser for the rotated PCF, exactly like the AO bilateral. */
+IDirect3DPixelShader9* g_shadowBlurShader = NULL;
+IDirect3DTexture9* g_shadowBlurSource = NULL;
+IDirect3DSurface9* g_shadowBlurSourceSurface = NULL;
+unsigned g_shadowBlurWidth = 0;
+unsigned g_shadowBlurHeight = 0;
+D3DFORMAT g_shadowBlurFormat = D3DFMT_UNKNOWN;
+bool g_shadowBlurArmed = false;
+bool g_inShadowBlur = false;
+IDirect3DPixelShader9* g_worldShadowShader = NULL;
+/* Bloom gather shaders that carry EE_BloomParams (c200). */
+IDirect3DPixelShader9* g_bloomShaders[8] = { NULL };
+unsigned g_bloomShaderCount = 0;
+/* Motion-blur shaders that carry EE_MotionParams (c200). */
+IDirect3DPixelShader9* g_motionShaders[8] = { NULL };
+unsigned g_motionShaderCount = 0;
+
+void ReleaseShadowBlurTextures();
+
+void ReadVisualsIni() {
+    if (g_visualsIniPath.empty()) {
+        return;
+    }
+    char buffer[64];
+    g_visuals.tonemapEnabled =
+        GetPrivateProfileIntA("Visuals", "TonemapEnabled", 1,
+                              g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "TonemapStrength", "0.5", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.tonemapStrength = (float)atof(buffer);
+    if (g_visuals.tonemapStrength < 0.0f) {
+        g_visuals.tonemapStrength = 0.0f;
+    }
+    if (g_visuals.tonemapStrength > 1.0f) {
+        g_visuals.tonemapStrength = 1.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "Saturation", "1.05", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.saturation = (float)atof(buffer);
+    if (g_visuals.saturation < 0.5f) {
+        g_visuals.saturation = 0.5f;
+    }
+    if (g_visuals.saturation > 2.0f) {
+        g_visuals.saturation = 2.0f;
+    }
+    g_visuals.renderScale = (unsigned)GetPrivateProfileIntA(
+        "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
+    if (g_visuals.renderScale < 100) {
+        g_visuals.renderScale = 100;
+    }
+    if (g_visuals.renderScale > 400) {
+        g_visuals.renderScale = 400;
+    }
+
+    g_visuals.bloomEnabled =
+        GetPrivateProfileIntA("Visuals", "Bloom", 1, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "BloomThreshold", "1.15", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.bloomThreshold = (float)atof(buffer);
+    if (g_visuals.bloomThreshold < 0.5f) {
+        g_visuals.bloomThreshold = 0.5f;
+    }
+    if (g_visuals.bloomThreshold > 4.0f) {
+        g_visuals.bloomThreshold = 4.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "BloomKnee", "0.8", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.bloomKnee = (float)atof(buffer);
+    if (g_visuals.bloomKnee < 0.05f) {
+        g_visuals.bloomKnee = 0.05f;
+    }
+    if (g_visuals.bloomKnee > 3.0f) {
+        g_visuals.bloomKnee = 3.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "BloomKaris", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.bloomKaris = (float)atof(buffer);
+    if (g_visuals.bloomKaris < 0.0f) {
+        g_visuals.bloomKaris = 0.0f;
+    }
+    if (g_visuals.bloomKaris > 1.0f) {
+        g_visuals.bloomKaris = 1.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "BloomStrength", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.bloomStrength = (float)atof(buffer);
+    if (g_visuals.bloomStrength < 0.0f) {
+        g_visuals.bloomStrength = 0.0f;
+    }
+    if (g_visuals.bloomStrength > 2.0f) {
+        g_visuals.bloomStrength = 2.0f;
+    }
+
+    g_visuals.motionEnabled = GetPrivateProfileIntA(
+        "Visuals", "MotionBlurQuality", 1, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.motionStrength = (float)atof(buffer);
+    if (g_visuals.motionStrength < 0.0f) {
+        g_visuals.motionStrength = 0.0f;
+    }
+    if (g_visuals.motionStrength > 2.0f) {
+        g_visuals.motionStrength = 2.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "MotionBlurDepth", "60", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.motionDepth = (float)atof(buffer);
+    if (g_visuals.motionDepth < 1.0f) {
+        g_visuals.motionDepth = 1.0f;
+    }
+    if (g_visuals.motionDepth > 1000.0f) {
+        g_visuals.motionDepth = 1000.0f;
+    }
+    g_visuals.motionForceStatic = GetPrivateProfileIntA(
+        "Visuals", "MotionForceCamera", 0, g_visualsIniPath.c_str());
+    g_visuals.motionDebug = GetPrivateProfileIntA(
+        "Visuals", "MotionDebug", 0, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "MotionShutterAngle", "180", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.motionShutterAngle = (float)atof(buffer);
+    if (g_visuals.motionShutterAngle < 0.0f) {
+        g_visuals.motionShutterAngle = 0.0f;
+    }
+    if (g_visuals.motionShutterAngle > 360.0f) {
+        g_visuals.motionShutterAngle = 360.0f;
+    }
+    g_visuals.motionHighQuality = GetPrivateProfileIntA(
+        "Visuals", "MotionHighQuality", 1, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.motionJitter = (float)atof(buffer);
+    if (g_visuals.motionJitter < 0.0f) {
+        g_visuals.motionJitter = 0.0f;
+    }
+    if (g_visuals.motionJitter > 1.0f) {
+        g_visuals.motionJitter = 1.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.motionMaxBlur = (float)atof(buffer);
+    if (g_visuals.motionMaxBlur < 0.001f) {
+        g_visuals.motionMaxBlur = 0.001f;
+    }
+    if (g_visuals.motionMaxBlur > 0.1f) {
+        g_visuals.motionMaxBlur = 0.1f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0005", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowBias = (float)atof(buffer);
+    if (g_visuals.shadowBias < 0.0f) {
+        g_visuals.shadowBias = 0.0f;
+    }
+    if (g_visuals.shadowBias > 0.2f) {
+        g_visuals.shadowBias = 0.2f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "2.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowSlopeBias = (float)atof(buffer);
+    if (g_visuals.shadowSlopeBias < 0.0f) {
+        g_visuals.shadowSlopeBias = 0.0f;
+    }
+    if (g_visuals.shadowSlopeBias > 8.0f) {
+        g_visuals.shadowSlopeBias = 8.0f;
+    }
+
+    GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.mipBias = (float)atof(buffer);
+    if (g_visuals.mipBias < -3.0f) {
+        g_visuals.mipBias = -3.0f;
+    }
+    if (g_visuals.mipBias > 1.0f) {
+        g_visuals.mipBias = 1.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "Sharpen", "0.15", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.sharpen = (float)atof(buffer);
+    if (g_visuals.sharpen < 0.0f) {
+        g_visuals.sharpen = 0.0f;
+    }
+    if (g_visuals.sharpen > 1.0f) {
+        g_visuals.sharpen = 1.0f;
+    }
+}
+
+/* Supersampled backbuffer size: window stays at the output size, the backbuffer
+   is larger and Present downsamples it. renderScale is a percentage of total
+   pixels, so the linear dimension scale is sqrt(renderScale / 100).
+   Rounded to a multiple of 4. */
+unsigned ScaledRenderWidth(unsigned width) {
+    if (g_visuals.renderScale <= 100) {
+        return width;
+    }
+    const float scale = sqrtf((float)g_visuals.renderScale / 100.0f);
+    const unsigned scaled = (unsigned)((float)width * scale + 0.5f);
+    return (scaled + 3) & ~3u;
+}
+
+unsigned ScaledRenderHeight(unsigned height) {
+    if (g_visuals.renderScale <= 100) {
+        return height;
+    }
+    const float scale = sqrtf((float)g_visuals.renderScale / 100.0f);
+    const unsigned scaled = (unsigned)((float)height * scale + 0.5f);
+    return (scaled + 3) & ~3u;
+}
 
 std::string g_iniPath;
 
@@ -163,6 +450,18 @@ bool WantsBorderless() {
    corrects it before the first engine resize. */
 unsigned g_activeWidth = 0;
 unsigned g_activeHeight = 0;
+/* The window/output size. When supersampling is on, g_activeWidth/Height is the
+   larger backbuffer and these stay at the monitor size. */
+unsigned g_outputWidth = 0;
+unsigned g_outputHeight = 0;
+
+unsigned WindowOutputWidth() {
+    return g_outputWidth ? g_outputWidth : g_activeWidth;
+}
+
+unsigned WindowOutputHeight() {
+    return g_outputHeight ? g_outputHeight : g_activeHeight;
+}
 /* Whether the swap chain the game last asked for is windowed. Borderless only
    applies to a windowed chain; the mode can change on Reset. */
 bool g_activeWindowed = false;
@@ -348,10 +647,11 @@ void DescribeParameters(const char* where, const D3DPRESENT_PARAMETERS* p) {
         return;
     }
     Log(EE_LEVEL_INFO, "display: %s: %ux%u, %u backbuffer(s), %s, interval %s, "
-        "refresh %uHz",
+        "refresh %uHz, multisample %u quality %u",
         where, p->BackBufferWidth, p->BackBufferHeight, p->BackBufferCount,
         p->Windowed ? "windowed" : "fullscreen",
-        IntervalName(p->PresentationInterval), p->FullScreen_RefreshRateInHz);
+        IntervalName(p->PresentationInterval), p->FullScreen_RefreshRateInHz,
+        (unsigned)p->MultiSampleType, (unsigned)p->MultiSampleQuality);
 }
 
 /* ---- what the driver really offers ----------------------------------------
@@ -666,6 +966,26 @@ bool ApplyDisplaySettings(IDirect3D9* d3d, unsigned adapter,
         }
     }
 
+    /* Supersampling: keep the window at the output size and render the
+       backbuffer larger. Present downsamples it, which is true SSAA. */
+    g_outputWidth = p->BackBufferWidth;
+    g_outputHeight = p->BackBufferHeight;
+    if (p->Windowed && g_visuals.renderScale > 100) {
+        const unsigned renderWidth = ScaledRenderWidth(g_outputWidth);
+        const unsigned renderHeight = ScaledRenderHeight(g_outputHeight);
+        if (renderWidth != p->BackBufferWidth ||
+            renderHeight != p->BackBufferHeight) {
+            Log(EE_LEVEL_INFO,
+                "display: %s: supersampling %u%% pixels: backbuffer %ux%u -> %ux%u "
+                "(window stays %ux%u)", where, g_visuals.renderScale,
+                p->BackBufferWidth, p->BackBufferHeight, renderWidth,
+                renderHeight, g_outputWidth, g_outputHeight);
+            p->BackBufferWidth = renderWidth;
+            p->BackBufferHeight = renderHeight;
+            changed = true;
+        }
+    }
+
     return changed;
 }
 
@@ -736,6 +1056,31 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
         Log(EE_LEVEL_INFO, "display: %s: refresh %uHz -> %uHz", where,
             p->FullScreen_RefreshRateInHz, g_settings.refreshHz);
         p->FullScreen_RefreshRateInHz = g_settings.refreshHz;
+    }
+
+    ReadVisualsIni();
+
+    if (p->Windowed && g_visuals.renderScale > 100) {
+        unsigned outputWidth =
+            g_settings.width > 0 ? g_settings.width
+                                : (g_outputWidth ? g_outputWidth
+                                                 : p->BackBufferWidth);
+        unsigned outputHeight =
+            g_settings.height > 0 ? g_settings.height
+                                 : (g_outputHeight ? g_outputHeight
+                                                   : p->BackBufferHeight);
+        const unsigned renderWidth = ScaledRenderWidth(outputWidth);
+        const unsigned renderHeight = ScaledRenderHeight(outputHeight);
+        if (renderWidth != p->BackBufferWidth ||
+            renderHeight != p->BackBufferHeight) {
+            Log(EE_LEVEL_INFO,
+                "display: %s: supersampling %u%% pixels: backbuffer %ux%u -> %ux%u "
+                "(window stays %ux%u)", where, g_visuals.renderScale,
+                p->BackBufferWidth, p->BackBufferHeight, renderWidth,
+                renderHeight, outputWidth, outputHeight);
+            p->BackBufferWidth = renderWidth;
+            p->BackBufferHeight = renderHeight;
+        }
     }
 }
 
@@ -1199,11 +1544,9 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
         HWND target = parameters->hDeviceWindow ? parameters->hDeviceWindow : window;
         if (g_activeWindowed) {
             if (WantsBorderless()) {
-                ApplyBorderlessStyle(target, parameters->BackBufferWidth,
-                                     parameters->BackBufferHeight);
+                ApplyBorderlessStyle(target, WindowOutputWidth(), WindowOutputHeight());
             } else if (g_settings.fullscreen == 0) {
-                ApplyWindowedStyle(target, parameters->BackBufferWidth,
-                                   parameters->BackBufferHeight);
+                ApplyWindowedStyle(target, WindowOutputWidth(), WindowOutputHeight());
             }
         }
     }
@@ -1276,11 +1619,9 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
                 HWND target = safe.hDeviceWindow ? safe.hDeviceWindow : window;
                 if (g_settings.enabled) {
                     if (WantsBorderless()) {
-                        ApplyBorderlessStyle(target, safe.BackBufferWidth,
-                                             safe.BackBufferHeight);
+                        ApplyBorderlessStyle(target, WindowOutputWidth(), WindowOutputHeight());
                     } else {
-                        ApplyWindowedStyle(target, safe.BackBufferWidth,
-                                           safe.BackBufferHeight);
+                        ApplyWindowedStyle(target, WindowOutputWidth(), WindowOutputHeight());
                     }
                 }
                 Log(EE_LEVEL_WARN, "display: started windowed at the desktop size "
@@ -1340,17 +1681,29 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
         HWND target = parameters->hDeviceWindow;
         if (g_activeWindowed) {
             if (WantsBorderless()) {
-                ApplyBorderlessStyle(target, parameters->BackBufferWidth,
-                                     parameters->BackBufferHeight);
+                ApplyBorderlessStyle(target, WindowOutputWidth(), WindowOutputHeight());
             } else if (g_settings.fullscreen == 0) {
-                ApplyWindowedStyle(target, parameters->BackBufferWidth,
-                                   parameters->BackBufferHeight);
+                ApplyWindowedStyle(target, WindowOutputWidth(), WindowOutputHeight());
             }
         }
     }
 
+    /* DEFAULT-pool shadow-blur targets must be gone before Reset. */
+    ReleaseShadowBlurTextures();
+
     const HRESULT result = g_realReset(self, parameters);
     g_insideReset = false;
+    if (SUCCEEDED(result)) {
+        /* D3D9 shader objects survive Reset (they are not default-pool
+           resources). Keep the post-shader registry, otherwise the tonemap
+           constant stops being injected after an alt-tab or resolution change.
+           The other lists are re-registered as their objects are created. */
+        g_shadowShaderCount = 0;
+        g_bloomShaderCount = 0;
+        g_motionShaderCount = 0;
+        g_worldShadowShader = NULL;
+        g_shadowBlurArmed = false;
+    }
 
     Log(SUCCEEDED(result) ? EE_LEVEL_INFO : EE_LEVEL_WARN,
         "display: Reset -> 0x%08X", (unsigned)result);
@@ -1366,6 +1719,13 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
         return D3DERR_INVALIDCALL;
     }
 
+    /* Pick up Visuals-tab changes without a restart. The file is tiny and
+       checked four times a second. */
+    const DWORD visualsNow = GetTickCount();
+    if (visualsNow - g_lastVisualsRead > 250) {
+        g_lastVisualsRead = visualsNow;
+        ReadVisualsIni();
+    }
     /* The Hor+ value depends on the render aspect. Recompute it whenever the
        size the patch decided changes; Present is the one place that sees every
        path (startup, Reset, level load). */
@@ -1397,7 +1757,7 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
                 (current.bottom - current.top) !=
                     (target.bottom - target.top);
             if (styleWrong || rectWrong) {
-                ApplyBorderlessStyle(window, g_activeWidth, g_activeHeight);
+                ApplyBorderlessStyle(window, WindowOutputWidth(), WindowOutputHeight());
             }
         } else if (g_settings.fullscreen == 0) {
             static DWORD lastWindowCheck = 0;
@@ -1409,10 +1769,10 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
                 const bool frameWrong = (style & WS_POPUP) != 0 ||
                                         (style & WS_CAPTION) == 0;
                 const bool sizeWrong = !GetClientRect(window, &client) ||
-                    (unsigned)(client.right - client.left) != g_activeWidth ||
-                    (unsigned)(client.bottom - client.top) != g_activeHeight;
+                    (unsigned)(client.right - client.left) != WindowOutputWidth() ||
+                    (unsigned)(client.bottom - client.top) != WindowOutputHeight();
                 if (frameWrong || sizeWrong) {
-                    ApplyWindowedStyle(window, g_activeWidth, g_activeHeight);
+                    ApplyWindowedStyle(window, WindowOutputWidth(), WindowOutputHeight());
                 }
             }
         }
@@ -1450,7 +1810,695 @@ HRESULT STDMETHODCALLTYPE SetSamplerStateDetour(IDirect3DDevice9* self,
             value = g_settings.maxAnisotropy;
         }
     }
+    /* Negative texture LOD bias: sample the scene textures at display detail
+       instead of their lower mips. The engine sets MIPFILTER for every sampler
+       it binds; MIPMAPLODBIAS may or may not follow, so cover both. */
+    if (g_visuals.mipBias != 0.0f) {
+        if (type == D3DSAMP_MIPFILTER) {
+            const HRESULT filtered =
+                g_realSetSamplerState(self, sampler, type, value);
+            float bias = g_visuals.mipBias;
+            DWORD bits = 0;
+            memcpy(&bits, &bias, sizeof(bits));
+            g_realSetSamplerState(self, sampler, D3DSAMP_MIPMAPLODBIAS, bits);
+            static bool loggedBias = false;
+            if (!loggedBias) {
+                loggedBias = true;
+                Log(EE_LEVEL_INFO,
+                    "display: scene LOD bias %.2f applied (sampler %u)",
+                    g_visuals.mipBias, sampler);
+            }
+            return filtered;
+        }
+        if (type == D3DSAMP_MIPMAPLODBIAS) {
+            float current = 0.0f;
+            memcpy(&current, &value, sizeof(current));
+            current += g_visuals.mipBias;
+            if (current < -4.0f) {
+                current = -4.0f;
+            }
+            DWORD bits = 0;
+            memcpy(&bits, &current, sizeof(bits));
+            value = bits;
+        }
+    }
     return g_realSetSamplerState(self, sampler, type, value);
+}
+
+typedef HRESULT (STDMETHODCALLTYPE *GetShaderFunctionFn)(void*, void*, UINT*);
+typedef ULONG (STDMETHODCALLTYPE *ReleaseFn)(void*);
+
+bool ReadWholeFile(const char* path, std::vector<unsigned char>* out) {
+    out->clear();
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER length;
+    if (!GetFileSizeEx(h, &length) || length.QuadPart <= 0 ||
+        length.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    out->resize((size_t)length.QuadPart);
+    DWORD got = 0;
+    bool ok = ReadFile(h, out->data(), (DWORD)out->size(), &got, NULL) != 0 &&
+              got == out->size();
+    CloseHandle(h);
+    if (!ok) {
+        out->clear();
+    }
+    return ok;
+}
+
+/* Replacement blobs are keyed by the FNV-1a hash of the original token stream
+   and shipped as EnslavedEnhanced\shaderinject\<hash>.bin. Missing or malformed
+   files fall back to the original shader. */
+bool FindShaderReplacement(unsigned hash, std::vector<unsigned char>* out) {
+    static char dir[MAX_PATH] = {0};
+    static bool dirReady = false;
+    if (!dirReady) {
+        dirReady = true;
+        char modulePath[MAX_PATH] = {0};
+        if (GetModuleFileNameA(NULL, modulePath, MAX_PATH)) {
+            char* slash = strrchr(modulePath, '\\');
+            if (slash) {
+                *slash = '\0';
+                sprintf_s(dir, sizeof(dir),
+                          "%s\\EnslavedEnhanced\\shaderinject", modulePath);
+            }
+        }
+    }
+    if (!dir[0]) {
+        return false;
+    }
+    char file[MAX_PATH];
+    sprintf_s(file, sizeof(file), "%s\\%08X.bin", dir, hash);
+    if (!ReadWholeFile(file, out)) {
+        return false;
+    }
+    if (out->size() < 16 || (out->size() & 3) != 0) {
+        out->clear();
+        return false;
+    }
+    unsigned first = (unsigned)(*out)[0] | ((unsigned)(*out)[1] << 8) |
+                     ((unsigned)(*out)[2] << 16) | ((unsigned)(*out)[3] << 24);
+    if (first != 0xFFFF0300u && first != 0xFFFE0300u) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
+/* The Visuals tab in hudgui writes visual.ini; the display plugin injects
+   EE_VisualParams0 (register c10 in the modified uber post) when the post shader
+   is bound. */
+
+/* Post-process shaders whose constant c10 is ours. */
+const unsigned kPostShaderHashes[] = { 0xD468B043u, 0x76621975u, 0x25CB6DADu };
+
+bool IsPostShaderHash(unsigned hash) {
+    for (unsigned i = 0;
+         i < sizeof(kPostShaderHashes) / sizeof(kPostShaderHashes[0]); ++i) {
+        if (kPostShaderHashes[i] == hash) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RememberShaderPtr(IDirect3DPixelShader9** list, unsigned* count,
+                       unsigned capacity, unsigned drop,
+                       IDirect3DPixelShader9* shader) {
+    if (!shader) {
+        return;
+    }
+    for (unsigned i = 0; i < *count; ++i) {
+        if (list[i] == shader) {
+            return;
+        }
+    }
+    if (*count >= capacity) {
+        if (drop == 0 || drop > *count) {
+            drop = 1;
+        }
+        memmove(list, list + drop, (*count - drop) * sizeof(list[0]));
+        *count -= drop;
+    }
+    list[(*count)++] = shader;
+}
+
+void RememberPostShader(IDirect3DPixelShader9* shader) {
+    RememberShaderPtr(g_postShaders, &g_postShaderCount,
+                      sizeof(g_postShaders) / sizeof(g_postShaders[0]),
+                      (sizeof(g_postShaders) / sizeof(g_postShaders[0])) / 2,
+                      shader);
+}
+
+bool IsPostShader(IDirect3DPixelShader9* shader) {
+    for (unsigned i = 0; i < g_postShaderCount; ++i) {
+        if (g_postShaders[i] == shader) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RememberShadowShader(IDirect3DPixelShader9* shader) {
+    RememberShaderPtr(g_shadowShaders, &g_shadowShaderCount,
+                      sizeof(g_shadowShaders) / sizeof(g_shadowShaders[0]),
+                      (sizeof(g_shadowShaders) / sizeof(g_shadowShaders[0])) / 2,
+                      shader);
+}
+
+bool IsShadowShader(IDirect3DPixelShader9* shader) {
+    for (unsigned i = 0; i < g_shadowShaderCount; ++i) {
+        if (g_shadowShaders[i] == shader) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RememberBloomShader(IDirect3DPixelShader9* shader) {
+    RememberShaderPtr(g_bloomShaders, &g_bloomShaderCount,
+                      sizeof(g_bloomShaders) / sizeof(g_bloomShaders[0]),
+                      (sizeof(g_bloomShaders) / sizeof(g_bloomShaders[0])) / 2,
+                      shader);
+}
+
+bool IsBloomShader(IDirect3DPixelShader9* shader) {
+    for (unsigned i = 0; i < g_bloomShaderCount; ++i) {
+        if (g_bloomShaders[i] == shader) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RememberMotionShader(IDirect3DPixelShader9* shader) {
+    RememberShaderPtr(g_motionShaders, &g_motionShaderCount,
+                      sizeof(g_motionShaders) / sizeof(g_motionShaders[0]),
+                      (sizeof(g_motionShaders) / sizeof(g_motionShaders[0])) / 2,
+                      shader);
+}
+
+bool IsMotionShader(IDirect3DPixelShader9* shader) {
+    for (unsigned i = 0; i < g_motionShaderCount; ++i) {
+        if (g_motionShaders[i] == shader) {
+            return true;
+        }
+    }
+    return false;
+}
+
+HRESULT STDMETHODCALLTYPE SetPixelShaderDetour(IDirect3DDevice9* self,
+                                               IDirect3DPixelShader9* shader) {
+    if (!g_realSetPixelShader) {
+        return D3DERR_INVALIDCALL;
+    }
+    const HRESULT result = g_realSetPixelShader(self, shader);
+    if (SUCCEEDED(result)) {
+        g_currentPixelShader = shader;
+    }
+    if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
+        IsPostShader(shader)) {
+        /* c100 = EE_VisualParams0 (x enable, y GT7 strength, z saturation).
+           c10 is the last register the engine itself touches; c100 is beyond
+           its cooked parameter map and cannot be overwritten by the engine. */
+        float params[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        params[0] = g_visuals.tonemapEnabled ? 1.0f : 0.0f;
+        params[1] = g_visuals.tonemapStrength;
+        params[2] = g_visuals.saturation;
+        params[3] = g_visuals.sharpen; /* .w = uber-post unsharp amount */
+        g_realSetPixelShaderConstantF(self, 100, params, 1);
+        static bool loggedInjection = false;
+        if (!loggedInjection) {
+            loggedInjection = true;
+            Log(EE_LEVEL_INFO,
+                "display: visual constant c100 injected (enable=%d strength=%.2f "
+                "saturation=%.2f)", g_visuals.tonemapEnabled,
+                g_visuals.tonemapStrength, g_visuals.saturation);
+        }
+    }
+
+    if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
+        IsBloomShader(shader)) {
+        float bloomParams[4] = {
+            g_visuals.bloomThreshold, g_visuals.bloomKnee,
+            g_visuals.bloomKaris,
+            g_visuals.bloomEnabled ? g_visuals.bloomStrength : 0.0f};
+        g_realSetPixelShaderConstantF(self, 200, bloomParams, 1);
+    }
+
+    if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
+        IsMotionShader(shader)) {
+        float motionParams[4] = {
+            g_visuals.motionEnabled ? g_visuals.motionStrength : 0.0f,
+            g_visuals.motionDepth,
+            g_visuals.motionForceStatic ? 1.0f : 0.0f,
+            g_visuals.motionDebug ? 1.0f : 0.0f};
+        g_realSetPixelShaderConstantF(self, 200, motionParams, 1);
+        float motionParams2[4] = {g_visuals.motionShutterAngle / 360.0f,
+                                  g_visuals.motionHighQuality ? 1.0f : 0.0f,
+                                  g_visuals.motionJitter,
+                                  g_visuals.motionMaxBlur};
+        g_realSetPixelShaderConstantF(self, 201, motionParams2, 1);
+    }
+
+    if (SUCCEEDED(result) && shader && IsShadowShader(shader)) {
+        if (g_realSetPixelShaderConstantF) {
+            float shadowParams[4] = {g_visuals.shadowBias,
+                                     g_visuals.shadowSlopeBias, 0.0f, 0.0f};
+            g_realSetPixelShaderConstantF(self, 200, shadowParams, 1);
+        }
+		/* After the sun's mask pass draws, denoise its target. */
+		g_shadowBlurArmed = (shader == g_worldShadowShader &&
+		                     g_shadowBlurShader != NULL);
+    } else {
+        g_shadowBlurArmed = false;
+    }
+
+    return result;
+}
+
+/* Shadow-projection shaders are the only pixel shaders whose constant table
+   carries both the PCF sample offsets and the screen->shadow matrix. */
+bool BytesContainShadowProjectionConstants(const unsigned char* data,
+                                           unsigned total) {
+    static const char offsetsNeedle[] = "SampleOffsets";
+    static const char matrixNeedle[] = "ScreenToShadowMatrix";
+    const size_t offsetsLen = sizeof(offsetsNeedle) - 1;
+    const size_t matrixLen = sizeof(matrixNeedle) - 1;
+    bool hasOffsets = false;
+    bool hasMatrix = false;
+    for (unsigned i = 0; i + offsetsLen <= total; ++i) {
+        if (memcmp(data + i, offsetsNeedle, offsetsLen) == 0) {
+            hasOffsets = true;
+            break;
+        }
+    }
+    for (unsigned i = 0; i + matrixLen <= total; ++i) {
+        if (memcmp(data + i, matrixNeedle, matrixLen) == 0) {
+            hasMatrix = true;
+            break;
+        }
+    }
+    return hasOffsets && hasMatrix;
+}
+
+/* Read the shader's bytecode, log it, then substitute the replacement blob if
+   one exists. Returns S_OK when the final shader is usable. */
+HRESULT ProcessCreatedShader(IDirect3DDevice9* self, void** shaderPtr,
+                             const char* kind, bool pixel) {
+    void* shader = shaderPtr ? *shaderPtr : NULL;
+    if (!shader) {
+        return E_FAIL;
+    }
+    void** vt = *(void***)shader;
+    if (!vt) {
+        return E_FAIL;
+    }
+    GetShaderFunctionFn getFunction = (GetShaderFunctionFn)vt[4];
+    if (!getFunction) {
+        return S_OK;
+    }
+    UINT size = 0;
+    if (FAILED(getFunction(shader, NULL, &size)) || size == 0 ||
+        size > 4u * 1024u * 1024u) {
+        static bool loggedSizeFailure = false;
+        if (!loggedSizeFailure) {
+            loggedSizeFailure = true;
+            Log(EE_LEVEL_INFO,
+                "display: shader create %s: GetFunction size query failed",
+                kind);
+        }
+        return S_OK;
+    }
+    std::vector<unsigned char> bytes(size);
+    UINT got = size;
+    if (FAILED(getFunction(shader, bytes.data(), &got)) || got == 0) {
+        return S_OK;
+    }
+    unsigned total = got;
+    unsigned hash = 2166136261u;
+    for (unsigned i = 0; i < total; ++i) {
+        hash ^= bytes[i];
+        hash *= 16777619u;
+    }
+
+    bool isBloomShader = false;
+    {
+        static const char bloomNeedle[] = "BloomScale";
+        const size_t bloomLen = sizeof(bloomNeedle) - 1;
+        for (unsigned i = 0; i + bloomLen <= total; ++i) {
+            if (memcmp(bytes.data() + i, bloomNeedle, bloomLen) == 0) {
+                isBloomShader = true;
+                break;
+            }
+        }
+    }
+
+    bool isMotionShader = false;
+    {
+        static const char motionNeedle[] = "PrevViewProjMatrix";
+        const size_t motionLen = sizeof(motionNeedle) - 1;
+        for (unsigned i = 0; i + motionLen <= total; ++i) {
+            if (memcmp(bytes.data() + i, motionNeedle, motionLen) == 0) {
+                isMotionShader = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<unsigned char> replacement;
+    if (!FindShaderReplacement(hash, &replacement)) {
+        if (pixel && IsPostShaderHash(hash)) {
+            RememberPostShader((IDirect3DPixelShader9*)*shaderPtr);
+            if (hash == 0xD468B043u) {
+                g_gameplayPostShader = (IDirect3DPixelShader9*)*shaderPtr;
+            } else if (hash == 0x76621975u) {
+                g_menuPostShader = (IDirect3DPixelShader9*)*shaderPtr;
+            }
+        }
+        if (isBloomShader) {
+            RememberBloomShader((IDirect3DPixelShader9*)*shaderPtr);
+        }
+        if (isMotionShader) {
+            RememberMotionShader((IDirect3DPixelShader9*)*shaderPtr);
+        }
+        if (pixel && BytesContainShadowProjectionConstants(bytes.data(), total)) {
+            RememberShadowShader((IDirect3DPixelShader9*)*shaderPtr);
+            if (hash == 0xB4275F22u) {
+                g_worldShadowShader = (IDirect3DPixelShader9*)*shaderPtr;
+            }
+        }
+        return S_OK;
+    }
+
+    /* Drop the original object and create the replacement. If that fails,
+       recreate the original so rendering is never left without a shader. */
+    ReleaseFn release = (ReleaseFn)vt[2];
+    if (release) {
+        release(shader);
+    }
+    *shaderPtr = NULL;
+
+    HRESULT replaced;
+    replaced = g_realCreatePixelShader(
+        self, (const DWORD*)replacement.data(),
+        (IDirect3DPixelShader9**)shaderPtr);
+    Log(EE_LEVEL_INFO,
+        "display: shader replace %s hash=%08X original=%u replacement=%u "
+        "result=%08X",
+        kind, hash, total, (unsigned)replacement.size(), (unsigned)replaced);
+
+    if (FAILED(replaced)) {
+        replaced = g_realCreatePixelShader(
+            self, (const DWORD*)bytes.data(),
+            (IDirect3DPixelShader9**)shaderPtr);
+        Log(EE_LEVEL_WARN,
+            "display: shader replacement failed for %s %08X; restored the "
+            "original (result=%08X)",
+            kind, hash, (unsigned)replaced);
+    }
+    if (pixel && IsPostShaderHash(hash)) {
+        RememberPostShader((IDirect3DPixelShader9*)*shaderPtr);
+        /* Set the gate pointers for replacement blobs too. They were only set
+           on the no-blob path, so the frontend fallback gate saw NULL whenever
+           the injected uber post was in use. */
+        if (hash == 0xD468B043u) {
+            g_gameplayPostShader = (IDirect3DPixelShader9*)*shaderPtr;
+        } else if (hash == 0x76621975u) {
+            g_menuPostShader = (IDirect3DPixelShader9*)*shaderPtr;
+        }
+    }
+    if (isBloomShader) {
+        RememberBloomShader((IDirect3DPixelShader9*)*shaderPtr);
+    }
+    if (isMotionShader) {
+        RememberMotionShader((IDirect3DPixelShader9*)*shaderPtr);
+    }
+    if (SUCCEEDED(replaced) && pixel &&
+        BytesContainShadowProjectionConstants(bytes.data(), total)) {
+        RememberShadowShader((IDirect3DPixelShader9*)*shaderPtr);
+        if (hash == 0xB4275F22u) {
+            g_worldShadowShader = (IDirect3DPixelShader9*)*shaderPtr;
+        }
+    }
+    return SUCCEEDED(replaced) ? S_OK : replaced;
+}
+
+struct AOQuadVertex { float x, y, z, w, u, v; };
+
+void DrawAOQuad(IDirect3DDevice9* device, unsigned width, unsigned height) {
+    AOQuadVertex vertices[4] = {
+        {-0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f},
+        {(float)width - 0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 0.0f},
+        {-0.5f, (float)height - 0.5f, 0.0f, 1.0f, 0.0f, 1.0f},
+        {(float)width - 0.5f, (float)height - 0.5f, 0.0f, 1.0f, 1.0f, 1.0f},
+    };
+    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertices,
+                            sizeof(AOQuadVertex));
+}
+
+/* ---- shadow mask denoise ------------------------------------------------- */
+void ReleaseShadowBlurTextures() {
+    if (g_shadowBlurSourceSurface) {
+        g_shadowBlurSourceSurface->Release();
+        g_shadowBlurSourceSurface = NULL;
+    }
+    if (g_shadowBlurSource) {
+        g_shadowBlurSource->Release();
+        g_shadowBlurSource = NULL;
+    }
+    g_shadowBlurWidth = 0;
+    g_shadowBlurHeight = 0;
+    g_shadowBlurFormat = D3DFMT_UNKNOWN;
+}
+
+void CreateShadowBlurShader(IDirect3DDevice9* device) {
+    if (!device || !g_realCreatePixelShader || g_shadowBlurShader) {
+        return;
+    }
+    char modulePath[MAX_PATH] = {0};
+    if (!GetModuleFileNameA(NULL, modulePath, MAX_PATH)) {
+        return;
+    }
+    char* slash = strrchr(modulePath, '\\');
+    if (!slash) {
+        return;
+    }
+    *slash = '\0';
+    char file[MAX_PATH];
+    sprintf_s(file, sizeof(file), "%s\\EnslavedEnhanced\\plugins\\shadow\\blur.bin",
+              modulePath);
+    std::vector<unsigned char> blob;
+    if (!ReadWholeFile(file, &blob) || blob.size() < 64) {
+        Log(EE_LEVEL_WARN, "display: shadow blur blob missing: %s", file);
+        return;
+    }
+    IDirect3DPixelShader9* shader = NULL;
+    if (FAILED(g_realCreatePixelShader(device, (const DWORD*)blob.data(),
+                                       &shader)) ||
+        !shader) {
+        Log(EE_LEVEL_WARN, "display: could not create the shadow blur shader");
+        return;
+    }
+    g_shadowBlurShader = shader;
+    Log(EE_LEVEL_INFO, "display: shadow mask denoise ready");
+}
+
+bool EnsureShadowBlurSource(IDirect3DDevice9* device,
+                            const D3DSURFACE_DESC& target) {
+    if (g_shadowBlurSource && g_shadowBlurWidth == target.Width &&
+        g_shadowBlurHeight == target.Height &&
+        g_shadowBlurFormat == target.Format) {
+        return true;
+    }
+    ReleaseShadowBlurTextures();
+    if (FAILED(device->CreateTexture(target.Width, target.Height, 1,
+                                     D3DUSAGE_RENDERTARGET, target.Format,
+                                     D3DPOOL_DEFAULT, &g_shadowBlurSource,
+                                     NULL)) ||
+        !g_shadowBlurSource) {
+        return false;
+    }
+    if (FAILED(g_shadowBlurSource->GetSurfaceLevel(0, &g_shadowBlurSourceSurface)) ||
+        !g_shadowBlurSourceSurface) {
+        return false;
+    }
+    g_shadowBlurWidth = target.Width;
+    g_shadowBlurHeight = target.Height;
+    g_shadowBlurFormat = target.Format;
+    return true;
+}
+
+void RunShadowBlur(IDirect3DDevice9* device) {
+    if (!device || !g_shadowBlurShader || g_inShadowBlur) {
+        return;
+    }
+    IDirect3DSurface9* target = NULL;
+    if (FAILED(device->GetRenderTarget(0, &target)) || !target) {
+        return;
+    }
+    D3DSURFACE_DESC desc;
+    if (FAILED(target->GetDesc(&desc)) ||
+        (desc.Format != D3DFMT_A16B16G16R16F &&
+         desc.Format != D3DFMT_A32B32G32R32F)) {
+        /* Only the float attenuation target; never the LDR scene colour. */
+        target->Release();
+        return;
+    }
+    if (!EnsureShadowBlurSource(device, desc)) {
+        target->Release();
+        return;
+    }
+
+    IDirect3DStateBlock9* block = NULL;
+    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &block)) || !block) {
+        target->Release();
+        return;
+    }
+    DWORD writeMask = 0;
+    device->GetRenderState(D3DRS_COLORWRITEENABLE, &writeMask);
+    D3DVIEWPORT9 oldViewport;
+    device->GetViewport(&oldViewport);
+    IDirect3DSurface9* oldDepth = NULL;
+    device->GetDepthStencilSurface(&oldDepth);
+
+    g_inShadowBlur = true;
+    if (SUCCEEDED(device->StretchRect(target, NULL, g_shadowBlurSourceSurface,
+                                      NULL, D3DTEXF_NONE))) {
+        D3DVIEWPORT9 viewport = {0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
+        device->SetRenderTarget(0, target);
+        device->SetDepthStencilSurface(NULL);
+        device->SetViewport(&viewport);
+        device->SetVertexShader(NULL);
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+        device->SetRenderState(D3DRS_ZENABLE, FALSE);
+        device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        device->SetRenderState(D3DRS_LIGHTING, FALSE);
+        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        device->SetRenderState(D3DRS_COLORWRITEENABLE, writeMask);
+        device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        float params[4] = {1.0f / (float)desc.Width,
+                           1.0f / (float)desc.Height, 0.0f, 0.0f};
+        device->SetPixelShader(g_shadowBlurShader);
+        device->SetTexture(0, g_shadowBlurSource);
+        device->SetPixelShaderConstantF(0, params, 1);
+        DrawAOQuad(device, desc.Width, desc.Height);
+        device->SetTexture(0, NULL);
+    }
+    block->Apply();
+    block->Release();
+    if (oldDepth) {
+        oldDepth->Release();
+    }
+    g_inShadowBlur = false;
+    target->Release();
+}
+
+HRESULT STDMETHODCALLTYPE DrawPrimitiveDetour(IDirect3DDevice9* self,
+                                              D3DPRIMITIVETYPE type,
+                                              UINT start, UINT count) {
+    if (!g_realDrawPrimitive) {
+        return D3DERR_INVALIDCALL;
+    }
+    if (g_inShadowBlur) {
+        return g_realDrawPrimitive(self, type, start, count);
+    }
+    HRESULT result = g_realDrawPrimitive(self, type, start, count);
+    if (g_shadowBlurArmed && !g_inShadowBlur) {
+        g_shadowBlurArmed = false;
+        RunShadowBlur(self);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveDetour(
+    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, INT baseVertex,
+    UINT minIndex, UINT numVertices, UINT startIndex, UINT primitiveCount) {
+    if (!g_realDrawIndexedPrimitive) {
+        return D3DERR_INVALIDCALL;
+    }
+    if (g_inShadowBlur) {
+        return g_realDrawIndexedPrimitive(
+            self, type, baseVertex, minIndex, numVertices, startIndex,
+            primitiveCount);
+    }
+    HRESULT result = g_realDrawIndexedPrimitive(
+        self, type, baseVertex, minIndex, numVertices, startIndex,
+        primitiveCount);
+    if (g_shadowBlurArmed && !g_inShadowBlur) {
+        g_shadowBlurArmed = false;
+        RunShadowBlur(self);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE DrawPrimitiveUPDetour(
+    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT primitiveCount,
+    const void* vertexData, UINT stride) {
+    if (!g_realDrawPrimitiveUP) {
+        return D3DERR_INVALIDCALL;
+    }
+    if (g_inShadowBlur) {
+        return g_realDrawPrimitiveUP(self, type, primitiveCount, vertexData,
+                                     stride);
+    }
+    HRESULT result =
+        g_realDrawPrimitiveUP(self, type, primitiveCount, vertexData, stride);
+    if (g_shadowBlurArmed && !g_inShadowBlur) {
+        g_shadowBlurArmed = false;
+        RunShadowBlur(self);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUPDetour(
+    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT minVertexIndex,
+    UINT numVertices, UINT primitiveCount, const void* indexData,
+    D3DFORMAT indexFormat, const void* vertexData, UINT stride) {
+    if (!g_realDrawIndexedPrimitiveUP) {
+        return D3DERR_INVALIDCALL;
+    }
+    if (g_inShadowBlur) {
+        return g_realDrawIndexedPrimitiveUP(
+            self, type, minVertexIndex, numVertices, primitiveCount,
+            indexData, indexFormat, vertexData, stride);
+    }
+    HRESULT result = g_realDrawIndexedPrimitiveUP(
+        self, type, minVertexIndex, numVertices, primitiveCount, indexData,
+        indexFormat, vertexData, stride);
+    if (g_shadowBlurArmed && !g_inShadowBlur) {
+        g_shadowBlurArmed = false;
+        RunShadowBlur(self);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE CreatePixelShaderDetour(
+    IDirect3DDevice9* self, const DWORD* function,
+    IDirect3DPixelShader9** shader) {
+    if (!g_realCreatePixelShader) {
+        return D3DERR_INVALIDCALL;
+    }
+    HRESULT result = g_realCreatePixelShader(self, function, shader);
+    if (SUCCEEDED(result) && shader && *shader) {
+        HRESULT processed = ProcessCreatedShader(
+            self, (void**)shader, "ps", true);
+        if (FAILED(processed)) {
+            return processed;
+        }
+    }
+    return result;
 }
 
 void HookCreateDevice(void** vtable) {
@@ -1494,6 +2542,68 @@ void HookDevice(IDirect3DDevice9* device) {
             Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::SetSamplerState "
                 "hooked (real %p); anisotropy ceiling %ux", previous,
                 g_settings.maxAnisotropy);
+        }
+    }
+
+    if (vtable[kVtableCreatePixelShader] != (void*)&CreatePixelShaderDetour) {
+        void* previous = hook::PatchVtable(vtable, kVtableCreatePixelShader,
+                                           (void*)&CreatePixelShaderDetour);
+        if (!previous) {
+            Log(EE_LEVEL_ERROR, "display: could not hook CreatePixelShader");
+        } else {
+            if (!g_realCreatePixelShader) {
+                g_realCreatePixelShader = (CreatePixelShaderFn)previous;
+            }
+            Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::CreatePixelShader "
+                "hooked (real %p)", previous);
+        }
+    }
+
+    CreateShadowBlurShader(device);
+
+    if (vtable[81] != (void*)&DrawPrimitiveDetour) {
+        void* previous = hook::PatchVtable(vtable, 81, (void*)&DrawPrimitiveDetour);
+        if (previous && !g_realDrawPrimitive) {
+            g_realDrawPrimitive = (DrawPrimitiveFn)previous;
+        }
+    }
+    if (vtable[82] != (void*)&DrawIndexedPrimitiveDetour) {
+        void* previous = hook::PatchVtable(vtable, 82,
+                                           (void*)&DrawIndexedPrimitiveDetour);
+        if (previous && !g_realDrawIndexedPrimitive) {
+            g_realDrawIndexedPrimitive = (DrawIndexedPrimitiveFn)previous;
+        }
+    }
+    if (vtable[83] != (void*)&DrawPrimitiveUPDetour) {
+        void* previous = hook::PatchVtable(vtable, 83,
+                                           (void*)&DrawPrimitiveUPDetour);
+        if (previous && !g_realDrawPrimitiveUP) {
+            g_realDrawPrimitiveUP = (DrawPrimitiveUPFn)previous;
+        }
+    }
+    if (vtable[84] != (void*)&DrawIndexedPrimitiveUPDetour) {
+        void* previous = hook::PatchVtable(
+            vtable, 84, (void*)&DrawIndexedPrimitiveUPDetour);
+        if (previous && !g_realDrawIndexedPrimitiveUP) {
+            g_realDrawIndexedPrimitiveUP = (DrawIndexedPrimitiveUPFn)previous;
+        }
+    }
+
+    if (vtable[kVtableSetPixelShader] != (void*)&SetPixelShaderDetour) {
+        void* previous = hook::PatchVtable(vtable, kVtableSetPixelShader,
+                                           (void*)&SetPixelShaderDetour);
+        if (!previous) {
+            Log(EE_LEVEL_ERROR, "display: could not hook SetPixelShader");
+        } else {
+            if (!g_realSetPixelShader) {
+                g_realSetPixelShader = (SetPixelShaderFn)previous;
+            }
+            if (!g_realSetPixelShaderConstantF) {
+                g_realSetPixelShaderConstantF =
+                    (SetPixelShaderConstantFFn)vtable[kVtableSetPixelShaderConstantF];
+            }
+            Log(EE_LEVEL_INFO, "display: IDirect3DDevice9::SetPixelShader hooked "
+                "(real %p); post-process visual constant c100 is live", previous);
         }
     }
 
@@ -1570,6 +2680,7 @@ const char* kDefaultIni =
     "\r\n"
     "; Raise anisotropic filtering to this ceiling (16 = 16x); 0 or 1 leaves the game's value.\r\n"
     "MaxAnisotropy=16\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -1757,6 +2868,54 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     LoadSettings(g_iniPath);
     LogSettings();
 
+    g_visualsIniPath =
+        directory.empty() ? std::string() : directory + "\\visuals.ini";
+    if (!g_visualsIniPath.empty() &&
+        GetFileAttributesA(g_visualsIniPath.c_str()) ==
+            INVALID_FILE_ATTRIBUTES) {
+        WritePrivateProfileStringA("Visuals", "TonemapEnabled", "1",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "TonemapStrength", "0.5",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "Saturation", "1.05",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "Supersampling", "100",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "Bloom", "1",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "BloomThreshold", "1.15",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "BloomKnee", "0.8",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "BloomKaris", "1.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "BloomStrength", "1.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionBlurQuality", "1",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionBlurDepth", "60",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionForceCamera", "0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionDebug", "0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionShutterAngle", "180",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionHighQuality", "1",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02",
+                                   g_visualsIniPath.c_str());
+    }
+    ReadVisualsIni();
+    Log(EE_LEVEL_INFO,
+        "display: visuals: tonemap=%d strength=%.2f saturation=%.2f",
+        g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
+        g_visuals.saturation);
+
     /* The engine asks for its viewport size before it creates the device - the
        log shows the request about 28 ms earlier. Seed the decided size now so
        that first request is rewritten too; without it a non-native resolution
@@ -1768,11 +2927,14 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_effectiveHeight = g_settings.height;
     if (g_settings.enabled && g_settings.keepEngineSize &&
         g_settings.width > 0 && g_settings.height > 0) {
-        g_activeWidth = g_effectiveWidth;
-        g_activeHeight = g_effectiveHeight;
+        g_outputWidth = g_effectiveWidth;
+        g_outputHeight = g_effectiveHeight;
+        g_activeWidth = ScaledRenderWidth(g_effectiveWidth);
+        g_activeHeight = ScaledRenderHeight(g_effectiveHeight);
         Log(EE_LEVEL_INFO, "display: engine size seeded to %ux%u before the game "
-            "starts, so its first viewport request is rewritten too",
-            g_activeWidth, g_activeHeight);
+            "starts (window %ux%u, supersampling %u%% pixels), so its first viewport "
+            "request is rewritten too", g_activeWidth, g_activeHeight,
+            g_outputWidth, g_outputHeight, g_visuals.renderScale);
     }
 
     /* Hooking the import table redirects the game's own call site without

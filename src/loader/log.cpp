@@ -57,7 +57,7 @@ bool Open(const char* path) {
                              FILE_ATTRIBUTE_NORMAL,
                              NULL);
         if (g_file == INVALID_HANDLE_VALUE) {
-            g_file = INVALID_HANDLE_VALUE;
+            return false;
         }
     }
     return g_file != INVALID_HANDLE_VALUE;
@@ -101,6 +101,14 @@ void Write(int level, const char* format, ...) {
     va_start(args, format);
     _vsnprintf_s(body, sizeof(body), _TRUNCATE, format, args);
     va_end(args);
+
+    /* Plugins often pass their own trailing newline; the line below already
+       supplies CRLF, so strip it here to avoid blank lines in the log. */
+    size_t bodyLength = strlen(body);
+    while (bodyLength > 0 &&
+           (body[bodyLength - 1] == '\n' || body[bodyLength - 1] == '\r')) {
+        body[--bodyLength] = '\0';
+    }
 
     char line[2048];
     char stamp[32];

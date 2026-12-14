@@ -5,10 +5,13 @@
    chapter 13 Fore Chamber softlock.
 
    The limiter
-     The game paces itself off Present. Waiting before the real Present keeps
-     the pacing in the same place the game already uses, so nothing else has to
-     be hooked for the cap to work. The F10 Frame tab locks a manual cap and
-     sets the target; the plugin watches framecap.ini and applies changes live.
+     A front-edge active-wait limiter, the RTSS "front edge sync" placement:
+     the delay is applied immediately before the real Present, on a QPC grid,
+     sleeping the bulk of the wait and spinning the last slice (capped at 3 ms)
+     so the Present call lands on the target edge. The F10 Display tab locks a
+     manual cap and sets the target; the plugin watches framecap.ini and applies
+     changes live. A five-second log line reports the front-edge and back-edge
+     standard deviation and worst sample.
 
    The guard
      In the Fore Chamber, Pigsy's third bomb throw can stall above 60 FPS and
@@ -62,14 +65,12 @@ typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9*, const RECT*,
                                                const RECT*, HWND,
                                                const RGNDATA*);
 typedef void* (__stdcall *BinkOpenFn)(const char*, unsigned);
-typedef void (__stdcall *BinkCloseFn)(void*);
 typedef void (__fastcall *CameraFn)(void*, void*);
 
 Direct3DCreate9Fn g_realDirect3DCreate9 = NULL;
 CreateDeviceFn    g_realCreateDevice = NULL;
 PresentFn         g_realPresent = NULL;
 BinkOpenFn        g_realBinkOpen = NULL;
-BinkCloseFn       g_realBinkClose = NULL;
 CameraFn          g_realCamera = NULL;
 
 struct Settings {
@@ -102,6 +103,37 @@ LARGE_INTEGER g_frequency;
 LARGE_INTEGER g_nextFrame;
 volatile LONG g_resetSchedule = 0;
 bool g_highResTimer = false;
+
+/* Front-edge interval telemetry: one summary line every five seconds. */
+LARGE_INTEGER g_lastFrontEdge;
+LONGLONG g_edgeSum = 0;
+LONGLONG g_edgeSqSum = 0;
+LONGLONG g_edgeMin = 0;
+LONGLONG g_edgeMax = 0;
+unsigned g_edgeCount = 0;
+
+/* The back edge is when the real Present returns. It includes the present
+   call itself, so it is the closest internal proxy for an overlay's frametime
+   graph. */
+LARGE_INTEGER g_lastBackEdge;
+LONGLONG g_backSum = 0;
+LONGLONG g_backSqSum = 0;
+LONGLONG g_backMax = 0;
+unsigned g_backCount = 0;
+
+void ResetEdgeTelemetry() {
+    g_lastFrontEdge.QuadPart = 0;
+    g_edgeSum = 0;
+    g_edgeSqSum = 0;
+    g_edgeMin = 0;
+    g_edgeMax = 0;
+    g_edgeCount = 0;
+    g_lastBackEdge.QuadPart = 0;
+    g_backSum = 0;
+    g_backSqSum = 0;
+    g_backMax = 0;
+    g_backCount = 0;
+}
 
 void Log(int level, const char* format, ...) {
     char buffer[1024];
@@ -150,6 +182,7 @@ void SetCap(unsigned fps, const char* reason) {
     g_capOn = on;
     g_capFps = fps;
     InterlockedExchange(&g_resetSchedule, 1);   /* start a fresh schedule */
+    ResetEdgeTelemetry();
     if (on) {
         Log(EE_LEVEL_INFO, "framecap: cap ON at %u FPS (%s)", fps, reason);
     } else {
@@ -158,6 +191,9 @@ void SetCap(unsigned fps, const char* reason) {
 }
 
 void ApplyCapState() {
+    if ((g_settings.lockFps || g_guardArmed) && !g_highResTimer) {
+        BeginTimerResolution();
+    }
     if (g_guardArmed) {
         SetCap(g_settings.guardFps, "softlock guard");
     } else if (g_settings.lockFps) {
@@ -176,22 +212,37 @@ void LimitFrame() {
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    const LONGLONG interval = g_frequency.QuadPart / g_capFps;
     if (g_nextFrame.QuadPart == 0) {
         g_nextFrame = now;
     }
-    g_nextFrame.QuadPart += (LONGLONG)(g_frequency.QuadPart / g_capFps);
+    g_nextFrame.QuadPart += interval;
     if (g_nextFrame.QuadPart < now.QuadPart) {
         g_nextFrame = now;   /* behind: do not try to catch up */
     }
+
+    /* Front-edge active wait, the RTSS "active wait" shape: sleep the bulk,
+       then spin the last slice so the Present call lands on the target edge.
+       The spin window is capped at 3 ms and at half the frame interval, so a
+       high target cannot burn a core. */
     const LONGLONG oneMillisecond = g_frequency.QuadPart / 1000;
+    LONGLONG spin = interval / 2;
+    if (spin > oneMillisecond * 3) {
+        spin = oneMillisecond * 3;
+    }
+    if (spin < oneMillisecond / 4) {
+        spin = oneMillisecond / 4;
+    }
     while (now.QuadPart < g_nextFrame.QuadPart) {
         const LONGLONG remaining = g_nextFrame.QuadPart - now.QuadPart;
-        /* Sleep for the bulk of the wait when the process timer is at 1 ms;
-           spin only the last two milliseconds so the cap stays accurate. */
-        if (g_highResTimer && remaining > oneMillisecond * 2) {
-            Sleep(1);
+        if (remaining > spin) {
+            if (g_highResTimer) {
+                Sleep(1);
+            } else {
+                SwitchToThread();
+            }
         } else {
-            Sleep(0);
+            YieldProcessor();
         }
         QueryPerformanceCounter(&now);
     }
@@ -274,13 +325,6 @@ void* __stdcall BinkOpenDetour(const char* name, unsigned flags) {
     return bink;
 }
 
-void __stdcall BinkCloseDetour(void* bink) {
-    if (g_realBinkClose) {
-        g_realBinkClose(bink);
-    }
-    Log(EE_LEVEL_INFO, "framecap: movie closed %p", bink);
-}
-
 /* ---- camera ---------------------------------------------------------------
    0xAE8410 is the camera POV update. It copies the POV into a cache and runs
    once per rendered frame; +0x58 is the authored FOV and +0x68..+0x70 the POV
@@ -291,7 +335,7 @@ void __stdcall BinkCloseDetour(void* bink) {
    --------------------------------------------------------------------------- */
 
 void __cdecl CameraTick(void* self) {
-    if (!self) {
+    if (!self || !g_guardArmed) {
         return;
     }
 
@@ -326,18 +370,21 @@ void __cdecl CameraTick(void* self) {
                         fabsf(v[2] - previous[2]) + fabsf(v[3] - previous[3]);
 
     if (g_guardArmed) {
+        bool firstArmedTick = false;
         if (!g_guardCamera) {
             g_guardCamera = self;
             g_guardFov = fov;
+            firstArmedTick = true;
         }
         if (self != g_guardCamera) {
             DisarmGuard("the camera object changed");
-        } else if (g_settings.disarmFovDelta > 0.0f &&
+        } else if (!firstArmedTick && g_settings.disarmFovDelta > 0.0f &&
                    fabsf(fov - g_guardFov) >= g_settings.disarmFovDelta &&
                    delta >= (float)g_settings.disarmCameraDelta) {
+            const float baseline = g_guardFov;
             DisarmGuard("the next cutscene started");
             Log(EE_LEVEL_INFO, "framecap: cutscene release - FOV %.2f "
-                "(baseline %.2f), camera delta %.0f", fov, g_guardFov, delta);
+                "(baseline %.2f), camera delta %.0f", fov, baseline, delta);
         } else if (g_settings.timeoutSeconds > 0 &&
                    now - g_guardStart > g_settings.timeoutSeconds * 1000u) {
             DisarmGuard("guard timeout");
@@ -414,6 +461,30 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
         PollManualSettings();
         LimitFrame();
 
+        /* Record the interval between successive front edges (the moment the
+           real Present is entered). The five-second line reports its standard
+           deviation and worst sample, so the pacing can be judged without an
+           external overlay. */
+        LARGE_INTEGER edge;
+        QueryPerformanceCounter(&edge);
+        if (g_capOn) {
+            if (g_lastFrontEdge.QuadPart) {
+                const LONGLONG delta = edge.QuadPart - g_lastFrontEdge.QuadPart;
+                if (delta > 0) {
+                    g_edgeSum += delta;
+                    g_edgeSqSum += delta * delta;
+                    if (g_edgeMin == 0 || delta < g_edgeMin) {
+                        g_edgeMin = delta;
+                    }
+                    if (delta > g_edgeMax) {
+                        g_edgeMax = delta;
+                    }
+                    ++g_edgeCount;
+                }
+            }
+            g_lastFrontEdge = edge;
+        }
+
         /* A rate line every five seconds while the cap is on, so a recording
            shows whether the limiter actually held the target. */
         static DWORD windowStart = 0;
@@ -426,16 +497,64 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
             frames = 0;
         }
         if (g_capOn && now - windowStart >= 5000) {
-            Log(EE_LEVEL_INFO, "framecap: ~%.1f FPS (target %u)",
-                frames * 1000.0f / (float)(now - windowStart), g_capFps);
+            double sdMs = 0.0;
+            double maxMs = 0.0;
+            if (g_edgeCount > 1) {
+                const double mean = (double)g_edgeSum / (double)g_edgeCount;
+                double variance =
+                    (double)g_edgeSqSum / (double)g_edgeCount - mean * mean;
+                if (variance < 0.0) {
+                    variance = 0.0;
+                }
+                sdMs = sqrt(variance) * 1000.0 / (double)g_frequency.QuadPart;
+                maxMs = (double)g_edgeMax * 1000.0 / (double)g_frequency.QuadPart;
+            }
+            double backSdMs = 0.0;
+            double backMaxMs = 0.0;
+            if (g_backCount > 1) {
+                const double mean = (double)g_backSum / (double)g_backCount;
+                double variance =
+                    (double)g_backSqSum / (double)g_backCount - mean * mean;
+                if (variance < 0.0) {
+                    variance = 0.0;
+                }
+                backSdMs =
+                    sqrt(variance) * 1000.0 / (double)g_frequency.QuadPart;
+                backMaxMs =
+                    (double)g_backMax * 1000.0 / (double)g_frequency.QuadPart;
+            }
+            Log(EE_LEVEL_INFO, "framecap: ~%.1f FPS (target %u), front-edge "
+                "sd=%.2f max=%.2f ms, back-edge sd=%.2f max=%.2f ms",
+                frames * 1000.0f / (float)(now - windowStart), g_capFps,
+                sdMs, maxMs, backSdMs, backMaxMs);
+            ResetEdgeTelemetry();
             windowStart = now;
             frames = 0;
         }
         lastCap = g_capOn;
     }
-    return g_realPresent ? g_realPresent(self, source, destination, window,
-                                         dirty)
-                         : D3DERR_INVALIDCALL;
+
+    const HRESULT presentResult =
+        g_realPresent ? g_realPresent(self, source, destination, window, dirty)
+                      : D3DERR_INVALIDCALL;
+
+    if (g_settings.enabled && g_capOn) {
+        LARGE_INTEGER back;
+        QueryPerformanceCounter(&back);
+        if (g_lastBackEdge.QuadPart) {
+            const LONGLONG delta = back.QuadPart - g_lastBackEdge.QuadPart;
+            if (delta > 0) {
+                g_backSum += delta;
+                g_backSqSum += delta * delta;
+                if (delta > g_backMax) {
+                    g_backMax = delta;
+                }
+                ++g_backCount;
+            }
+        }
+        g_lastBackEdge = back;
+    }
+    return presentResult;
 }
 
 HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
@@ -614,7 +733,9 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
 
     QueryPerformanceFrequency(&g_frequency);
     g_nextFrame.QuadPart = 0;
-    BeginTimerResolution();
+    if (g_settings.lockFps || g_settings.softlock) {
+        BeginTimerResolution();
+    }
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "framecap: disabled in framecap.ini");
@@ -651,11 +772,6 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
             Log(EE_LEVEL_WARN, "framecap: BinkOpen is not in the import "
                 "table; the guard cannot arm");
             g_settings.softlock = false;
-        }
-        previous = hook::PatchIat(mainModule, "binkw32.dll", "_BinkClose@4",
-                                  (void*)&BinkCloseDetour);
-        if (previous) {
-            g_realBinkClose = (BinkCloseFn)previous;
         }
 
         /* 0xAE8410 starts with push ebp; mov ebp,esp; and esp,0F0h (6 bytes). */

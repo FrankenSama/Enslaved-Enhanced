@@ -39,7 +39,9 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <string>
 
 #include "imgui.h"
@@ -59,6 +61,7 @@ const EELoaderApi* g_api = NULL;
 std::string g_iniPath;
 std::string g_hudIniPath;
 std::string g_displayIniPath;
+std::string g_visualsIniPath;
 std::string g_framecapIniPath;
 std::string g_logFolder;
 std::string g_logPath;
@@ -67,6 +70,11 @@ typedef int (__cdecl *SubtitleFontGetFn)(void);
 typedef int (__cdecl *SubtitleFontSetFn)(int);
 SubtitleFontGetFn g_subtitleFontGet = NULL;
 SubtitleFontSetFn g_subtitleFontSet = NULL;
+
+typedef int (__cdecl *HideUiGetFn)(void);
+typedef void (__cdecl *HideUiSetFn)(int);
+HideUiGetFn g_hideUiGet = NULL;
+HideUiSetFn g_hideUiSet = NULL;
 
 void ResolveSubtitleFont() {
     if (g_subtitleFontGet) {
@@ -80,6 +88,8 @@ void ResolveSubtitleFont() {
         (SubtitleFontGetFn)GetProcAddress(hud, "EEGetSubtitleFont");
     g_subtitleFontSet =
         (SubtitleFontSetFn)GetProcAddress(hud, "EESetSubtitleFont");
+    g_hideUiGet = (HideUiGetFn)GetProcAddress(hud, "EEGetHideUi");
+    g_hideUiSet = (HideUiSetFn)GetProcAddress(hud, "EESetHideUi");
 }
 
 struct PanelSettings {
@@ -368,6 +378,224 @@ void FlushDisplayValues() {
     g_displayWritten = g_displayValues;
 }
 
+/* ---- visual values --------------------------------------------------------
+   Written to visuals.ini; display.asi polls it four times a second and pushes
+   the GT7 strength/saturation into constant c10 of the modified uber post. */
+struct VisualValues {
+    int tonemapEnabled;
+    float tonemapStrength;
+    float saturation;
+    int renderScale;
+    int bloomEnabled;
+    float bloomThreshold;
+    float bloomKnee;
+    float bloomKaris;
+    float bloomStrength;
+    int motionEnabled;
+    float motionStrength;
+    float motionDepth;
+    int motionForceStatic;
+    int motionDebug;
+    float motionShutterAngle;
+    int motionHighQuality;
+    float motionJitter;
+    float motionMaxBlur;
+    float shadowBias;
+    float shadowSlopeBias;
+    float mipBias;
+    float sharpen;
+};
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+                                1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
+                                0.0005f, 2.0f, -1.0f, 0.15f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
+                                 1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
+                                 0.0005f, 2.0f, -1.0f, 0.15f };
+
+void LoadVisualValues() {
+    if (g_visualsIniPath.empty()) {
+        return;
+    }
+    char buffer[32];
+    g_visualValues.tonemapEnabled = GetPrivateProfileIntA(
+        "Visuals", "TonemapEnabled", 1, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "TonemapStrength", "0.5", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.tonemapStrength = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "Saturation", "1.05", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.saturation = (float)atof(buffer);
+    g_visualValues.renderScale = GetPrivateProfileIntA(
+        "Visuals", "Supersampling", 100, g_visualsIniPath.c_str());
+    g_visualValues.bloomEnabled = GetPrivateProfileIntA("Visuals", "Bloom", 1,
+                                                        g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "BloomThreshold", "1.15", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.bloomThreshold = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "BloomKnee", "0.8", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.bloomKnee = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "BloomKaris", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.bloomKaris = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "BloomStrength", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.bloomStrength = (float)atof(buffer);
+    g_visualValues.motionEnabled = GetPrivateProfileIntA(
+        "Visuals", "MotionBlurQuality", 1, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.motionStrength = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "MotionBlurDepth", "60", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.motionDepth = (float)atof(buffer);
+    g_visualValues.motionForceStatic = GetPrivateProfileIntA(
+        "Visuals", "MotionForceCamera", 0, g_visualsIniPath.c_str());
+    g_visualValues.motionDebug = GetPrivateProfileIntA(
+        "Visuals", "MotionDebug", 0, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "MotionShutterAngle", "180", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.motionShutterAngle = (float)atof(buffer);
+    g_visualValues.motionHighQuality = GetPrivateProfileIntA(
+        "Visuals", "MotionHighQuality", 1, g_visualsIniPath.c_str());
+    GetPrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.motionJitter = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.motionMaxBlur = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0005", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.shadowBias = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "2.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.shadowSlopeBias = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.mipBias = (float)atof(buffer);
+    GetPrivateProfileStringA("Visuals", "Sharpen", "0.15", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.sharpen = (float)atof(buffer);
+    g_visualWritten = g_visualValues;
+}
+
+void WriteVisualFloat(const char* key, float value) {
+    char text[32];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "%.3f", value);
+    WritePrivateProfileStringA("Visuals", key, text, g_visualsIniPath.c_str());
+}
+
+void FlushVisualValues(bool force) {
+    if (memcmp(&g_visualValues, &g_visualWritten,
+               sizeof(g_visualValues)) == 0) {
+        return;
+    }
+    static DWORD last = 0;
+    const DWORD now = GetTickCount();
+    if (!force && now - last < 120) {
+        return;
+    }
+    last = now;
+    if (g_visualValues.tonemapEnabled != g_visualWritten.tonemapEnabled) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.tonemapEnabled);
+        WritePrivateProfileStringA("Visuals", "TonemapEnabled", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.tonemapStrength != g_visualWritten.tonemapStrength) {
+        WriteVisualFloat("TonemapStrength", g_visualValues.tonemapStrength);
+    }
+    if (g_visualValues.saturation != g_visualWritten.saturation) {
+        WriteVisualFloat("Saturation", g_visualValues.saturation);
+    }
+    if (g_visualValues.renderScale != g_visualWritten.renderScale) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.renderScale);
+        WritePrivateProfileStringA("Visuals", "Supersampling", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.bloomEnabled != g_visualWritten.bloomEnabled) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.bloomEnabled);
+        WritePrivateProfileStringA("Visuals", "Bloom", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.bloomThreshold != g_visualWritten.bloomThreshold) {
+        WriteVisualFloat("BloomThreshold", g_visualValues.bloomThreshold);
+    }
+    if (g_visualValues.bloomKnee != g_visualWritten.bloomKnee) {
+        WriteVisualFloat("BloomKnee", g_visualValues.bloomKnee);
+    }
+    if (g_visualValues.bloomKaris != g_visualWritten.bloomKaris) {
+        WriteVisualFloat("BloomKaris", g_visualValues.bloomKaris);
+    }
+    if (g_visualValues.bloomStrength != g_visualWritten.bloomStrength) {
+        WriteVisualFloat("BloomStrength", g_visualValues.bloomStrength);
+    }
+    if (g_visualValues.motionEnabled != g_visualWritten.motionEnabled) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.motionEnabled);
+        WritePrivateProfileStringA("Visuals", "MotionBlurQuality", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.motionStrength != g_visualWritten.motionStrength) {
+        WriteVisualFloat("MotionBlurStrength", g_visualValues.motionStrength);
+    }
+    if (g_visualValues.motionDepth != g_visualWritten.motionDepth) {
+        WriteVisualFloat("MotionBlurDepth", g_visualValues.motionDepth);
+    }
+    if (g_visualValues.motionForceStatic != g_visualWritten.motionForceStatic) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.motionForceStatic);
+        WritePrivateProfileStringA("Visuals", "MotionForceCamera", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.motionDebug != g_visualWritten.motionDebug) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.motionDebug);
+        WritePrivateProfileStringA("Visuals", "MotionDebug", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.motionShutterAngle !=
+        g_visualWritten.motionShutterAngle) {
+        WriteVisualFloat("MotionShutterAngle",
+                         g_visualValues.motionShutterAngle);
+    }
+    if (g_visualValues.motionHighQuality !=
+        g_visualWritten.motionHighQuality) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.motionHighQuality);
+        WritePrivateProfileStringA("Visuals", "MotionHighQuality", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.motionJitter != g_visualWritten.motionJitter) {
+        WriteVisualFloat("MotionBlurJitter", g_visualValues.motionJitter);
+    }
+    if (g_visualValues.motionMaxBlur != g_visualWritten.motionMaxBlur) {
+        WriteVisualFloat("MotionBlurMaxUV", g_visualValues.motionMaxBlur);
+    }
+    if (g_visualValues.shadowBias != g_visualWritten.shadowBias) {
+        WriteVisualFloat("ShadowBias", g_visualValues.shadowBias);
+    }
+    if (g_visualValues.shadowSlopeBias != g_visualWritten.shadowSlopeBias) {
+        WriteVisualFloat("ShadowSlopeBias", g_visualValues.shadowSlopeBias);
+    }
+    if (g_visualValues.mipBias != g_visualWritten.mipBias) {
+        WriteVisualFloat("MipBias", g_visualValues.mipBias);
+    }
+    if (g_visualValues.sharpen != g_visualWritten.sharpen) {
+        WriteVisualFloat("Sharpen", g_visualValues.sharpen);
+    }
+    g_visualWritten = g_visualValues;
+}
+
 /* ---- frame cap values -----------------------------------------------------
    `framecap.asi` polls framecap.ini once a second, so these edits are live
    without touching the device or the engine. */
@@ -539,9 +767,6 @@ void DrawPanel() {
                 ImGui::TextDisabled("UI scenes: menus, EXTRAS, tutorial tips.");
             }
             ImGui::Separator();
-            /* Main menu capture. hudscale owns the patched projection, so ask it
-               for the live divider and write back through its setter: writing
-               only the ini would not be picked up while a menu is open. */
             if (ImGui::CollapsingHeader("Subtitles",
                                         ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::SliderInt("Text size %", &g_values.subtitleScale, 50, 300);
@@ -780,6 +1005,72 @@ void DrawPanel() {
             ImGui::EndTabItem();
         }
 
+        if (ImGui::BeginTabItem("Visuals")) {
+            bool tonemap = g_visualValues.tonemapEnabled != 0;
+            if (ImGui::Checkbox("GT7 tonemap", &tonemap)) {
+                g_visualValues.tonemapEnabled = tonemap ? 1 : 0;
+            }
+            ImGui::SliderFloat("GT7 strength", &g_visualValues.tonemapStrength,
+                               0.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("Saturation", &g_visualValues.saturation, 0.8f,
+                               1.4f, "%.2f");
+            ImGui::TextDisabled("Live: display.asi reads visuals.ini.");
+
+            ImGui::Separator();
+            ImGui::SliderInt("Supersampling (% pixels)",
+                             &g_visualValues.renderScale, 100, 400, "%d%%");
+            const float linearScale =
+                sqrtf((float)g_visualValues.renderScale / 100.0f);
+            ImGui::TextDisabled("Renders above the window, then downsamples.");
+            ImGui::TextDisabled("100%% = off. Current linear scale: %.2fx.",
+                                linearScale);
+            ImGui::TextDisabled("Applies on the next level load or reset.");
+            ImGui::Separator();
+            bool bloom = g_visualValues.bloomEnabled != 0;
+            if (ImGui::Checkbox("Bloom (tighter extract)", &bloom)) {
+                g_visualValues.bloomEnabled = bloom ? 1 : 0;
+            }
+            ImGui::TextDisabled("Locked at threshold 1.15, knee 0.80, Karis 1.0, strength 1.0.");
+            ImGui::TextDisabled("16-sample gather; values in visuals.ini.");
+
+            ImGui::Separator();
+            bool motion = g_visualValues.motionEnabled != 0;
+            if (ImGui::Checkbox("Motion blur (quality)", &motion)) {
+                g_visualValues.motionEnabled = motion ? 1 : 0;
+            }
+            ImGui::TextDisabled("Locked at 180 deg, 15 taps, jitter 1.0, max UV 0.02.");
+            ImGui::TextDisabled("Depth guard 60; game Motion Blur must be on.");
+
+            ImGui::Separator();
+            ImGui::SliderFloat("Texture LOD bias", &g_visualValues.mipBias,
+                               -3.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("Scene sharpen", &g_visualValues.sharpen,
+                               0.0f, 1.0f, "%.2f");
+            ImGui::TextDisabled("LOD bias restores scene texture detail.");
+            ImGui::TextDisabled("Sharpen: pre-DOF mask on the resolved scene colour.");
+
+            ImGui::Separator();
+            ImGui::TextDisabled("Specular AA: baked into the light shaders (0.50 / 64).");
+            ImGui::TextDisabled("Widens the specular lobe where normals vary.");
+            ImGui::TextDisabled("AA: CMAA2 via ReShade (Tier 3, post-HUD).");
+
+            ImGui::SliderFloat("Shadow bias", &g_visualValues.shadowBias,
+                               0.0f, 0.1f, "%.4f");
+            ImGui::SliderFloat("Shadow slope bias",
+                               &g_visualValues.shadowSlopeBias, 0.0f, 16.0f,
+                               "%.1f");
+            ImGui::TextDisabled("Receiver-side bias in the shadow projection.");
+            ResolveSubtitleFont();
+            bool hideUi = g_hideUiGet && g_hideUiGet() != 0;
+            if (ImGui::Checkbox("Photo mode (hide UI while paused)", &hideUi)) {
+                if (g_hideUiSet) {
+                    g_hideUiSet(hideUi ? 1 : 0);
+                }
+            }
+            ImGui::TextDisabled("Pause with Esc, then tick this to see the frozen world.");
+            ImGui::EndTabItem();
+        }
+
         if (ImGui::BeginTabItem("Panel")) {
             int scale = (int)g_settings.uiScale;
             if (ImGui::SliderInt("Panel scale %", &scale, 60, 300)) {
@@ -815,6 +1106,7 @@ void DrawPanel() {
 
     FlushHudValues(!g_open);
     FlushDisplayValues();
+    FlushVisualValues(!g_open);
 }
 
 /* Mouse messages carry window-client pixels; the overlay is laid out in
@@ -867,44 +1159,12 @@ LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             break;
         }
     }
-    return CallWindowProcW(g_originalProc, hwnd, msg, wParam, lParam);
-}
-
-/* One-time look at the engine object graph. GEngine is a fixed global, and the
-   offsets below are the ones used most often with it; identifying their vtables
-   tells us where the game viewport / UI interaction live, which is the path to
-   the real input-mode switch (INPUTMODE_Simultaneous, bUsingGamepad). */
-void ProbeEngineObjects() {
-    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
-    const uintptr_t engine = *(const uintptr_t*)(base + 0x2039988);
-    Log(EE_LEVEL_INFO, "probe: GEngine=%08X", (unsigned)engine);
-    if (!engine) {
-        return;
-    }
-    const uintptr_t offsets[] = { 0x440, 0x474, 0xE4, 0x2C8 };
-    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
-        const uintptr_t object = *(const uintptr_t*)(engine + offsets[i]);
-        unsigned vtable = 0, objectClass = 0;
-        if (object) {
-            __try {
-                vtable = *(const unsigned*)object;
-                objectClass = *(const unsigned*)(object + 0xC);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                vtable = 0;
-                objectClass = 0;
-            }
-        }
-        Log(EE_LEVEL_INFO, "probe: [GEngine+%03X]=%08X vtable=%08X class=%08X",
-            (unsigned)offsets[i], (unsigned)object, vtable, objectClass);
-    }
+    return g_originalProc
+               ? CallWindowProcW(g_originalProc, hwnd, msg, wParam, lParam)
+               : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
-    static bool probed = false;
-    if (!probed) {
-        probed = true;
-        ProbeEngineObjects();
-    }
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -937,6 +1197,10 @@ void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
 
     g_originalProc = (WNDPROC)SetWindowLongPtrW(window, GWLP_WNDPROC,
                                                 (LONG_PTR)&PanelWndProc);
+    if (!g_originalProc) {
+        Log(EE_LEVEL_WARN, "hudgui: could not subclass the game window; "
+                           "the panel may not receive mouse input");
+    }
     g_imguiReady = true;
     LoadHudValues();
     Log(EE_LEVEL_INFO, "hudgui: panel ready on window %08X (toggle key %02X, "
@@ -1172,6 +1436,8 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
         if (down && !g_keyWasDown) {
             if (g_open) {
                 FlushHudValues(true);   /* do not lose the last drag */
+                FlushDisplayValues();
+                FlushVisualValues(true);
             }
             g_open = !g_open;
             SetCursorVisible(!g_open);
@@ -1179,6 +1445,7 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
                 LoadHudValues();
                 LoadDisplayValues();
                 LoadFrameValues();
+                LoadVisualValues();
                 /* ImGui's Win32 backend samples the cursor only until its first
                    WM_MOUSEMOVE. Give it one now, scaled by the window procedure,
                    so the cursor is aligned on the first frame the panel is
@@ -1279,7 +1546,16 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
                         cursor.x, cursor.y, io.MousePos.x, io.MousePos.y);
                 }
             }
+            const bool wasOpen = g_open;
             DrawPanel();
+            if (wasOpen && !g_open) {
+                /* Closed with the title-bar X, not the F10 key: flush and put
+                   the system cursor back. */
+                FlushHudValues(true);
+                FlushDisplayValues();
+                FlushVisualValues(true);
+                SetCursorVisible(true);
+            }
             ImGui::Render();
 
             device->SetVertexDeclaration(NULL);
@@ -1306,6 +1582,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_iniPath = directory.empty() ? std::string() : directory + "\\hudgui.ini";
     g_hudIniPath = directory.empty() ? std::string() : directory + "\\hudscale.ini";
     g_displayIniPath = directory.empty() ? std::string() : directory + "\\display.ini";
+    g_visualsIniPath = directory.empty() ? std::string() : directory + "\\visuals.ini";
     g_framecapIniPath = directory.empty() ? std::string() : directory + "\\framecap.ini";
     if (!directory.empty()) {
         const size_t slash = directory.find_last_of("\\/");
@@ -1314,6 +1591,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         g_logPath = g_logFolder + "\\EnslavedEnhanced.log";
     }
     LoadFrameValues();
+    LoadVisualValues();
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
 

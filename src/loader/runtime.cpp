@@ -53,7 +53,7 @@ std::vector<pe::Module> g_modules;
 std::string ModulePath(HMODULE module) {
     char buffer[MAX_PATH * 2];
     const DWORD length = GetModuleFileNameA(module, buffer, (DWORD)sizeof(buffer));
-    if (length == 0) {
+    if (length == 0 || length >= sizeof(buffer)) {
         return std::string();
     }
     return std::string(buffer, length);
@@ -97,7 +97,7 @@ const char kDefaultIni[] =
     "; Unlock the retail debug menu (Backspace+Escape, Back+Start, Select+Start); 0 keeps it locked.\r\n"
     "DebugMenu=0\r\n"
     "\r\n"
-    "; Force a 16:9 projection for the frontend backdrop; 0 keeps the retail look.\r\n"
+    "; 1 = 16:9 frontend capture; 0 keeps the retail stretched look (hudscale owns the tuned capture here).\r\n"
     "MenuAspect=0\r\n"
     "\r\n"
     "; Allow plugins on an unrecognised game build; leave 0 because a wrong scan can patch the wrong bytes.\r\n"
@@ -269,14 +269,37 @@ void ApplySubtitleFont(const std::string& dataDir) {
     }
 
     /* Write beside the original and replace it, so a failed write cannot leave
-       the engine without a config. */
-    const std::string temp = config + ".ee-tmp";
-    if (!WriteWholeFile(temp, text) ||
-        !MoveFileExA(temp.c_str(), config.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+       the engine without a config. The live MonkeyEngine.ini is read-only on
+       purpose (the engine must not rewrite the tuned keys on exit), so clear
+       that attribute for the swap and put it back afterwards. */
+    const std::string temp = config + ".ee-" +
+        std::to_string((unsigned long)GetCurrentProcessId()) + ".tmp";
+    const DWORD originalAttributes = GetFileAttributesA(config.c_str());
+    const bool wasReadOnly =
+        originalAttributes != INVALID_FILE_ATTRIBUTES &&
+        (originalAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(config.c_str(),
+                           originalAttributes & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool replaced = WriteWholeFile(temp, text);
+    if (replaced &&
+        !ReplaceFileA(config.c_str(), temp.c_str(), NULL,
+                      REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
+        replaced = MoveFileExA(temp.c_str(), config.c_str(),
+                               MOVEFILE_REPLACE_EXISTING |
+                               MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!replaced) {
         DeleteFileA(temp.c_str());
+        if (wasReadOnly) {
+            SetFileAttributesA(config.c_str(), originalAttributes);
+        }
         EE_LOG_WARN("subtitle font: could not write %s", config.c_str());
         return;
+    }
+    if (wasReadOnly) {
+        SetFileAttributesA(config.c_str(), originalAttributes);
     }
     EE_LOG_INFO("subtitle font: %s applied before the engine started", name);
 }
@@ -360,10 +383,26 @@ void ApplyAutoResolution(const std::string& dataDir) {
     }
 
     char text[32];
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%u", chosen.width);
-    WritePrivateProfileStringA("Display", "Width", text, displayIni.c_str());
-    _snprintf_s(text, sizeof(text), _TRUNCATE, "%u", chosen.height);
-    WritePrivateProfileStringA("Display", "Height", text, displayIni.c_str());
+    const unsigned oldWidth = (unsigned)GetPrivateProfileIntA(
+        "Display", "Width", 0, displayIni.c_str());
+    const unsigned oldHeight = (unsigned)GetPrivateProfileIntA(
+        "Display", "Height", 0, displayIni.c_str());
+    bool wrote = true;
+    if (oldWidth != chosen.width) {
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%u", chosen.width);
+        wrote = WritePrivateProfileStringA("Display", "Width", text,
+                                           displayIni.c_str()) != FALSE;
+    }
+    if (wrote && oldHeight != chosen.height) {
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%u", chosen.height);
+        wrote = WritePrivateProfileStringA("Display", "Height", text,
+                                           displayIni.c_str()) != FALSE;
+    }
+    if (!wrote) {
+        EE_LOG_WARN("display: auto resolution: could not write %s",
+                    displayIni.c_str());
+        return;
+    }
     EE_LOG_INFO("display: auto resolution: desktop %ux%u -> %ux%u (%s)",
                 mode.dmPelsWidth, mode.dmPelsHeight, chosen.width,
                 chosen.height, chosen.wide ? "21:9" : "16:9");
@@ -414,7 +453,7 @@ void ApplyAutoIconScale(const std::string& dataDir) {
 Settings LoadSettings(const std::string& iniPath) {
     Settings settings;
     settings.enabled               = GetPrivateProfileIntA("Core", "Enabled", 1, iniPath.c_str()) != 0;
-    settings.diagnostics          = GetPrivateProfileIntA("Core", "Diagnostics", 1, iniPath.c_str()) != 0;
+    settings.diagnostics          = GetPrivateProfileIntA("Core", "Diagnostics", 0, iniPath.c_str()) != 0;
     settings.plugins               = GetPrivateProfileIntA("Core", "Plugins", 1, iniPath.c_str()) != 0;
     settings.allowUnsupportedBuild = GetPrivateProfileIntA("Core", "AllowUnsupportedBuild", 0, iniPath.c_str()) != 0;
     settings.debugMenu             = GetPrivateProfileIntA("Core", "DebugMenu", 0, iniPath.c_str()) != 0;
@@ -439,6 +478,19 @@ uint32_t __cdecl ApiScanModule(uintptr_t moduleBase, const char* pattern,
                                uintptr_t* hits, uint32_t maxHits) {
     if (!moduleBase || !pattern || !hits || maxHits == 0) {
         return 0;
+    }
+    bool knownModule = false;
+    for (size_t i = 0; i < g_modules.size(); ++i) {
+        if (g_modules[i].base == moduleBase) {
+            knownModule = true;
+            break;
+        }
+    }
+    if (!knownModule) {
+        return 0;   /* never let a plugin scan an arbitrary address */
+    }
+    if (maxHits > 4096) {
+        maxHits = 4096;   /* bounded: maxHits comes from the plugin */
     }
     pe::Pattern parsed;
     if (!pe::ParsePattern(pattern, parsed)) {
@@ -549,12 +601,15 @@ void BytesToPattern(const unsigned char* bytes, size_t count,
                     size_t wildcardTail, char* out, size_t outSize) {
     size_t used = 0;
     for (size_t i = 0; i < count && used + 4 < outSize; ++i) {
-        if (i + 1 + wildcardTail > count) {
-            used += _snprintf_s(out + used, outSize - used, _TRUNCATE, "?? ");
-        } else {
-            used += _snprintf_s(out + used, outSize - used, _TRUNCATE, "%02X ",
-                                bytes[i]);
+        const int written =
+            (i + 1 + wildcardTail > count)
+                ? _snprintf_s(out + used, outSize - used, _TRUNCATE, "?? ")
+                : _snprintf_s(out + used, outSize - used, _TRUNCATE, "%02X ",
+                              bytes[i]);
+        if (written < 0) {
+            break;
         }
+        used += (size_t)written;
     }
     if (used > 0 && used < outSize) {
         out[used - 1] = '\0';
@@ -650,7 +705,8 @@ void LoadPlugins(const std::string& dataDir) {
         if (!initialize) {
             EE_LOG_WARN("plugins: %s has no %s export", entry.cFileName,
                         EE_PLUGIN_ENTRY_POINT);
-            ++loaded;
+            FreeLibrary(module);
+            ++failed;
             continue;
         }
 
@@ -661,6 +717,7 @@ void LoadPlugins(const std::string& dataDir) {
             ++loaded;
         } else {
             EE_LOG_WARN("plugins: %s refused to initialise", entry.cFileName);
+            FreeLibrary(module);
             ++failed;
         }
     } while (FindNextFileA(find, &entry));
