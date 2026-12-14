@@ -308,14 +308,15 @@ void ApplySubtitleFont(const std::string& dataDir) {
    automatic resolution
 
    AutoResolution=1 in display.ini means "use the monitor's current mode at
-   startup". The desktop mode tells us the family (16:9 or 21:9); the nearest
-   preset by height is written back to display.ini before display.asi reads it.
-   The same family mapping sets the measured command-icon scale in hudscale.ini.
+   startup". The desktop mode tells us the family (16:9, 16:10 or 21:9); the
+   nearest preset by height is written back to display.ini before display.asi
+   reads it. The same family mapping sets the measured command-icon scale in
+   hudscale.ini (300% for 16:9 and 16:10; 21:9 uses the measured table).
    --------------------------------------------------------------------------- */
 struct AutoResolution {
     unsigned width;
     unsigned height;
-    bool wide;
+    const char* family;
 };
 
 bool PickAutoResolution(unsigned desktopWidth, unsigned desktopHeight,
@@ -323,14 +324,25 @@ bool PickAutoResolution(unsigned desktopWidth, unsigned desktopHeight,
     static const unsigned k169[][2] = {
         { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 }
     };
+    static const unsigned k1610[][2] = {
+        { 1280, 800 }, { 1920, 1200 }, { 2560, 1600 }, { 3840, 2400 }
+    };
     static const unsigned k219[][2] = {
         { 1680, 720 }, { 2560, 1080 }, { 3440, 1440 }, { 3840, 1600 }
     };
     if (!out || desktopWidth == 0 || desktopHeight == 0) {
         return false;
     }
-    const bool wide = (double)desktopWidth / (double)desktopHeight >= 2.1;
-    const unsigned (*table)[2] = wide ? k219 : k169;
+    const double aspect = (double)desktopWidth / (double)desktopHeight;
+    const unsigned (*table)[2] = k169;
+    const char* family = "16:9";
+    if (aspect >= 2.1) {
+        table = k219;
+        family = "21:9";
+    } else if (aspect >= 1.5 && aspect < 1.7) {
+        table = k1610;
+        family = "16:10";
+    }
     int best = 0;
     unsigned bestHeightDiff = 0xFFFFFFFFu;
     unsigned bestWidthDiff = 0xFFFFFFFFu;
@@ -350,7 +362,7 @@ bool PickAutoResolution(unsigned desktopWidth, unsigned desktopHeight,
     }
     out->width = table[best][0];
     out->height = table[best][1];
-    out->wide = wide;
+    out->family = family;
     return true;
 }
 
@@ -405,7 +417,7 @@ void ApplyAutoResolution(const std::string& dataDir) {
     }
     EE_LOG_INFO("display: auto resolution: desktop %ux%u -> %ux%u (%s)",
                 mode.dmPelsWidth, mode.dmPelsHeight, chosen.width,
-                chosen.height, chosen.wide ? "21:9" : "16:9");
+                chosen.height, chosen.family);
 }
 
 void ApplyAutoIconScale(const std::string& dataDir) {

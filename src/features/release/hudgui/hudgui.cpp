@@ -1111,7 +1111,7 @@ void DrawDisplayPage() {
     if (RowCheckbox("Match my monitor on startup", &autoResolution, "")) {
         g_displayValues.autoResolution = autoResolution ? 1 : 0;
     }
-    Hint("Picks the 16:9 or 21:9 preset that matches the primary monitor's current mode at the next launch.");
+    Hint("Picks the 16:9, 16:10 or 21:9 preset that matches the primary monitor's current mode at the next launch.");
 
     SectionHeader("Resolution");
     {
@@ -1122,24 +1122,61 @@ void DrawDisplayPage() {
             g_displayValues.width = 1280;
             g_displayValues.height = 720;
             g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("1080p##169", ImVec2(bw, bh))) {
             g_displayValues.width = 1920;
             g_displayValues.height = 1080;
             g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("1440p##169", ImVec2(bw, bh))) {
             g_displayValues.width = 2560;
             g_displayValues.height = 1440;
             g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("4K##169", ImVec2(bw, bh))) {
             g_displayValues.width = 3840;
             g_displayValues.height = 2160;
             g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
+        }
+        EndRow(m, bh, "");
+    }
+    {
+        RowMetrics m = BeginRow("16:10 presets");
+        const float bw = 58.0f * s;
+        const float bh = 22.0f * s;
+        if (ImGui::Button("800p##1610", ImVec2(bw, bh))) {
+            g_displayValues.width = 1280;
+            g_displayValues.height = 800;
+            g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
+        }
+        ImGui::SameLine(0.0f, 5.0f * s);
+        if (ImGui::Button("1200p##1610", ImVec2(bw, bh))) {
+            g_displayValues.width = 1920;
+            g_displayValues.height = 1200;
+            g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
+        }
+        ImGui::SameLine(0.0f, 5.0f * s);
+        if (ImGui::Button("1600p##1610", ImVec2(bw, bh))) {
+            g_displayValues.width = 2560;
+            g_displayValues.height = 1600;
+            g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
+        }
+        ImGui::SameLine(0.0f, 5.0f * s);
+        if (ImGui::Button("2400p##1610", ImVec2(bw, bh))) {
+            g_displayValues.width = 3840;
+            g_displayValues.height = 2400;
+            g_displayValues.autoResolution = 0;
+            g_values.overlayIconScale = 300;
         }
         EndRow(m, bh, "");
     }

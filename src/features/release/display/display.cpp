@@ -524,8 +524,9 @@ const char* IntervalName(DWORD interval) {
    65 -> 30 becomes 81.4 -> 39.7 and keeps its relative framing. The value we
    return is written back for the camera's direct read; the last authored value
    is remembered so a repeat read (the field still holds our output) is not
-   transformed a second time. At 16:9 and narrower the map is the identity and
-   nothing is touched.
+   transformed a second time. At 16:9 and narrower (including 16:10) the map is
+   the identity: the authored horizontal FOV is kept and the taller 16:10 frame
+   simply gains vertical view.
    --------------------------------------------------------------------------- */
 typedef void (__fastcall *FovGetterFn)(void*, void*, void*, void*);
 
@@ -609,7 +610,9 @@ void UpdateFovState() {
         return;
     }
     const float aspect = (float)w / (float)h;
-    /* 16:9 and narrower is the authored presentation: identity map. */
+    /* 16:9 and narrower (16:10 included) is the authored presentation:
+       identity map, so the authored horizontal FOV is kept and the taller
+       frame gains vertical view. */
     if (aspect <= (16.0f / 9.0f) + 0.001f) {
         Log(EE_LEVEL_INFO, "display: field of view %ux%u (aspect %.4f) is 16:9 "
             "or narrower; the game's own FOV and cutscene zooms are untouched",
@@ -1792,8 +1795,10 @@ bool WriteUserIniMotionBlur(bool enabled) {
             if (!same) {
                 out.insert(out.end(), desired, desired + desiredLen);
                 if (eol < data.size()) {
+                    /* Keep the line ending (including the LF) so the next
+                       line does not get glued onto this one. */
                     out.insert(out.end(), data.begin() + contentEnd,
-                               data.begin() + eol);
+                               data.begin() + eol + 1);
                 }
                 changed = true;
                 pos = (eol < data.size()) ? eol + 1 : data.size();
@@ -2824,7 +2829,7 @@ const char* kDefaultIni =
     "; Master switch: 0 leaves the game's display settings untouched.\r\n"
     "Enabled=1\r\n"
     "\r\n"
-    "; 1 = pick the monitor's current 16:9/21:9 mode at startup; 0 = use Width/Height below.\r\n"
+    "; 1 = pick the monitor's current 16:9/16:10/21:9 mode at startup; 0 = use Width/Height below.\r\n"
     "AutoResolution=1\r\n"
     "\r\n"
     "; Render size in pixels; 0 = the game's choice, and ignored when AutoResolution=1.\r\n"
