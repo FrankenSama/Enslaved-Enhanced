@@ -223,9 +223,29 @@ unsigned g_motionShaderCount = 0;
 
 void ReleaseShadowBlurTextures();
 
-void ReadVisualsIni() {
+void ReadVisualsIni(bool force = false) {
     if (g_visualsIniPath.empty()) {
         return;
+    }
+    /* The 20 profile calls below open and parse the file each time; doing
+       that four times a second inside Present was ~4 ms of frame-time spike
+       per poll. Only re-read when the file actually changed. */
+    static FILETIME cachedWrite = { 0, 0 };
+    static DWORD cachedSize = 0;
+    if (!force) {
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if (GetFileAttributesExA(g_visualsIniPath.c_str(),
+                                 GetFileExInfoStandard, &info)) {
+            if (cachedWrite.dwLowDateTime ==
+                    info.ftLastWriteTime.dwLowDateTime &&
+                cachedWrite.dwHighDateTime ==
+                    info.ftLastWriteTime.dwHighDateTime &&
+                cachedSize == info.nFileSizeLow) {
+                return;
+            }
+            cachedWrite = info.ftLastWriteTime;
+            cachedSize = info.nFileSizeLow;
+        }
     }
     char buffer[64];
     g_visuals.tonemapEnabled =
@@ -1053,7 +1073,7 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
         p->FullScreen_RefreshRateInHz = g_settings.refreshHz;
     }
 
-    ReadVisualsIni();
+    ReadVisualsIni(true);
 
     if (p->Windowed && g_visuals.renderScale > 100) {
         unsigned outputWidth =

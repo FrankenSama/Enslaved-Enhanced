@@ -696,14 +696,14 @@ void UpdateFrameStats() {
 
 void UpdateSystemStats(IDirect3DDevice9* device) {
     const DWORD now = GetTickCount();
-    if (device) {
-        const UINT avail = device->GetAvailableTextureMem();
-        g_vramFreeMiB = avail / (1024u * 1024u);
-    }
     if (g_lastSysQuery != 0 && now - g_lastSysQuery < 1000) {
         return;
     }
     g_lastSysQuery = now;
+    if (device) {
+        const UINT avail = device->GetAvailableTextureMem();
+        g_vramFreeMiB = avail / (1024u * 1024u);
+    }
     unsigned totalMiB = 0;
     MEMORYSTATUSEX ms;
     ZeroMemory(&ms, sizeof(ms));
@@ -2034,29 +2034,6 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
             }
             ImGui::NewFrame();
 
-            if (g_open) {
-                static DWORD lastMouseLog = 0;
-                const DWORD now = GetTickCount();
-                if (now - lastMouseLog > 1000) {
-                    lastMouseLog = now;
-                    ImGuiIO& io = ImGui::GetIO();
-                    POINT cursor = { 0, 0 };
-                    GetCursorPos(&cursor);
-                    if (window) {
-                        ScreenToClient(window, &cursor);
-                    }
-                    RECT client = { 0, 0, 0, 0 };
-                    if (window) {
-                        GetClientRect(window, &client);
-                    }
-                    Log(EE_LEVEL_INFO, "hudgui: mouse display=%gx%g "
-                        "backbuffer=%ux%u window=%ldx%ld clientCursor=%ld,%ld "
-                        "ioMouse=%g,%g", io.DisplaySize.x, io.DisplaySize.y,
-                        g_panelBackbufferWidth, g_panelBackbufferHeight,
-                        client.right - client.left, client.bottom - client.top,
-                        cursor.x, cursor.y, io.MousePos.x, io.MousePos.y);
-                }
-            }
             const bool wasOpen = g_open;
             DrawPanel();
             if (wasOpen && !g_open) {

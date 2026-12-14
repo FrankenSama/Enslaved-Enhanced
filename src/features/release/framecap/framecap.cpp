@@ -111,6 +111,11 @@ LONGLONG g_edgeSqSum = 0;
 LONGLONG g_edgeMin = 0;
 LONGLONG g_edgeMax = 0;
 unsigned g_edgeCount = 0;
+LONGLONG g_lateMax = 0;
+unsigned g_lateCount = 0;
+LONGLONG g_overMax = 0;
+unsigned g_overCount = 0;
+LONGLONG g_workMax = 0;
 
 /* The back edge is when the real Present returns. It includes the present
    call itself, so it is the closest internal proxy for an overlay's frametime
@@ -128,6 +133,11 @@ void ResetEdgeTelemetry() {
     g_edgeMin = 0;
     g_edgeMax = 0;
     g_edgeCount = 0;
+    g_lateMax = 0;
+    g_lateCount = 0;
+    g_overMax = 0;
+    g_overCount = 0;
+    g_workMax = 0;
     g_lastBackEdge.QuadPart = 0;
     g_backSum = 0;
     g_backSqSum = 0;
@@ -231,6 +241,16 @@ void LimitFrame() {
        The spin window is capped at 3 ms and at half the frame interval, so a
        high target cannot burn a core. */
     const LONGLONG oneMillisecond = g_frequency.QuadPart / 1000;
+    const bool entryLate = now.QuadPart > g_nextFrame.QuadPart;
+    if (entryLate) {
+        const LONGLONG late = now.QuadPart - g_nextFrame.QuadPart;
+        if (late > oneMillisecond / 4) {
+            ++g_lateCount;
+            if (late > g_lateMax) {
+                g_lateMax = late;
+            }
+        }
+    }
     LONGLONG spin = interval / 2;
     if (spin > oneMillisecond * 3) {
         spin = oneMillisecond * 3;
@@ -250,6 +270,15 @@ void LimitFrame() {
             YieldProcessor();
         }
         QueryPerformanceCounter(&now);
+    }
+    if (!entryLate && now.QuadPart > g_nextFrame.QuadPart) {
+        const LONGLONG over = now.QuadPart - g_nextFrame.QuadPart;
+        if (over > oneMillisecond / 4) {
+            ++g_overCount;
+            if (over > g_overMax) {
+                g_overMax = over;
+            }
+        }
     }
 }
 
@@ -439,6 +468,28 @@ void PollManualSettings() {
     }
     lastPoll = now;
 
+    /* One GetFileAttributesEx per second instead of two profile reads: the
+       profile API opens and parses the file, which is avoidable while the
+       panel is not editing it. */
+    static FILETIME cachedWrite = { 0, 0 };
+    static DWORD cachedSize = 0;
+    static bool haveCache = false;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (GetFileAttributesExA(g_iniPath.c_str(), GetFileExInfoStandard,
+                             &info)) {
+        if (haveCache &&
+            cachedWrite.dwLowDateTime ==
+                info.ftLastWriteTime.dwLowDateTime &&
+            cachedWrite.dwHighDateTime ==
+                info.ftLastWriteTime.dwHighDateTime &&
+            cachedSize == info.nFileSizeLow) {
+            return;
+        }
+        cachedWrite = info.ftLastWriteTime;
+        cachedSize = info.nFileSizeLow;
+        haveCache = true;
+    }
+
     const bool lock = GetPrivateProfileIntA("Cap", "LockFps", 0,
                                            g_iniPath.c_str()) != 0;
     unsigned fps = (unsigned)GetPrivateProfileIntA("Cap", "MaxFps", 60,
@@ -463,6 +514,16 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
                                         const RECT* destination, HWND window,
                                         const RGNDATA* dirty) {
     if (g_settings.enabled) {
+        if (g_capOn && g_lastBackEdge.QuadPart) {
+            LARGE_INTEGER workNow;
+            QueryPerformanceCounter(&workNow);
+            if (workNow.QuadPart > g_lastBackEdge.QuadPart) {
+                const LONGLONG work = workNow.QuadPart - g_lastBackEdge.QuadPart;
+                if (work > g_workMax) {
+                    g_workMax = work;
+                }
+            }
+        }
         PollManualSettings();
         LimitFrame();
 
@@ -528,10 +589,15 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
                 backMaxMs =
                     (double)g_backMax * 1000.0 / (double)g_frequency.QuadPart;
             }
+            const double qpcToMs = 1000.0 / (double)g_frequency.QuadPart;
             Log(EE_LEVEL_INFO, "framecap: ~%.1f FPS (target %u), front-edge "
-                "sd=%.2f max=%.2f ms, back-edge sd=%.2f max=%.2f ms",
+                "sd=%.2f max=%.2f ms, back-edge sd=%.2f max=%.2f ms, "
+                "late %.2f/%u over %.2f/%u work max %.2f ms",
                 frames * 1000.0f / (float)(now - windowStart), g_capFps,
-                sdMs, maxMs, backSdMs, backMaxMs);
+                sdMs, maxMs, backSdMs, backMaxMs,
+                (double)g_lateMax * qpcToMs, g_lateCount,
+                (double)g_overMax * qpcToMs, g_overCount,
+                (double)g_workMax * qpcToMs);
             ResetEdgeTelemetry();
             windowStart = now;
             frames = 0;
