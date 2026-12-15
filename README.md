@@ -6,10 +6,9 @@ Drag-and-drop install, quality-of-life and visual plugin for **Enslaved: Odyssey
 
 - **Proper Resolution Scaling:** the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolution
 - **Borderless Window:** lets you play at render resolutions above your monitor's native screen
-- **16:10 & Ultrawide 21:9 Support:** 16:10 keeps the authored horizontal FOV and gains vertical view; 21:9 uses a Hor+ field of view mapped from the game's live value. HUD/ring/icon scaling adapts, with 16:10 presets including 1280x800 for Steam Deck
-- **Visual Stack (native DX9 shaders):** GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider (default 0)
-- **Motion blur controlled in-game:** the game's DISPLAY OPTIONS > MOTION BLUR row drives the 15-tap replacement; the choice persists across launches
-- **HUD Scaling fixes**, **Hide HUD**, **Text Scaling (including subtitles)**, **Level Up screen scaling**
+- **16:10 & Ultrawide 21:9 Support:** 16:10 keeps the original horizontal FOV and gains vertical view; 21:9 uses a Hor+ field of view mapped from the game's live value.
+- **Visual Stack (native DX9 shaders):** GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
+- **HUD Scaling fixes**, **Hide HUD**, **Text Scaling (including subtitles)**
 - **VSync toggle**
 - **Front-edge Framerate Cap** (RTSS-style sleep+spin limiter, with the automatic Chapter 13 softlock guard)
 - **F10 Settings panel:** sidebar layout (HUD / Display / Visuals / Panel), opacity slider, top-right stats box, resolution-independent scaling
