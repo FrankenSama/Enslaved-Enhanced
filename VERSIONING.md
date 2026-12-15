@@ -33,3 +33,7 @@ loader/plugin API, the ini keys, and the supported game build.
   prompt-line fix, including the 720p/1080p prompt-spacing patch folded in before publication).
 - **0.3.0** - Chapter 13 frame cap/softlock guard (`framecap.asi`), 16x anisotropic filtering, and
   the verified shadow tuning guidance. Motion blur and the shadow edge look are deferred to Phase 2.
+- **0.4.0** - native DX9 visual stack (GT7 tonemap, bloom, motion-blur replacement,
+  32-tap PCF shadows, reshaded lighting, SSAA, LOD bias), 16:10/Steam Deck support, redesigned
+  F10 panel, front-edge frame limiter and frametime fixes, native DISPLAY OPTIONS motion-blur
+  control, Level Up scaling fixes.

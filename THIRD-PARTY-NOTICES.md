@@ -20,8 +20,10 @@ copies or substantial portions of the software. `src/third_party/imgui/LICENSE.t
 is that notice, and it ships with this repository and with any build that links
 the panel.
 
-**Release 0.3.0** bundles only Dear ImGui (in `hudgui.asi`); the player release carries this notice
-as `THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game files are bundled.
+**Release 0.4.0** bundles only Dear ImGui (in `hudgui.asi`), plus this patch's own precompiled
+`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` (original work compiled
+from the patch's shader sources; no third-party code). The player release carries this notice as
+`THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game files are bundled.
 
 ## Not bundled
 

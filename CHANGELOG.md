@@ -3,6 +3,61 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- **Visual stack (native Direct3D 9 shaders, precompiled `ps_3_0` blobs in `EnslavedEnhanced\shaderinject`):**
+  - GT7 tonemapper with strength/saturation controls and 1-LSB output dither.
+  - 16-sample soft-knee/Karis bloom.
+  - 15-tap high-quality motion-blur replacement with depth guard and jitter, driven by the
+    game's own DISPLAY OPTIONS > MOTION BLUR switch (ON = replacement, OFF = none). The switch is
+    mirrored into the user `MonkeyEngine.ini` even when read-only, and aligned to the in-game OFF
+    default on first launch (F-226/F-228/F-229).
+  - 32-tap rotated PCF shadow projection and 3x3 shadow-mask denoise.
+  - Reshaded material lighting and specular anti-aliasing via hash-keyed shader replacements.
+  - Supersampling (SSAA, 100-400% pixels) rendered above the window and downsampled on Present.
+  - Texture LOD bias slider in the F10 Visuals page (-3.00 to 1.00, default 0.00 = game default).
+- **16:10 aspect ratio support (Steam Deck):** Display presets for 1280x800 (800p), 1920x1200,
+  2560x1600 and 3840x2400; AutoResolution detects 16:10 desktop modes and picks the nearest
+  preset; 16:10 keeps the authored horizontal FOV with extra vertical view (F-230).
+- **F10 panel redesign:** dark-blue sidebar panel with HUD / Display / Visuals / Panel pages,
+  custom title bar and close box, opacity slider, top-right stats box (FPS/frametime, 32-bit
+  address space, largest free block, free VRAM; optional while panel is closed), Esc close, and
+  automatic size scaling with render height so the overall panel keeps the same size at every
+  resolution and SSAA scale (F-227).
+- **Front-edge active-wait frame limiter:** sleep-then-spin QPC grid placed immediately before
+  the real Present, with front-edge/back-edge/late/overshoot/work telemetry (F-229).
+- **Level Up screen scaling and wrapping** at non-1440p resolutions; orb counter centring in the
+  menu chip; generalised to 16:10/21:9 using the width-based UI layout (F-223/F-231).
+
+### Fixed
+
+- **Frametime bumps at high refresh/caps:** eliminated Present-thread stalls from per-poll
+  `.ini` profile reads (`display.asi` visuals.ini polling, `framecap.asi` framecap.ini polling),
+  removed the once-per-second hudgui mouse log and per-frame VRAM query while the panel is open,
+  and turned off leftover HUD diagnostic logging (F-229).
+- **Level Up screen on 16:10:** description text wraps to the orange box and the orb counter sits
+  in the menu chip at 3840x2400 and other 16:10 sizes.
+- **Motion blur / ReadOnly user ini:** the in-game DISPLAY OPTIONS choice now persists across
+  launches without making `MonkeyEngine.ini` writable; fixed the ini line-ending writer bug that
+  could glue/eat following lines (F-228/F-230).
+- **Front-edge limiter edge cases:** no one-interval delay on the first frame after enabling a cap
+  or arming the guard; 1 ms timer only started when a cap is actually active.
+- **Shared hardening:** loader/hook range checks, delay-IAT chaining, read-only config handling,
+  HUD panel flush/cursor fixes.
+
+### Changed
+
+- **F10 Visuals page** now exposes only GT7 tonemap (enable/strength/saturation), Supersampling,
+  Bloom and Texture LOD bias. Removed the motion-blur toggle (now native to DISPLAY OPTIONS),
+  scene sharpen and shadow-bias sliders, Specular AA/AA notes and the parked photo-mode control.
+- **Shadow defaults:** `ShadowBias=0.0`, `ShadowSlopeBias=0.0` (matching the tuned configuration).
+- **Texture LOD bias default:** `0.0` (player choice via the Visuals page).
+- **Loader defaults:** `DebugMenu=0`, `Diagnostics=0`.
+- **Release payload:** now includes `EnslavedEnhanced\shaderinject\*.bin` (296 files),
+  `INSTALL.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `VERSION.txt`.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

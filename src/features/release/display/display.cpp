@@ -183,7 +183,7 @@ struct VisualSettings {
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0005f, 2.0f, 0.0f, 0.15f };
+                             0.0f, 0.0f, 0.0f, 0.0f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -366,7 +366,7 @@ void ReadVisualsIni(bool force = false) {
     if (g_visuals.motionMaxBlur > 0.1f) {
         g_visuals.motionMaxBlur = 0.1f;
     }
-    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0005", buffer,
+    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.shadowBias = (float)atof(buffer);
     if (g_visuals.shadowBias < 0.0f) {
@@ -375,7 +375,7 @@ void ReadVisualsIni(bool force = false) {
     if (g_visuals.shadowBias > 0.2f) {
         g_visuals.shadowBias = 0.2f;
     }
-    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "2.0", buffer,
+    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.shadowSlopeBias = (float)atof(buffer);
     if (g_visuals.shadowSlopeBias < 0.0f) {
@@ -1851,9 +1851,37 @@ void PollInGameMotionBlur() {
     if (!g_mainBase) {
         return;
     }
-    const int value = *(const int*)(g_mainBase + kRvaEngineMotionBlur);
-    const int normalized = value != 0 ? 1 : 0;
+    int normalized = *(const int*)(g_mainBase + kRvaEngineMotionBlur) != 0
+                         ? 1
+                         : 0;
     if (lastValue < 0) {
+        /* First launch of this version: a stock user MonkeyEngine.ini has
+           MotionBlur=True while a fresh in-game profile has Motion Blur OFF, so
+           the menu would read OFF while the game quietly ran the blur. Once
+           synced (marker in display.ini) the in-game DISPLAY OPTIONS choice is
+           authoritative and persisted back to the user ini on every change. */
+        const bool synced =
+            !g_iniPath.empty() &&
+            GetPrivateProfileIntA("Display", "MotionBlurSynced", 0,
+                                  g_iniPath.c_str()) != 0;
+        if (!synced) {
+            bool liveForced = false;
+            if (normalized != 0) {
+                *(int*)(g_mainBase + kRvaEngineMotionBlur) = 0;
+                normalized = 0;
+                liveForced = true;
+            }
+            if (WriteUserIniMotionBlur(false)) {
+                if (!g_iniPath.empty()) {
+                    WritePrivateProfileStringA("Display", "MotionBlurSynced",
+                                               "1", g_iniPath.c_str());
+                }
+                Log(EE_LEVEL_INFO,
+                    "display: first run - motion blur aligned to the in-game "
+                    "OFF default%s",
+                    liveForced ? " (live switch forced off)" : "");
+            }
+        }
         lastValue = normalized;
         return;
     }
