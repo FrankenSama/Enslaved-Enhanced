@@ -69,7 +69,6 @@ relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** butt
   `display.ini` instead.
 - A live resolution change is not supported. Save the setting and restart: this engine build
   crashes inside its own live-resize path with a world loaded.
-- Motion blur uses the game's own DISPLAY OPTIONS > MOTION BLUR option (accept the screen to apply).
 - At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay
   stretched. At 16:10 the main-menu capture keeps the 16:9-tuned framing and can read slightly
   narrower.
