@@ -311,7 +311,8 @@ void ApplySubtitleFont(const std::string& dataDir) {
    startup". The desktop mode tells us the family (16:9, 16:10 or 21:9); the
    nearest preset by height is written back to display.ini before display.asi
    reads it. The same family mapping sets the measured command-icon scale in
-   hudscale.ini (300% for 16:9 and 16:10; 21:9 uses the measured table).
+   hudscale.ini (300% for 16:9 and 16:10, 138% for 16:10 800p; 21:9 uses the
+   measured table).
    --------------------------------------------------------------------------- */
 struct AutoResolution {
     unsigned width;
@@ -441,7 +442,9 @@ void ApplyAutoIconScale(const std::string& dataDir) {
     }
 
     unsigned scale = 300;
-    if (width == 1680 && height == 720) {
+    if (width == 1280 && height == 800) {
+        scale = 138;   /* Steam Deck 16:10 800p */
+    } else if (width == 1680 && height == 720) {
         scale = 136;
     } else if (width == 2560 && height == 1080) {
         scale = 215;

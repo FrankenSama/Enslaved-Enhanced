@@ -1165,12 +1165,16 @@ void DrawHudPage() {
         g_values.overlayScale = 70;
         g_values.overlayOffsetX = -12;
         g_values.overlayOffsetY = -19;
-        g_values.overlayIconScale = 300;
+        g_values.overlayIconScale =
+            (g_displayValues.width == 1280 && g_displayValues.height == 800)
+                ? 138
+                : 300;
         g_values.commandOffsetX = 0;
         g_values.commandOffsetY = 0;
         g_values.hideHud = 0;
     }
-    Hint("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, icon 300, UI text 100.");
+    Hint("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, "
+         "icon 138 at 800p (300 otherwise), UI text 100.");
 }
 
 void DrawDisplayPage() {
@@ -1233,7 +1237,7 @@ void DrawDisplayPage() {
             g_displayValues.width = 1280;
             g_displayValues.height = 800;
             g_displayValues.autoResolution = 0;
-            g_values.overlayIconScale = 300;
+            g_values.overlayIconScale = 138;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("1200p##1610", ImVec2(bw, bh))) {
