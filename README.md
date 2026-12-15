@@ -4,15 +4,15 @@ Drag-and-drop install, quality-of-life and visual plugin for **Enslaved: Odyssey
 
 ## What it does
 
-- **Proper Resolution Scaling:** the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolution
-- **Borderless Window:** lets you play at render resolutions above your monitor's native screen
-- **16:10 & Ultrawide 21:9 Support:** 16:10 keeps the original horizontal FOV and gains vertical view; 21:9 uses a Hor+ field of view mapped from the game's live value.
-- **Visual Stack (native DX9 shaders):** GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
-- **HUD Scaling fixes**, **Hide HUD**, **Text Scaling (including subtitles)**
-- **VSync toggle**
-- **Front-edge Framerate Cap** (RTSS-style sleep+spin limiter, with the automatic Chapter 13 softlock guard)
-- **F10 Settings panel:** sidebar layout (HUD / Display / Visuals / Panel), opacity slider, top-right stats box, resolution-independent scaling
-- **16x anisotropic filtering**
+- **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolution
+- **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
+- **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original horizontal FOV and gains vertical view; 21:9 uses a Hor+ field of view mapped from the game's live value.
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
+- **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
+- **RTSS-Style Front-Edge Sync Framerate Limiter** (Closest equivalent to a game console's smooth framerate)
+- **VSync Toggle** 
+- **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
+- **F10 Settings panel**
 - **Startup logos skip**
 - **Optional debug menu**
 
