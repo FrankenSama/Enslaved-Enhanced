@@ -36,6 +36,7 @@
 #include <d3d9.h>
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
+#include <xinput.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,6 +46,7 @@
 #include <string>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_dx9.h"
 #include "imgui_impl_win32.h"
 
@@ -534,6 +536,10 @@ void LoadFrameValues() {
 /* ---- panel state ---------------------------------------------------------- */
 bool g_open = false;
 bool g_imguiReady = false;
+bool g_padToggleHeld = false;
+bool g_focusContentFirst = false;
+bool g_focusShowCursor = false;
+bool g_hadActiveOrPopup = false;
 bool g_keyWasDown = false;
 WNDPROC g_originalProc = NULL;
 IDirect3DDevice9* g_device = NULL;
@@ -566,6 +572,34 @@ BOOL WINAPI ClipCursorDetour(const RECT* rect) {
         return g_realClipCursor ? g_realClipCursor(NULL) : FALSE;
     }
     return g_realClipCursor ? g_realClipCursor(rect) : FALSE;
+}
+
+/* The game reads its controller through XInput (ordinal 2 of XINPUT1_3.dll),
+   not DirectInput, so the DirectInput neutering above does not cover it. Feed
+   the game a neutral controller while the panel is open: ImGui polls its own
+   XInput handle (xinput1_4) and still sees the real pad. Also hide the L3+R3
+   panel chord from the game on the frame it opens, so clicking both sticks
+   cannot trigger an action underneath the panel. */
+typedef DWORD (WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
+XInputGetStateFn g_realXInputGetState = NULL;
+DWORD g_fakeXInputPacket = 0;
+
+DWORD WINAPI XInputGetStateDetour(DWORD index, XINPUT_STATE* state) {
+    if (!g_realXInputGetState) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    const DWORD result = g_realXInputGetState(index, state);
+    if (result == ERROR_SUCCESS && state) {
+        if (g_open) {
+            memset(&state->Gamepad, 0, sizeof(state->Gamepad));
+            state->dwPacketNumber = ++g_fakeXInputPacket;
+        } else if ((state->Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB) &&
+                   (state->Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB)) {
+            state->Gamepad.wButtons &=
+                (WORD)~(XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB);
+        }
+    }
+    return result;
 }
 
 /* ImGui 1.92+ scales text with `style.FontScaleMain`; the font itself is added
@@ -638,6 +672,7 @@ void ApplyBaseTheme() {
     c[ImGuiCol_ResizeGrip] = kAccentColor;
     c[ImGuiCol_ResizeGripHovered] = kAccentBright;
     c[ImGuiCol_ResizeGripActive] = kAccentHover;
+    c[ImGuiCol_NavCursor] = ImVec4(0.92f, 0.96f, 1.0f, 1.0f);
 }
 
 void ApplyUiScale(float scale) {
@@ -895,9 +930,11 @@ bool RowCheckbox(const char* label, bool* value, const char* live = "live") {
     }
     ImGui::SetCursorScreenPos(p);
     ImGui::PushID(label);
-    const bool clicked = ImGui::InvisibleButton("##cb", ImVec2(box, box));
+    const bool clicked = ImGui::InvisibleButton(
+        "##cb", ImVec2(box, box), ImGuiButtonFlags_EnableNav);
     ImGui::PopID();
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
     if (clicked) {
         *value = !*value;
     }
@@ -906,13 +943,20 @@ bool RowCheckbox(const char* label, bool* value, const char* live = "live") {
     const ImVec2 b(p.x + box, p.y + box);
     const ImU32 fill = *value
                            ? Col(0.22f, 0.57f, 0.94f, 1.0f)
-                           : (hovered ? Col(0.10f, 0.27f, 0.48f, 1.0f)
-                                      : Col(0.07f, 0.19f, 0.35f, 1.0f));
+                           : ((hovered || focused) ? Col(0.10f, 0.27f, 0.48f, 1.0f)
+                                                   : Col(0.07f, 0.19f, 0.35f, 1.0f));
     dl->AddRectFilled(a, b, fill);
     dl->AddRect(a, b,
                 *value ? Col(0.34f, 0.68f, 1.0f, 1.0f)
                        : Col(0.16f, 0.36f, 0.62f, 1.0f),
                 0.0f, 0, 1.0f * m.scale);
+    if (focused) {
+        const float pad = 2.0f * m.scale;
+        const float thickness = 1.5f * m.scale > 2.0f ? 1.5f * m.scale : 2.0f;
+        dl->AddRect(ImVec2(a.x - pad, a.y - pad),
+                    ImVec2(b.x + pad, b.y + pad),
+                    Col(0.92f, 0.96f, 1.0f, 1.0f), 0.0f, 0, thickness);
+    }
     if (*value) {
         const ImU32 tick = Col(0.96f, 0.98f, 1.0f, 1.0f);
         const float th = 2.0f * m.scale;
@@ -964,15 +1008,36 @@ bool RowCombo(const char* label, int* current, const char* const items[],
     return changed;
 }
 
-bool RowInputInt(const char* label, int* value, const char* live = "") {
+bool RowInputInt(const char* label, int* value, const char* live = "",
+                 int gamepadStep = 1) {
     RowMetrics m = BeginRow(label);
     ImGui::PushID(label);
     ImGui::SetNextItemWidth(m.controlWidth);
     const bool changed = ImGui::InputInt("##v", value, 0, 0);
+    const bool focused = ImGui::IsItemFocused();
+    const bool active = ImGui::IsItemActive();
     ImGui::PopID();
+    bool adjusted = false;
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool padActive =
+        (io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0 &&
+        (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+    if (padActive && focused && !active) {
+        int delta = 0;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true)) {
+            delta += gamepadStep;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true)) {
+            delta -= gamepadStep;
+        }
+        if (delta != 0) {
+            *value += delta;
+            adjusted = true;
+        }
+    }
     const float h = ImGui::GetItemRectSize().y;
     EndRow(m, h, live);
-    return changed;
+    return changed || adjusted;
 }
 
 void Hint(const char* text) {
@@ -1228,12 +1293,13 @@ void DrawDisplayPage() {
     }
     const int oldWidth = g_displayValues.width;
     const int oldHeight = g_displayValues.height;
-    RowInputInt("Width", &g_displayValues.width, "");
-    RowInputInt("Height", &g_displayValues.height, "");
+    RowInputInt("Width", &g_displayValues.width, "", 16);
+    RowInputInt("Height", &g_displayValues.height, "", 8);
     if (g_displayValues.width != oldWidth || g_displayValues.height != oldHeight) {
         g_displayValues.autoResolution = 0;
     }
-    Hint("0 x 0 = the game's choice.");
+    Hint("0 x 0 = the game's choice. With a gamepad, focus a field and "
+         "press left/right to adjust it; A edits the number.");
 
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
     static char saveNote[160] = "";
@@ -1411,7 +1477,12 @@ void DrawPanelPage() {
         ImGui::SetClipboardText(g_logPath.c_str());
     }
     Hint("Attach EnslavedEnhanced.log and its .previous.log.");
-    Hint("F10 opens and closes this panel; Esc closes it.");
+    Hint("F10 opens and closes this panel; Esc, B or Start closes it. "
+         "Hold L3+R3 to open or close it with a gamepad.");
+    Hint("Gamepad: D-pad or left stick moves, A toggles buttons or tweaks "
+         "sliders, left/right adjusts, LB/RB switches page.");
+    Hint("On a slider: A starts adjusting with left/right (hold LB/RB for "
+         "slow/fast); A confirms, B reverts.");
 }
 
 ImVec2 g_panelPos = ImVec2(0.0f, 0.0f);
@@ -1421,6 +1492,10 @@ void DrawMainPanel() {
     const float s = g_uiScale;
     ImGuiIO& io = ImGui::GetIO();
     static int activeCategory = 0;
+    static const char* const categories[] = { "HUD", "Display", "Visuals",
+                                              "Panel" };
+    const int categoryCount =
+        (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
     float winW = 820.0f * s;
     float winH = 540.0f * s;
@@ -1474,6 +1549,25 @@ void DrawMainPanel() {
     const float barH = 32.0f * s;
     const float sideW = 190.0f * s;
     if (open) {
+        const bool padNav =
+            (io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0 &&
+            (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+        const bool canSwitchPage =
+            !ImGui::IsAnyItemActive() &&
+            !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
+                                        ImGuiPopupFlags_AnyPopupLevel);
+        if (padNav && canSwitchPage) {
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) {
+                activeCategory = (activeCategory + categoryCount - 1) % categoryCount;
+                g_focusContentFirst = true;
+                g_focusShowCursor = true;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) {
+                activeCategory = (activeCategory + 1) % categoryCount;
+                g_focusContentFirst = true;
+                g_focusShowCursor = true;
+            }
+        }
         const float chromeA = opacity < 0.98f ? opacity : 0.98f;
         dl->AddRectFilled(ImVec2(wp.x + 1.0f, wp.y + 1.0f),
                           ImVec2(wp.x + winW - 1.0f, wp.y + titleH),
@@ -1507,9 +1601,11 @@ void DrawMainPanel() {
                           wp.y + (titleH - closeBox) * 0.5f);
         ImGui::SetCursorScreenPos(cmin);
         ImGui::PushID("##close_square");
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         const bool closeClicked =
             ImGui::InvisibleButton("##x", ImVec2(closeBox, closeBox));
         const bool closeHover = ImGui::IsItemHovered();
+        ImGui::PopItemFlag();
         ImGui::PopID();
         dl->AddRectFilled(cmin, ImVec2(cmin.x + closeBox, cmin.y + closeBox),
                           closeHover ? Col(0.18f, 0.42f, 0.72f, 0.95f)
@@ -1530,6 +1626,7 @@ void DrawMainPanel() {
 
         ImGui::SetCursorScreenPos(ImVec2(wp.x, wp.y));
         ImGui::PushID("##title_drag_area");
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         ImGui::InvisibleButton("##drag",
                                ImVec2(winW - closeBox - 24.0f * s, titleH));
         if (ImGui::IsItemActive() &&
@@ -1538,6 +1635,7 @@ void DrawMainPanel() {
                                 g_panelPos.y + io.MouseDelta.y);
             ImGui::SetWindowPos(g_panelPos);
         }
+        ImGui::PopItemFlag();
         ImGui::PopID();
 
         const ImVec2 barOrigin(wp.x, wp.y + titleH);
@@ -1548,6 +1646,7 @@ void DrawMainPanel() {
                    barOrigin.y + (barH - opSliderH) * 0.5f));
         ImGui::SetNextItemWidth(opSliderW);
         ImGui::PushID("##toolbar_opacity");
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         if (ImGui::SliderFloat("##op", &g_settings.opacity, 0.35f, 1.0f,
                                "%.2f")) {
             char text[16];
@@ -1556,6 +1655,7 @@ void DrawMainPanel() {
             WritePrivateProfileStringA("Panel", "Opacity", text,
                                        g_iniPath.c_str());
         }
+        ImGui::PopItemFlag();
         ImGui::PopID();
         const ImVec2 opItemMin = ImGui::GetItemRectMin();
         const ImVec2 opItemMax = ImGui::GetItemRectMax();
@@ -1576,14 +1676,12 @@ void DrawMainPanel() {
                     Col(0.60f, 0.71f, 0.85f, 1.0f), closeHint);
         ImGui::SetCursorScreenPos(
             ImVec2(closeBtnX, barOrigin.y + (barH - closeH) * 0.5f));
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         if (BlueButton("Close##top", ImVec2(closeW, closeH))) {
             g_open = false;
         }
+        ImGui::PopItemFlag();
 
-        static const char* const categories[] = { "HUD", "Display", "Visuals",
-                                                  "Panel" };
-        const int categoryCount =
-            (int)(sizeof(categories) / sizeof(categories[0]));
         const float catH = 30.0f * s;
         const float catGap = 4.0f * s;
         float catY = bodyY + 10.0f * s;
@@ -1592,8 +1690,10 @@ void DrawMainPanel() {
             const ImVec2 sz(sideW - 16.0f * s, catH);
             ImGui::SetCursorScreenPos(p);
             ImGui::PushID(i);
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
             const bool clicked = ImGui::InvisibleButton("##cat", sz);
             const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopItemFlag();
             ImGui::PopID();
             if (activeCategory == i) {
                 dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y),
@@ -1610,18 +1710,37 @@ void DrawMainPanel() {
                                : Col(0.68f, 0.78f, 0.90f, 1.0f));
             dl->AddText(ImVec2(p.x + 12.0f * s, p.y + (catH - ts.y) * 0.5f),
                         tc, categories[i]);
-            if (clicked) {
+            if (clicked && activeCategory != i) {
                 activeCategory = i;
+                g_focusContentFirst = true;
+                g_focusShowCursor = false;
             }
             catY += catH + catGap;
         }
 
         ImGui::SetCursorScreenPos(ImVec2(wp.x + sideW + 1.0f, bodyY));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                            ImVec2(14.0f * s, 10.0f * s));
+                            ImVec2(24.0f * s, 12.0f * s));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        /* ImGui only honours WindowPadding on a borderless child when
+           AlwaysUseWindowPadding is passed; without it the child forces the
+           horizontal padding to zero and the page text touches the sidebar. */
         ImGui::BeginChild("##content", ImVec2(winW - sideW - 2.0f, bodyH),
-                          false);
+                          ImGuiChildFlags_AlwaysUseWindowPadding);
+        if (g_focusContentFirst) {
+            g_focusContentFirst = false;
+            /* Put keyboard/gamepad focus inside the page and initialise it on
+               the first item. SetKeyboardFocusHere() would activate an
+               inputable first item (the Panel page starts with a slider) and
+               open text entry, so use a plain navigation-init request. */
+            ImGuiWindow* child = ImGui::GetCurrentWindow();
+            ImGui::FocusWindow(child);
+            ImGui::NavInitWindow(child, true);
+            if (g_focusShowCursor) {
+                ImGui::SetNavCursorVisible(true);
+            }
+            g_focusShowCursor = false;
+        }
         switch (activeCategory) {
             case 0:
                 DrawHudPage();
@@ -1652,7 +1771,10 @@ void DrawMainPanel() {
 }
 
 void DrawPanel() {
-    if (g_open && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    const bool padCancel = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+    if (g_open && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                   ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) ||
+                   (padCancel && !g_hadActiveOrPopup))) {
         g_open = false;
     }
     if (g_open || g_settings.statsAlways) {
@@ -1699,7 +1821,11 @@ void ScaleMouseLParam(LPARAM* lParam) {
 }
 
 LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (g_open && g_imguiReady) {
+    if (g_imguiReady && msg == WM_DEVICECHANGE) {
+        /* Keep ImGui's gamepad availability check alive even while the panel
+           is closed, so a controller connected after launch is picked up. */
+        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+    } else if (g_open && g_imguiReady) {
         if (msg == WM_MOUSEMOVE) {
             ScaleMouseLParam(&lParam);
         }
@@ -1725,11 +1851,145 @@ LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void ApplyPanelOpen(bool open) {
+    if (g_open == open) {
+        return;
+    }
+    if (!open) {
+        FlushHudValues(true);   /* do not lose the last drag */
+        FlushDisplayValues();
+        FlushVisualValues(true);
+    }
+    g_open = open;
+    SetCursorVisible(!open);
+    Log(EE_LEVEL_INFO, "hudgui: panel %s", open ? "opened" : "closed");
+    if (open) {
+        LoadHudValues();
+        LoadDisplayValues();
+        LoadFrameValues();
+        LoadVisualValues();
+        g_focusContentFirst = true;
+        g_focusShowCursor = true;
+        /* ImGui's Win32 backend samples the cursor only until its first
+           WM_MOUSEMOVE. Give it one now, scaled by the window procedure,
+           so the cursor is aligned on the first frame the panel is
+           visible even if the pointer has not moved yet. */
+        if (g_window) {
+            POINT position = { 0, 0 };
+            if (GetCursorPos(&position) &&
+                ScreenToClient(g_window, &position)) {
+                LPARAM message = MAKELPARAM(position.x, position.y);
+                ScaleMouseLParam(&message);
+                ImGui_ImplWin32_WndProcHandler(g_window, WM_MOUSEMOVE,
+                                               0, message);
+            }
+        }
+    }
+}
+
+/* Draw the panel pointer directly into the back buffer after ImGui. This
+   guarantees it is above the translucent panel on every backend (including
+   Proton/Wine on the Steam Deck) instead of relying on the OS/software
+   cursor layer. A full state block captures and restores the game's device
+   state so drawing the overlay neither leaks fixed-function state nor breaks
+   the game's MSAA/render settings. */
+void DrawPanelCursor(IDirect3DDevice9* device, const ImVec2& pos, float scale) {
+    if (!device) {
+        return;
+    }
+    IDirect3DStateBlock9* block = NULL;
+    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &block)) || !block) {
+        return;
+    }
+    if (FAILED(block->Capture())) {
+        block->Release();
+        return;
+    }
+    struct CursorVertex {
+        float x, y, z, rhw;
+        D3DCOLOR color;
+    };
+    /* Local arrow silhouette: a head triangle plus a small tail quad. */
+    static const float head[3][2] = {
+        { 0.0f, 0.0f }, { 0.0f, 16.0f }, { 10.5f, 10.8f }
+    };
+    static const float tail[4][2] = {
+        { 3.8f, 11.4f }, { 6.9f, 17.8f }, { 9.8f, 16.6f }, { 6.7f, 10.3f }
+    };
+    const ImGuiIO& io = ImGui::GetIO();
+    D3DVIEWPORT9 vp;
+    vp.X = 0;
+    vp.Y = 0;
+    vp.Width = (DWORD)(io.DisplaySize.x > 1.0f ? io.DisplaySize.x : 1.0f);
+    vp.Height = (DWORD)(io.DisplaySize.y > 1.0f ? io.DisplaySize.y : 1.0f);
+    vp.MinZ = 0.0f;
+    vp.MaxZ = 1.0f;
+    device->SetViewport(&vp);
+    device->SetVertexShader(NULL);
+    device->SetPixelShader(NULL);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    device->SetTexture(0, NULL);
+    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    device->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+    device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    device->SetRenderState(D3DRS_CLIPPING, FALSE);
+    device->SetRenderState(D3DRS_COLORWRITEENABLE,
+                           D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                               D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+    device->SetStreamSource(0, NULL, 0, 0);
+    device->SetIndices(NULL);
+    auto emit = [&](float ox, float oy, D3DCOLOR color) {
+        CursorVertex v[9];
+        const float baseX = pos.x - 0.5f + ox;
+        const float baseY = pos.y - 0.5f + oy;
+        for (int i = 0; i < 3; ++i) {
+            v[i].x = baseX + head[i][0] * scale;
+            v[i].y = baseY + head[i][1] * scale;
+            v[i].z = 0.5f;
+            v[i].rhw = 1.0f;
+            v[i].color = color;
+        }
+        const int order[6] = { 0, 1, 2, 0, 2, 3 };
+        for (int i = 0; i < 6; ++i) {
+            const int k = order[i];
+            v[3 + i].x = baseX + tail[k][0] * scale;
+            v[3 + i].y = baseY + tail[k][1] * scale;
+            v[3 + i].z = 0.5f;
+            v[3 + i].rhw = 1.0f;
+            v[3 + i].color = color;
+        }
+        device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 3, v, sizeof(CursorVertex));
+    };
+    emit(1.5f * scale, 1.5f * scale, D3DCOLOR_ARGB(150, 0, 0, 0));
+    emit(0.0f, 0.0f, D3DCOLOR_ARGB(255, 248, 250, 252));
+    block->Apply();
+    block->Release();
+}
+
 void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     io.IniFilename = NULL;   /* never write imgui.ini next to the game */
 
     /* The conflicting-ID popup is a development aid. Every control here has a
@@ -1995,43 +2255,18 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
 
         const bool down = (GetAsyncKeyState(g_settings.toggleKey) & 0x8000) != 0;
         if (down && !g_keyWasDown) {
-            if (g_open) {
-                FlushHudValues(true);   /* do not lose the last drag */
-                FlushDisplayValues();
-                FlushVisualValues(true);
-            }
-            g_open = !g_open;
-            SetCursorVisible(!g_open);
-            if (g_open) {
-                LoadHudValues();
-                LoadDisplayValues();
-                LoadFrameValues();
-                LoadVisualValues();
-                /* ImGui's Win32 backend samples the cursor only until its first
-                   WM_MOUSEMOVE. Give it one now, scaled by the window procedure,
-                   so the cursor is aligned on the first frame the panel is
-                   visible even if the pointer has not moved yet. */
-                if (g_window) {
-                    POINT position = { 0, 0 };
-                    if (GetCursorPos(&position) &&
-                        ScreenToClient(g_window, &position)) {
-                        LPARAM message = MAKELPARAM(position.x, position.y);
-                        ScaleMouseLParam(&message);
-                        ImGui_ImplWin32_WndProcHandler(g_window, WM_MOUSEMOVE,
-                                                       0, message);
-                    }
-                }
-            }
+            ApplyPanelOpen(!g_open);
         }
         g_keyWasDown = down;
 
         if (g_imguiReady) {
             /* The game hides the system cursor and keeps it hidden, so a single
                ShowCursor on open is cancelled a frame later - which is why the
-               pointer was invisible over the panel. ImGui draws its own cursor
-               instead, and the system one is pushed back down every frame while
-               the panel is open so the two never appear together. */
-            ImGui::GetIO().MouseDrawCursor = g_open;
+               pointer was invisible over the panel. A solid pointer is drawn
+               into the back buffer after the panel (DrawPanelCursor), and the
+               system one is pushed back down every frame while the panel is
+               open so the two never appear together. */
+            ImGui::GetIO().MouseDrawCursor = false;
             if (g_open) {
                 while (ShowCursor(FALSE) >= 0) { }
             }
@@ -2088,7 +2323,35 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
             if (g_open || g_settings.statsAlways) {
                 UpdateSystemStats(device);
             }
+            /* NewFrame processes the B/Start/Escape cancel request. Remember
+               whether a widget or popup was open beforehand so B closes a
+               combo/slider first and the panel only on the next press. */
+            g_hadActiveOrPopup =
+                ImGui::IsAnyItemActive() ||
+                ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
+                                           ImGuiPopupFlags_AnyPopupLevel);
             ImGui::NewFrame();
+
+            {
+                ImGuiIO& padIo = ImGui::GetIO();
+                const bool padActive =
+                    (padIo.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0 &&
+                    (padIo.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+                static int lastPadActive = -1;
+                const int padState = padActive ? 1 : 0;
+                if (padState != lastPadActive) {
+                    lastPadActive = padState;
+                    Log(EE_LEVEL_INFO, "hudgui: gamepad %s",
+                        padActive ? "detected" : "not available");
+                }
+                const bool padCombo = padActive &&
+                    ImGui::IsKeyDown(ImGuiKey_GamepadL3) &&
+                    ImGui::IsKeyDown(ImGuiKey_GamepadR3);
+                if (padCombo && !g_padToggleHeld) {
+                    ApplyPanelOpen(!g_open);
+                }
+                g_padToggleHeld = padCombo;
+            }
 
             const bool wasOpen = g_open;
             DrawPanel();
@@ -2105,6 +2368,15 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* so
             device->SetVertexDeclaration(NULL);
             device->SetPixelShader(NULL);
             ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+            if (g_open) {
+                ImGuiIO& io = ImGui::GetIO();
+                const ImVec2 mp = io.MousePos;
+                if (mp.x > -100000.0f && mp.y > -100000.0f &&
+                    mp.x < io.DisplaySize.x + 64.0f &&
+                    mp.y < io.DisplaySize.y + 64.0f) {
+                    DrawPanelCursor(device, mp, g_uiScale > 1.0f ? g_uiScale : 1.0f);
+                }
+            }
         }
     }
 
@@ -2161,6 +2433,16 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     if (!g_realDirectInput8Create) {
         Log(EE_LEVEL_WARN, "hudgui: DirectInput8Create is not in the import table "
             "- the game will keep reading input while the panel is open");
+    }
+
+    /* XInput is imported by ordinal from XINPUT1_3.dll (2 = XInputGetState).
+       Block it for the game while the panel is open; ImGui has its own
+       xinput1_4 handle and keeps reading the real controller. */
+    g_realXInputGetState = (XInputGetStateFn)hook::PatchIatOrdinal(
+        mainModule, "XINPUT1_3.dll", 2, (void*)&XInputGetStateDetour);
+    if (!g_realXInputGetState) {
+        Log(EE_LEVEL_WARN, "hudgui: XInputGetState is not in the import table "
+            "- the game will keep reading the gamepad while the panel is open");
     }
 
     g_realDirect3DCreate9 = (Direct3DCreate9Fn)hook::PatchIat(

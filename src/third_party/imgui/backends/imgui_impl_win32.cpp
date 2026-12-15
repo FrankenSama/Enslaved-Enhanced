@@ -361,8 +361,10 @@ static void ImGui_ImplWin32_UpdateGamepads(ImGuiIO& io)
     if (!bd->HasGamepad || bd->XInputGetState == nullptr || bd->XInputGetState(0, &xinput_state) != ERROR_SUCCESS)
         return;
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-    if (bd->XInputPacketNumber != 0 && bd->XInputPacketNumber == xinput_state.dwPacketNumber)
-        return;
+    // Enslaved Enhanced: always submit the state. The packet-number shortcut
+    // added upstream skips updates on Wine/Proton builds that do not bump
+    // dwPacketNumber reliably on every state change, which leaves the panel
+    // deaf to the Steam Deck controller.
     bd->XInputPacketNumber = xinput_state.dwPacketNumber;
 
     #define IM_SATURATE(V)                      (V < 0.0f ? 0.0f : V > 1.0f ? 1.0f : V)
@@ -374,10 +376,6 @@ static void ImGui_ImplWin32_UpdateGamepads(ImGuiIO& io)
     MAP_BUTTON(ImGuiKey_GamepadFaceRight,       XINPUT_GAMEPAD_B);
     MAP_BUTTON(ImGuiKey_GamepadFaceUp,          XINPUT_GAMEPAD_Y);
     MAP_BUTTON(ImGuiKey_GamepadFaceDown,        XINPUT_GAMEPAD_A);
-    MAP_BUTTON(ImGuiKey_GamepadDpadLeft,        XINPUT_GAMEPAD_DPAD_LEFT);
-    MAP_BUTTON(ImGuiKey_GamepadDpadRight,       XINPUT_GAMEPAD_DPAD_RIGHT);
-    MAP_BUTTON(ImGuiKey_GamepadDpadUp,          XINPUT_GAMEPAD_DPAD_UP);
-    MAP_BUTTON(ImGuiKey_GamepadDpadDown,        XINPUT_GAMEPAD_DPAD_DOWN);
     MAP_BUTTON(ImGuiKey_GamepadL1,              XINPUT_GAMEPAD_LEFT_SHOULDER);
     MAP_BUTTON(ImGuiKey_GamepadR1,              XINPUT_GAMEPAD_RIGHT_SHOULDER);
     MAP_ANALOG(ImGuiKey_GamepadL2,              gamepad.bLeftTrigger, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, 255);
@@ -392,6 +390,18 @@ static void ImGui_ImplWin32_UpdateGamepads(ImGuiIO& io)
     MAP_ANALOG(ImGuiKey_GamepadRStickRight,     gamepad.sThumbRX, +XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, +32767);
     MAP_ANALOG(ImGuiKey_GamepadRStickUp,        gamepad.sThumbRY, +XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, +32767);
     MAP_ANALOG(ImGuiKey_GamepadRStickDown,      gamepad.sThumbRY, -XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, -32768);
+    // Enslaved Enhanced: mirror the left stick onto the D-pad keys. Dear ImGui
+    // only reads the D-pad keys for navigation and slider tweaks; the stick
+    // keys are used solely for scrolling/moving windows. Letting the analog
+    // stick drive both keeps the Steam Deck's primary input usable.
+    const bool stick_left  = gamepad.sThumbLX < -XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE;
+    const bool stick_right = gamepad.sThumbLX >  XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE;
+    const bool stick_up    = gamepad.sThumbLY >  XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE;
+    const bool stick_down  = gamepad.sThumbLY < -XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE;
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  ((gamepad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT)  != 0) || stick_left);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, ((gamepad.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || stick_right);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    ((gamepad.wButtons & XINPUT_GAMEPAD_DPAD_UP)    != 0) || stick_up);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  ((gamepad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN)  != 0) || stick_down);
     #undef MAP_BUTTON
     #undef MAP_ANALOG
 #else // #ifndef IMGUI_IMPL_WIN32_DISABLE_GAMEPAD
