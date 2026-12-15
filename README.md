@@ -7,7 +7,7 @@ Drag-and-drop install, quality-of-life and visual plugin for **Enslaved: Odyssey
 - **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolution
 - **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
 - **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original horizontal FOV and gains vertical view; 21:9 uses a Hor+ field of view mapped from the game's live value.
-- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
 - **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (Closest equivalent to a game console's smooth framerate)
 - **VSync Toggle** 
