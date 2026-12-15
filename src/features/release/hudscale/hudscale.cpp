@@ -5646,6 +5646,14 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             if (!(authored > 0.95f && authored < 1.05f)) {
                 return false;
             }
+            /* Scene-scaled labels arrive at canvasHeight / 768 (F-148). At
+               800p that is 1.0417, inside the raw-1.0 literal window: leave
+               them alone instead of scaling/re-anchoring them a second time
+               (which shrinks the text and drifts each line by its width). */
+            const float sceneScale = height / 768.0f;
+            if (fabsf(authored - sceneScale) < 0.01f) {
+                return false;
+            }
             const wchar_t* resolved =
                 *(const wchar_t**)(uintptr_t)(node + 0x2c);
             const unsigned resolvedCount =
