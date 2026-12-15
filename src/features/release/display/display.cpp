@@ -1846,6 +1846,351 @@ bool WriteUserIniMotionBlur(bool enabled) {
     return wrote;
 }
 
+/* ---- engine frame-rate smoothing unlock ----------------------------------
+   A stock user MonkeyEngine.ini has [Engine.Engine] bSmoothFrameRate=TRUE and
+   MaxSmoothedFrameRate=62. UE3 smooths/sleeps frames toward that ceiling, so a
+   fresh install stayed at 62 FPS even with the panel's manual lock off and
+   VSync=0. The patch owns the cap (framecap.ini, panel Display page), so
+   disable the engine smoothing before the game reads its config. If the user
+   config has not been created yet (first launch), seed it from the game's
+   shipped MonkeyEngine.ini so the very first session is already unlocked. */
+bool g_engineUnlockApplied = false;
+
+bool UserEngineIniPath(char* path, size_t pathSize) {
+    char documents[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
+        return false;
+    }
+    sprintf_s(path, pathSize,
+              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+              documents);
+    return true;
+}
+
+bool GameEngineIniPath(char* path, size_t pathSize) {
+    char exe[MAX_PATH] = {0};
+    if (!GetModuleFileNameA(NULL, exe, MAX_PATH)) {
+        return false;
+    }
+    char* slash = strrchr(exe, '\\');
+    if (!slash) {
+        return false;
+    }
+    *slash = 0;
+    sprintf_s(path, pathSize,
+              "%s\\..\\..\\MonkeyGame\\Config\\MonkeyEngine.ini", exe);
+    return true;
+}
+
+bool EnsureParentDirectories(const char* path) {
+    char buffer[MAX_PATH];
+    if (!path || strlen(path) >= sizeof(buffer)) {
+        return false;
+    }
+    strcpy_s(buffer, sizeof(buffer), path);
+    char* slash = strrchr(buffer, '\\');
+    if (!slash) {
+        return false;
+    }
+    *slash = 0;
+    for (char* cursor = buffer; *cursor; ++cursor) {
+        if (*cursor == '\\' && cursor != buffer && cursor[-1] != ':') {
+            *cursor = 0;
+            if (!CreateDirectoryA(buffer, NULL) &&
+                GetLastError() != ERROR_ALREADY_EXISTS) {
+                *cursor = '\\';
+                return false;
+            }
+            *cursor = '\\';
+        }
+    }
+    if (!CreateDirectoryA(buffer, NULL) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+    }
+    return true;
+}
+
+bool ReadWholeFile(const char* path, std::vector<char>& data) {
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > 2 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    data.resize((size_t)size.QuadPart);
+    DWORD got = 0;
+    const bool ok = ReadFile(h, data.data(), (DWORD)data.size(), &got, NULL) != 0 &&
+                    got == (DWORD)data.size();
+    CloseHandle(h);
+    return ok;
+}
+
+bool WriteWholeFile(const char* path, const std::vector<char>& data,
+                    bool createNew) {
+    DWORD attrs = GetFileAttributesA(path);
+    const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
+    if (createNew && existed) {
+        return false;
+    }
+    const bool wasReadOnly =
+        existed && (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool wrote = false;
+    HANDLE w = CreateFileA(path, GENERIC_WRITE, 0, NULL,
+                           existed ? OPEN_EXISTING : CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (w != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (SetFilePointer(w, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+            WriteFile(w, data.data(), (DWORD)data.size(), &written, NULL) &&
+            written == (DWORD)data.size() && SetEndOfFile(w)) {
+            wrote = true;
+        }
+        CloseHandle(w);
+    }
+    if (existed && wasReadOnly) {
+        SetFileAttributesA(path, attrs);
+    }
+    if (!wrote && !existed) {
+        DeleteFileA(path);
+    }
+    return wrote;
+}
+
+bool IsEngineSmoothingDisabled(const std::vector<char>& data) {
+    const char* section = "[Engine.Engine]";
+    const char* key = "bSmoothFrameRate";
+    const size_t sectionLen = strlen(section);
+    const size_t keyLen = strlen(key);
+    bool inEngine = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen && data[pos] == '[') {
+            inEngine = lineLen == sectionLen &&
+                       _strnicmp(data.data() + pos, section, sectionLen) == 0;
+        } else if (inEngine && lineLen > keyLen &&
+                   _strnicmp(data.data() + pos, key, keyLen) == 0 &&
+                   data[pos + keyLen] == '=') {
+            size_t valueStart = pos + keyLen + 1;
+            while (valueStart < contentEnd &&
+                   (data[valueStart] == ' ' || data[valueStart] == '\t')) {
+                ++valueStart;
+            }
+            size_t valueEnd = contentEnd;
+            while (valueEnd > valueStart &&
+                   (data[valueEnd - 1] == ' ' || data[valueEnd - 1] == '\t')) {
+                --valueEnd;
+            }
+            const std::string value(data.data() + valueStart,
+                                    valueEnd - valueStart);
+            if (_stricmp(value.c_str(), "false") == 0 ||
+                value == "0") {
+                return true;
+            }
+            return false;
+        }
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    return false;
+}
+
+bool DisableEngineSmoothingInText(std::vector<char>& data) {
+    const char* section = "[Engine.Engine]";
+    const char* smoothKey = "bSmoothFrameRate";
+    const char* maxKey = "MaxSmoothedFrameRate";
+    const char* desiredSmooth = "bSmoothFrameRate=False";
+    const char* desiredMax = "MaxSmoothedFrameRate=300";
+    const size_t sectionLen = strlen(section);
+    const size_t smoothKeyLen = strlen(smoothKey);
+    const size_t maxKeyLen = strlen(maxKey);
+
+    const char* newline = "\r\n";
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (data[i] == '\n' && (i == 0 || data[i - 1] != '\r')) {
+            newline = "\n";
+            break;
+        }
+    }
+    const size_t newlineLen = strlen(newline);
+
+    std::vector<char> out;
+    out.reserve(data.size() + 96);
+    bool inEngine = false;
+    bool engineSeen = false;
+    bool sawSmooth = false;
+    bool sawMax = false;
+    bool changed = false;
+    auto appendMissing = [&]() {
+        if (!inEngine) {
+            return;
+        }
+        if (!sawSmooth) {
+            if (!out.empty() && out.back() != '\n') {
+                out.push_back('\n');
+            }
+            out.insert(out.end(), desiredSmooth,
+                       desiredSmooth + strlen(desiredSmooth));
+            out.insert(out.end(), newline, newline + newlineLen);
+            sawSmooth = true;
+            changed = true;
+        }
+        if (!sawMax) {
+            if (!out.empty() && out.back() != '\n') {
+                out.push_back('\n');
+            }
+            out.insert(out.end(), desiredMax, desiredMax + strlen(desiredMax));
+            out.insert(out.end(), newline, newline + newlineLen);
+            sawMax = true;
+            changed = true;
+        }
+    };
+
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        const bool isSection = lineLen && data[pos] == '[';
+        if (isSection) {
+            if (inEngine) {
+                appendMissing();
+            }
+            inEngine = lineLen == sectionLen &&
+                       _strnicmp(data.data() + pos, section, sectionLen) == 0;
+            if (inEngine) {
+                engineSeen = true;
+            }
+            out.insert(out.end(), data.begin() + pos,
+                       data.begin() + (eol < data.size() ? eol + 1
+                                                         : data.size()));
+        } else if (inEngine && lineLen > smoothKeyLen &&
+                   _strnicmp(data.data() + pos, smoothKey, smoothKeyLen) == 0 &&
+                   data[pos + smoothKeyLen] == '=') {
+            out.insert(out.end(), desiredSmooth,
+                       desiredSmooth + strlen(desiredSmooth));
+            if (eol < data.size()) {
+                out.insert(out.end(), data.begin() + contentEnd,
+                           data.begin() + eol + 1);
+            }
+            sawSmooth = true;
+            changed = true;
+        } else if (inEngine && lineLen > maxKeyLen &&
+                   _strnicmp(data.data() + pos, maxKey, maxKeyLen) == 0 &&
+                   data[pos + maxKeyLen] == '=') {
+            out.insert(out.end(), desiredMax, desiredMax + strlen(desiredMax));
+            if (eol < data.size()) {
+                out.insert(out.end(), data.begin() + contentEnd,
+                           data.begin() + eol + 1);
+            }
+            sawMax = true;
+            changed = true;
+        } else {
+            out.insert(out.end(), data.begin() + pos,
+                       data.begin() + (eol < data.size() ? eol + 1
+                                                         : data.size()));
+        }
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    if (inEngine) {
+        appendMissing();
+    }
+    if (!engineSeen) {
+        if (!out.empty() && out.back() != '\n') {
+            out.push_back('\n');
+        }
+        const char* block = "[Engine.Engine]\r\nbSmoothFrameRate=False\r\n"
+                            "MaxSmoothedFrameRate=300\r\n";
+        out.insert(out.end(), block, block + strlen(block));
+        changed = true;
+    }
+    if (changed) {
+        data.swap(out);
+    }
+    return changed;
+}
+
+void ApplyEngineFrameRateUnlock() {
+    if (g_engineUnlockApplied) {
+        return;
+    }
+    char path[MAX_PATH];
+    if (!UserEngineIniPath(path, sizeof(path))) {
+        Log(EE_LEVEL_WARN, "display: engine framerate unlock: could not resolve "
+            "the user Documents folder");
+        return;
+    }
+    std::vector<char> data;
+    if (!ReadWholeFile(path, data)) {
+        char gamePath[MAX_PATH];
+        if (!GameEngineIniPath(gamePath, sizeof(gamePath)) ||
+            !ReadWholeFile(gamePath, data)) {
+            Log(EE_LEVEL_WARN, "display: engine framerate unlock: user "
+                "MonkeyEngine.ini is not present yet and the game config could "
+                "not be read; will retry");
+            return;
+        }
+        DisableEngineSmoothingInText(data);
+        if (!EnsureParentDirectories(path) ||
+            !WriteWholeFile(path, data, true)) {
+            Log(EE_LEVEL_WARN, "display: engine framerate unlock: could not seed "
+                "the user MonkeyEngine.ini");
+            return;
+        }
+        /* Freeze the seeded file like the tuned user configs: on a fresh
+           first run the engine recreates a writable user config from its
+           shipped defaults and would throw the unlock away. */
+        const DWORD seededAttrs = GetFileAttributesA(path);
+        if (seededAttrs != INVALID_FILE_ATTRIBUTES) {
+            SetFileAttributesA(path, seededAttrs | FILE_ATTRIBUTE_READONLY);
+        }
+        g_engineUnlockApplied = true;
+        Log(EE_LEVEL_INFO, "display: engine framerate unlock: seeded the user "
+            "MonkeyEngine.ini from the game default with "
+            "bSmoothFrameRate=False, MaxSmoothedFrameRate=300 (read-only)");
+        return;
+    }
+    if (IsEngineSmoothingDisabled(data)) {
+        g_engineUnlockApplied = true;
+        Log(EE_LEVEL_INFO, "display: engine framerate unlock: user "
+            "MonkeyEngine.ini already has bSmoothFrameRate=False");
+        return;
+    }
+    if (!DisableEngineSmoothingInText(data) ||
+        !WriteWholeFile(path, data, false)) {
+        Log(EE_LEVEL_WARN, "display: engine framerate unlock: could not write "
+            "bSmoothFrameRate=False to the user MonkeyEngine.ini");
+        return;
+    }
+    g_engineUnlockApplied = true;
+    Log(EE_LEVEL_INFO, "display: engine framerate unlock: disabled the engine "
+        "frame-rate smoothing in the user MonkeyEngine.ini "
+        "(bSmoothFrameRate=False, MaxSmoothedFrameRate=300)");
+}
+
 void PollInGameMotionBlur() {
     static int lastValue = -1;
     if (!g_mainBase) {
@@ -1900,6 +2245,9 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
         return D3DERR_INVALIDCALL;
     }
 
+    if (g_settings.enabled) {
+        ApplyEngineFrameRateUnlock();
+    }
     PollInGameMotionBlur();
 
     /* Pick up Visuals-tab changes without a restart. The file is tiny and
@@ -3062,6 +3410,9 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
     LogSettings();
+    if (g_settings.enabled) {
+        ApplyEngineFrameRateUnlock();
+    }
 
     g_visualsIniPath =
         directory.empty() ? std::string() : directory + "\\visuals.ini";
