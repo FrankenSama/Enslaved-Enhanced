@@ -5206,6 +5206,24 @@ bool LeftAnchoredFrontendKey(const char* key) {
     return false;
 }
 
+/* Only these overlay families have numbered / suffixed localisation variants
+   that are still the same raw overlay label (the chapter card mission names,
+   the saving-info lines, the JPN loading label and the storage-device prompt).
+   Every other key must end at a token boundary: a bare prefix test let
+   "ui_No" swallow the scene-scaled "ui_Normal" / "ui_None" difficulty and
+   option labels, so they were double-scaled and drifted right (F-237). */
+bool FrontendOverlayKeyAllowsSuffix(const char* candidate) {
+    static const char* kStems[] = {
+        "ui_MissionName", "ui_Saving", "ui_Loading", "ui_Select",
+    };
+    for (unsigned i = 0; i < sizeof(kStems) / sizeof(kStems[0]); ++i) {
+        if (strcmp(candidate, kStems[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MatchFrontendOverlayKey(const wchar_t* data, unsigned count,
                              char* out, unsigned outSize) {
     if (!ReadWidePreview((unsigned)(uintptr_t)data, count, out, outSize)) {
@@ -5218,7 +5236,18 @@ bool MatchFrontendOverlayKey(const wchar_t* data, unsigned count,
     for (unsigned i = 0;
          i < sizeof(kFrontendOverlayKeys) / sizeof(kFrontendOverlayKeys[0]); ++i) {
         const char* candidate = kFrontendOverlayKeys[i];
-        if (strncmp(key, candidate, strlen(candidate)) == 0) {
+        const unsigned len = (unsigned)strlen(candidate);
+        if (strncmp(key, candidate, len) != 0) {
+            continue;
+        }
+        if (FrontendOverlayKeyAllowsSuffix(candidate)) {
+            return true;
+        }
+        const unsigned char next = (unsigned char)key[len];
+        const bool ident = (next >= '0' && next <= '9') ||
+                           (next >= 'A' && next <= 'Z') ||
+                           (next >= 'a' && next <= 'z') || next == '_';
+        if (!ident) {
             return true;
         }
     }
