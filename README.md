@@ -1,17 +1,17 @@
 # Enslaved: Odyssey to the West - Enhanced
 
-Drag-and-drop install, quality-of-life and visual plugin for **Enslaved: Odyssey to the West**
+Quality-of-life plugin for **Enslaved: Odyssey to the West**
 
 ## What it does
 
-- **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolution
+- **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolutions
 - **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
-- **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original horizontal FOV and gains vertical view; 21:9 uses a Hor+ field of view mapped from the game's live value.
-- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur replacement, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
+- **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original hor FOV and gains vert+ view; 21:9 uses a Hor+ field of view mapped from the game's original value.
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
 - **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
-- **RTSS-Style Front-Edge Sync Framerate Limiter** (Closest equivalent to a game console's smooth framerate)
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
+- **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
 - **F10 / L3+R3 Settings panel**
 - **Startup logos skip**
 - **Optional debug menu**
@@ -48,14 +48,16 @@ To uninstall, run `uninstall.bat` from that folder, or delete
 On first launch the loader and plugins create their own files:
 
 ```
-EnslavedEnhanced\EnslavedEnhanced.ini
-EnslavedEnhanced\plugins\display.ini
-EnslavedEnhanced\plugins\framecap.ini
-EnslavedEnhanced\plugins\hudscale.ini
-EnslavedEnhanced\plugins\hudgui.ini
-EnslavedEnhanced\plugins\visuals.ini
-EnslavedEnhanced\plugins\introskip.ini
-EnslavedEnhanced\shaderinject\*.bin      precompiled shader replacements (296)
+EnslavedEnhanced\
+├─ EnslavedEnhanced.ini
+├─ plugins\
+│  ├─ display.ini
+│  ├─ framecap.ini
+│  ├─ hudscale.ini
+│  ├─ hudgui.ini
+│  ├─ visuals.ini
+│  └─ introskip.ini
+└─ shaderinject\*.bin   (296 precompiled shader replacements)
 ```
 
 An existing `.ini` is never overwritten by an update; delete one and the next launch recreates it
