@@ -94,7 +94,7 @@ const char kDefaultIni[] =
     "; Add module/section dumps and the pattern-scanner self-test to the log; 0 keeps the log small.\r\n"
     "Diagnostics=0\r\n"
     "\r\n"
-    "; Unlock the retail debug menu (Backspace+Escape, Back+Start, Select+Start); 0 keeps it locked.\r\n"
+    "; Unlock the retail debug menu (Backspace+Escape, Back+Start, Select+Start) and console (~); 0 keeps them locked.\r\n"
     "DebugMenu=0\r\n"
     "\r\n"
     "; 1 = 16:9 frontend capture; 0 keeps the retail stretched look (hudscale owns the tuned capture here).\r\n"
@@ -763,13 +763,27 @@ bool ApplyDebugMenuPatch(uintptr_t base) {
 
     unsigned char* first = (unsigned char*)(base + 0x00A71423u);
     unsigned char* second = (unsigned char*)(base + 0x00A71430u);
+    /* UGameViewportClient::IsNTGoldMaster() (the console gate in
+       UGameViewportClient::Init) is a separate native thunk at RVA 0x003F02F0
+       whose call to the shared `return true` helper (RVA 0x00A663C0) is at
+       RVA 0x003F0314: E8 A7 60 67 00 (`call 0x00A663C0`). The two gold-master
+       build-flag writes above only belong to NTWorldInfo::IsNTGoldMaster(),
+       which is why DebugMenu=1 opens the debug UI but the ViewportConsole is
+       still never created. Replace only this call with `xor eax, eax` + nops
+       so GameViewportClient::IsNTGoldMaster returns false while the shared
+       helper (also called from four unrelated sites) is left untouched. */
+    unsigned char* consoleCall = (unsigned char*)(base + 0x003F0314u);
     __try {
         /* `mov dword ptr [eax], 1` and `mov dword ptr [ecx], 1`; only the
            second byte of each immediate becomes 0. */
         if (first[0] != 0xC7 || first[1] != 0x00 || first[2] != 0x01 ||
-            second[0] != 0xC7 || second[1] != 0x01 || second[2] != 0x01) {
-            EE_LOG_WARN("debug menu: unexpected code at %08X/%08X - not patching",
-                        (unsigned)(uintptr_t)first, (unsigned)(uintptr_t)second);
+            second[0] != 0xC7 || second[1] != 0x01 || second[2] != 0x01 ||
+            consoleCall[0] != 0xE8 || consoleCall[1] != 0xA7 ||
+            consoleCall[2] != 0x60 || consoleCall[3] != 0x67 ||
+            consoleCall[4] != 0x00) {
+            EE_LOG_WARN("debug menu: unexpected code at %08X/%08X/%08X - not patching",
+                        (unsigned)(uintptr_t)first, (unsigned)(uintptr_t)second,
+                        (unsigned)(uintptr_t)consoleCall);
             return false;
         }
 
@@ -789,8 +803,29 @@ bool ApplyDebugMenuPatch(uintptr_t base) {
         VirtualProtect((void*)page, info.dwPageSize, oldProtect, &oldProtect);
         FlushInstructionCache(GetCurrentProcess(), (void*)page, info.dwPageSize);
 
+        const uintptr_t callPage =
+            (uintptr_t)consoleCall & ~((uintptr_t)info.dwPageSize - 1);
+        DWORD oldCallProtect = 0;
+        if (!VirtualProtect((void*)callPage, info.dwPageSize,
+                            PAGE_EXECUTE_READWRITE, &oldCallProtect)) {
+            EE_LOG_WARN("debug menu: VirtualProtect (console gate) failed (error %lu)",
+                        (unsigned long)GetLastError());
+            return false;
+        }
+        /* xor eax, eax; nop; nop; nop -> the thunk's result is 0 (false). */
+        consoleCall[0] = 0x31;
+        consoleCall[1] = 0xC0;
+        consoleCall[2] = 0x90;
+        consoleCall[3] = 0x90;
+        consoleCall[4] = 0x90;
+        VirtualProtect((void*)callPage, info.dwPageSize, oldCallProtect,
+                       &oldCallProtect);
+        FlushInstructionCache(GetCurrentProcess(), (void*)callPage,
+                              info.dwPageSize);
+
         EE_LOG_INFO("debug menu: retail gold-master flags forced off "
-                    "(PC build %08X); Backspace+Escape / Back+Start now opens it",
+                    "(PC build %08X); Backspace+Escape / Back+Start opens the "
+                    "debug menu, ~ opens the console",
                     (unsigned)nt->OptionalHeader.SizeOfImage);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
