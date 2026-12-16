@@ -18,7 +18,7 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 
 ## Screenshots
 
-**F10 settings panel:**
+**Settings panel:**
 
 ![F10 settings panel](assets/panel-1080.jpg)
 
