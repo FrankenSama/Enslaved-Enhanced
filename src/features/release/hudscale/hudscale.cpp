@@ -5619,6 +5619,31 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
         if (k > 4.0f) k = 4.0f;
 
         const float authored = *(const float*)(uintptr_t)(item + 0x10);
+        float* x  = (float*)(uintptr_t)(item + 0x00);
+        float* y  = (float*)(uintptr_t)(item + 0x04);
+        float* sx = (float*)(uintptr_t)(item + 0x10);
+        float* sy = (float*)(uintptr_t)(item + 0x14);
+        const float oldX = *x;
+        const float oldY = *y;
+        const float oldSx = *sx;
+        const float itemH = *(const float*)(uintptr_t)(item + 0x0c);
+        const float centre = (float)width * 0.5f;
+
+        /* Prompt-line state, declared before the orb-counter check so a
+           digit-only style run inside a tutorial line is not mistaken for the
+           Level Up orb counter (F-238). */
+        static float linePrevOldX = -1.0f;
+        static float linePrevNewX = 0.0f;
+        static float linePrevW = 0.0f;
+        static float lineY = 0.0f;
+        static DWORD lineTick = 0;
+        const float lineAdvance = (linePrevOldX >= 0.0f) ? (oldX - linePrevOldX)
+                                                         : 0.0f;
+        const bool sameLine = linePrevOldX >= 0.0f &&
+                              lineAdvance > 0.5f && lineAdvance < 300.0f &&
+                              fabsf(oldY - lineY) < itemH * 0.75f &&
+                              nowTick - lineTick < 100;
+
         if (authored > 0.95f && authored < 1.05f &&
             UpgradeOrbCounterNode(node)) {
             /* The Level Up flow (category wheel and upgrade tree) draws its
@@ -5628,16 +5653,27 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
                centre + 0.4984 x height in X and 0.16505 x height in Y, and the
                ink sits half the advance wide and 12.67 x k below the item Y.
                Its presence also marks both upgrade screens - the category
-               wheel has no Upgrades.* localisation keys of its own. */
-            g_upgradeUntil = nowTick + 300;
-            const float w = *(const float*)(uintptr_t)(node + 0x18);
-            const float layoutH = (float)width * 9.0f / 16.0f;
-            *(float*)(uintptr_t)(item + 0x00) =
-                (float)width * 0.5f + 0.4984f * layoutH - 0.5f * w * k;
-            *(float*)(uintptr_t)(item + 0x04) = 0.16505f * height - 12.67f * k;
-            *(float*)(uintptr_t)(item + 0x10) *= k;
-            *(float*)(uintptr_t)(item + 0x14) *= k;
-            return false;
+               wheel has no Upgrades.* localisation keys of its own.
+
+               Only the standalone chip number qualifies: it lives in the
+               top-right orb chip. A rich-text button glyph such as
+               <Styles:TutorialButtons>1<Styles:/> is also a digit-only node at
+               raw 1.0, but sits in the bottom prompt line. Without this guard
+               it was moved to the chip and armed the 300 ms upgrade latch,
+               which threw the rest of the prompt (" to open the Command Menu")
+               to the top-right of the screen. */
+            const bool orbChipRegion = oldX > (float)width * 0.55f &&
+                                       oldY < (float)height * 0.45f;
+            if (orbChipRegion) {
+                g_upgradeUntil = nowTick + 300;
+                const float w = *(const float*)(uintptr_t)(node + 0x18);
+                const float layoutH = (float)width * 9.0f / 16.0f;
+                *x = (float)width * 0.5f + 0.4984f * layoutH - 0.5f * w * k;
+                *y = 0.16505f * height - 12.67f * k;
+                *sx *= k;
+                *sy *= k;
+                return false;
+            }
         }
         const bool upgrade = nowTick < g_upgradeUntil;
         if (upgrade) {
@@ -5710,32 +5746,11 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             return false;
         }
 
-        float* x  = (float*)(uintptr_t)(item + 0x00);
-        float* y  = (float*)(uintptr_t)(item + 0x04);
-        float* sx = (float*)(uintptr_t)(item + 0x10);
-        float* sy = (float*)(uintptr_t)(item + 0x14);
-        const float oldX = *x;
-        const float oldY = *y;
-        const float oldSx = *sx;
-        const float itemH = *(const float*)(uintptr_t)(item + 0x0c);
-        const float centre = (float)width * 0.5f;
-
         /* A prompt line is several text items: "Press ", the button glyph,
            " to carry her". The game reuses one item and advances X by the
            *authored* advance, so scaling the font makes the fragments overlap,
            and lifting Y each time makes the line slope. Track the line and lay
            each fragment out along the scaled advance at one shared Y. */
-        static float linePrevOldX = -1.0f;
-        static float linePrevNewX = 0.0f;
-        static float linePrevW = 0.0f;
-        static float lineY = 0.0f;
-        static DWORD lineTick = 0;
-        const float advance = (linePrevOldX >= 0.0f) ? (oldX - linePrevOldX)
-                                                     : 0.0f;
-        const bool sameLine = linePrevOldX >= 0.0f &&
-                              advance > 0.5f && advance < 300.0f &&
-                              fabsf(oldY - lineY) < itemH * 0.75f &&
-                              nowTick - lineTick < 100;
         if (sameLine) {
             /* Continue the same line. At the 1440p reference the authored
                advance is correct; above it the scaled glyph width caps the
@@ -5744,9 +5759,9 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
                shrink with k or the half-size glyphs leave gaps that read as
                drift. */
             const float scaledPrev = linePrevW * k;
-            const float ceiling = (scaledPrev > advance) ? scaledPrev
-                                                         : advance;
-            const float scaledAdvance = advance * k;
+            const float ceiling = (scaledPrev > lineAdvance) ? scaledPrev
+                                                             : lineAdvance;
+            const float scaledAdvance = lineAdvance * k;
             const float base = (scaledAdvance > scaledPrev) ? scaledAdvance
                                                             : scaledPrev;
             /* A small proportional gap: the glyph ink is a little wider than
