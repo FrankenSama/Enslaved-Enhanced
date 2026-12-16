@@ -12,7 +12,7 @@ Drag-and-drop install, quality-of-life and visual plugin for **Enslaved: Odyssey
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (Closest equivalent to a game console's smooth framerate)
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
-- **F10 Settings panel**
+- **F10 / L3+R3 Settings panel**
 - **Startup logos skip**
 - **Optional debug menu**
 
@@ -35,12 +35,12 @@ Drag-and-drop install, quality-of-life and visual plugin for **Enslaved: Odyssey
 1. Extract the release zip into `Enslaved\Binaries\Win32` - the folder containing `Enslaved.exe`.
 2. Launch the game from Steam.
 
-No DXVK or ReShade is required. To uninstall, run `uninstall.bat` from that folder, or delete
+To uninstall, run `uninstall.bat` from that folder, or delete
 `dinput8.dll` and the `EnslavedEnhanced` folder.
 
 ## Controls
 
-- **F10** - settings panel (HUD, Display, Visuals, Panel). **Esc** closes it.
+- **F10** / **L3+R3** - settings panel (HUD, Display, Visuals, Panel). **Esc** closes it.
 - Debug menu, if enabled - Backspace+Escape (or Back+Start / Select+Start).
 
 ## Configuration and logs
