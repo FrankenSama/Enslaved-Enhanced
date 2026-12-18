@@ -17,6 +17,13 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   `WaterReflectionUnlock=0` restores the stock cadence and
   `WaterReflectionResolution=256|512|1024|2048` picks the square target size (default 1024; 256
   is stock, invalid values fall back to 1024).
+- **10-bit SDR output by default (F-242).** In windowed/borderless mode `display.asi` requests a
+  `D3DFMT_A2R10G10B10` (10 bits per channel) backbuffer with a 10-bit-dither variant of the GT7
+  post shaders (`1/1023` IGN dither, shipped in `EnslavedEnhanced\shaderinject\10bit\`). Verified
+  active in the log at 3840x2160 @144 Hz; the format falls back to 8-bit with the original
+  shaders if the driver refuses it. Ini-only off-switch: `TenBitOutput=0` under `[Display]` in
+  `EnslavedEnhanced\plugins\display.ini`, then restart (no F10 panel entry). Exclusive fullscreen
+  keeps the 8-bit backbuffer for now.
 - **Engine console unlocked by `DebugMenu=1`** (loader change, F-239; next-release docs).
 - **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph; next release).
 

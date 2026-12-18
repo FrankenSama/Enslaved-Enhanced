@@ -153,14 +153,17 @@ struct Settings {
     unsigned maxAnisotropy;          /* raise D3DSAMP_MAXANISOTROPY to this; 0/1 off */
     bool     waterReflectionUnlock;  /* raise the water reflection capture to every frame */
     unsigned waterReflectionResolution; /* square size of the reflection target; 256 = stock */
+    bool     tenBitOutput;           /* request a 10-bit SDR backbuffer (A2R10G10B10) */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
-   anisotropic filtering, the every-frame water reflection and a 1024x1024
-   water reflection target (MaxAnisotropy=0, WaterReflectionUnlock=0 and
-   WaterReflectionResolution=256 turn them off / restore stock). */
+   anisotropic filtering, the every-frame water reflection, a 1024x1024 water
+   reflection target and 10-bit SDR output (MaxAnisotropy=0,
+   WaterReflectionUnlock=0, WaterReflectionResolution=256 and TenBitOutput=0
+   turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
-                        1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024 };
+                        1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true };
+bool g_tenBitActive = false; /* true only when the live backbuffer really is 10-bit */
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
 struct VisualSettings {
@@ -1644,6 +1647,33 @@ void InstallBorderlessSubclass(HWND window) {
 
 void HookDevice(IDirect3DDevice9* device);
 
+/* Re-reads the real backbuffer format after CreateDevice/Reset. The 10-bit
+   dither shader blobs are only selected while this reports A2R10G10B10, so a
+   refused 10-bit request falls back cleanly to the 8-bit blobs. */
+void UpdateTenBitState(IDirect3DDevice9* device, const char* where) {
+    bool active = false;
+    D3DFORMAT format = D3DFMT_UNKNOWN;
+    IDirect3DSurface9* surface = NULL;
+    if (device &&
+        SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &surface)) &&
+        surface) {
+        D3DSURFACE_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        if (SUCCEEDED(surface->GetDesc(&desc))) {
+            format = desc.Format;
+            active = format == D3DFMT_A2R10G10B10;
+        }
+        surface->Release();
+    }
+    if (g_settings.enabled && g_settings.tenBitOutput) {
+        Log(active ? EE_LEVEL_INFO : EE_LEVEL_WARN,
+            "display: %s: backbuffer format=%u (35 = A2R10G10B10), 10-bit SDR "
+            "output %s", where, (unsigned)format,
+            active ? "active" : "unavailable (8-bit fallback)");
+    }
+    g_tenBitActive = active;
+}
+
 HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
                                              D3DDEVTYPE type, HWND window,
                                              DWORD behaviorFlags,
@@ -1673,6 +1703,31 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
 
         DescribeParameters("device creation requested", parameters);
         adjusted = ApplyDisplaySettings(self, adapter, parameters, "device creation");
+        if (g_settings.tenBitOutput) {
+            D3DDISPLAYMODE desktop;
+            ZeroMemory(&desktop, sizeof(desktop));
+            if (!parameters->Windowed) {
+                Log(EE_LEVEL_WARN, "display: TenBitOutput=1 is only wired for "
+                    "windowed/borderless mode - keeping the game's 8-bit "
+                    "backbuffer in exclusive fullscreen");
+            } else if (FAILED(self->GetAdapterDisplayMode(adapter, &desktop))) {
+                Log(EE_LEVEL_WARN, "display: TenBitOutput: could not read the "
+                    "desktop mode - keeping the game's 8-bit backbuffer");
+            } else if (FAILED(self->CheckDeviceType(
+                           adapter, type, desktop.Format,
+                           D3DFMT_A2R10G10B10, TRUE))) {
+                Log(EE_LEVEL_WARN, "display: TenBitOutput: an A2R10G10B10 "
+                    "windowed backbuffer is not supported over adapter format "
+                    "%u - keeping the game's 8-bit backbuffer",
+                    (unsigned)desktop.Format);
+            } else if (parameters->BackBufferFormat != D3DFMT_A2R10G10B10) {
+                Log(EE_LEVEL_INFO, "display: TenBitOutput: backbuffer format "
+                    "%u -> D3DFMT_A2R10G10B10 (35)",
+                    (unsigned)parameters->BackBufferFormat);
+                parameters->BackBufferFormat = D3DFMT_A2R10G10B10;
+                adjusted = true;
+            }
+        }
         if (adjusted) {
             Log(EE_LEVEL_INFO, "display: device creation adjusted");
         }
@@ -1789,6 +1844,7 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
             Log(EE_LEVEL_INFO, "display: device created, displaying %ux%u @%uHz",
                 mode.Width, mode.Height, mode.RefreshRate);
         }
+        UpdateTenBitState(*device, "device creation");
 
         HookDevice(*device);
     }
@@ -1813,6 +1869,13 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     if (g_settings.enabled && parameters) {
         DescribeParameters("reset requested", parameters);
         ApplyResetSettings(self, parameters, "the game");
+        if (g_settings.tenBitOutput && g_tenBitActive && parameters->Windowed &&
+            parameters->BackBufferFormat != D3DFMT_A2R10G10B10) {
+            Log(EE_LEVEL_INFO, "display: TenBitOutput: reset backbuffer format "
+                "%u -> D3DFMT_A2R10G10B10 (35)",
+                (unsigned)parameters->BackBufferFormat);
+            parameters->BackBufferFormat = D3DFMT_A2R10G10B10;
+        }
         DescribeParameters("reset applied", parameters);
 
         g_activeWidth = parameters->BackBufferWidth;
@@ -1837,6 +1900,7 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     const HRESULT result = g_realReset(self, parameters);
     g_insideReset = false;
     if (SUCCEEDED(result)) {
+        UpdateTenBitState(self, "reset");
         /* D3D9 shader objects survive Reset (they are not default-pool
            resources). Keep the post-shader registry, otherwise the tonemap
            constant stops being injected after an alt-tab or resolution change.
@@ -2531,6 +2595,23 @@ bool ReadWholeFile(const char* path, std::vector<unsigned char>* out) {
 /* Replacement blobs are keyed by the FNV-1a hash of the original token stream
    and shipped as EnslavedEnhanced\shaderinject\<hash>.bin. Missing or malformed
    files fall back to the original shader. */
+bool ReadShaderReplacementFile(const char* path, std::vector<unsigned char>* out) {
+    if (!ReadWholeFile(path, out)) {
+        return false;
+    }
+    if (out->size() < 16 || (out->size() & 3) != 0) {
+        out->clear();
+        return false;
+    }
+    unsigned first = (unsigned)(*out)[0] | ((unsigned)(*out)[1] << 8) |
+                     ((unsigned)(*out)[2] << 16) | ((unsigned)(*out)[3] << 24);
+    if (first != 0xFFFF0300u && first != 0xFFFE0300u) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
 bool FindShaderReplacement(unsigned hash, std::vector<unsigned char>* out) {
     static char dir[MAX_PATH] = {0};
     static bool dirReady = false;
@@ -2549,22 +2630,26 @@ bool FindShaderReplacement(unsigned hash, std::vector<unsigned char>* out) {
     if (!dir[0]) {
         return false;
     }
+    /* 10-bit SDR backbuffers need the post shaders' IGN dither at 1/1023
+       instead of 1/255 (F-242). They live in shaderinject\10bit\; every other
+       shader and an 8-bit fallback still reads the normal folder. */
+    if (g_tenBitActive) {
+        char tenFile[MAX_PATH];
+        sprintf_s(tenFile, sizeof(tenFile), "%s\\10bit\\%08X.bin", dir, hash);
+        if (ReadShaderReplacementFile(tenFile, out)) {
+            static unsigned loggedTenBit = 0;
+            if (loggedTenBit < 6) {
+                ++loggedTenBit;
+                Log(EE_LEVEL_INFO, "display: using 10-bit shader blob %08X "
+                    "(%u bytes)", hash, (unsigned)out->size());
+            }
+            return true;
+        }
+        out->clear();
+    }
     char file[MAX_PATH];
     sprintf_s(file, sizeof(file), "%s\\%08X.bin", dir, hash);
-    if (!ReadWholeFile(file, out)) {
-        return false;
-    }
-    if (out->size() < 16 || (out->size() & 3) != 0) {
-        out->clear();
-        return false;
-    }
-    unsigned first = (unsigned)(*out)[0] | ((unsigned)(*out)[1] << 8) |
-                     ((unsigned)(*out)[2] << 16) | ((unsigned)(*out)[3] << 24);
-    if (first != 0xFFFF0300u && first != 0xFFFE0300u) {
-        out->clear();
-        return false;
-    }
-    return true;
+    return ReadShaderReplacementFile(file, out);
 }
 
 /* The Visuals tab in hudgui writes visual.ini; the display plugin injects
@@ -3355,6 +3440,9 @@ const char* kDefaultIni =
     "; Square water reflection target resolution: 256 = stock, 512, 1024 or 2048.\r\n"
     "WaterReflectionResolution=1024\r\n"
     "\r\n"
+    "; 1 = 10-bit SDR backbuffer (A2R10G10B10) in windowed/borderless mode (default); 0 = stock 8-bit.\r\n"
+    "TenBitOutput=1\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -3476,6 +3564,9 @@ void LoadSettings(const std::string& path) {
         g_settings.waterReflectionResolution = 1024;
     }
 
+    g_settings.tenBitOutput =
+        GetPrivateProfileIntA("Display", "TenBitOutput", 1, ini) != 0;
+
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
             "ignoring the one that was given");
@@ -3528,6 +3619,9 @@ void LogSettings() {
         g_settings.waterReflectionResolution,
         g_settings.waterReflectionResolution,
         g_settings.waterReflectionResolution == 256 ? " (stock)" : "");
+    Log(EE_LEVEL_INFO, "display: 10-bit SDR output: %s",
+        g_settings.tenBitOutput ? "enabled (TenBitOutput=1)"
+                                : "disabled (TenBitOutput=0)");
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");
