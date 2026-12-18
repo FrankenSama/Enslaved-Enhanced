@@ -7,6 +7,17 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Added
 
+- **Massive-LOD buildings always high-detail (F-244).** The static-mesh proxy constructor hook
+  now detects every Massive-LOD parent generically by `MassiveLODDistance > 0` (children are
+  linked through `ReplacementPrimitive`) and raises the switch distance to `FLT_MAX` before the
+  renderer builds its visibility cache. The low-detail placeholder parent is never drawn while
+  its high-detail child set exists, so buildings keep their full-detail pieces at every distance
+  across all chapters, streamed `*_LOD` sublevels and DLC; ordinary LOD-named meshes with
+  `MassiveLODDistance=0` are untouched. Enabled by default for existing configs; ini-only
+  off-switch `MassiveLodHighDetail=0` under `[Display]` in `EnslavedEnhanced\plugins\display.ini`
+  (restart required, no F10 panel entry). The Chapter 3 view draws up to 544 child components
+  instead of 9 placeholders, measured about 4-6% lower FPS at 4K in that view; the toggle is
+  intended for lower-end machines.
 - **Every-frame water reflections at 1024x1024 (F-240, F-241).** `display.asi` hooks the game's
   `SceneCaptureReflectComponent` probe factory, raises the water reflection capture's `FrameRate`
   before its render probe is built (so the target updates every frame instead of landing on
