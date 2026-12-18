@@ -152,13 +152,15 @@ struct Settings {
     float    fovMax;                 /* ceiling for the Hor+ mapping */
     unsigned maxAnisotropy;          /* raise D3DSAMP_MAXANISOTROPY to this; 0/1 off */
     bool     waterReflectionUnlock;  /* raise the water reflection capture to every frame */
+    unsigned waterReflectionResolution; /* square size of the reflection target; 256 = stock */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
-   anisotropic filtering and the every-frame water reflection (MaxAnisotropy=0
-   and WaterReflectionUnlock=0 turn them off). */
+   anisotropic filtering, the every-frame water reflection and a 1024x1024
+   water reflection target (MaxAnisotropy=0, WaterReflectionUnlock=0 and
+   WaterReflectionResolution=256 turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
-                        1, 65.0f, 100, 0.0f, 90.0f, 16, true };
+                        1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024 };
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
 struct VisualSettings {
@@ -662,28 +664,69 @@ bool InstallFovHook(uintptr_t base) {
     return true;
 }
 
-/* ---- water reflection cadence (F-240) --------------------------------------
+/* ---- water reflection cadence and resolution (F-240, F-241) ----------------
    The planar water reflection is rendered by the game's SceneCaptureReflectActor
-   into the 256x256 rt_waterRef2 target. USceneCaptureComponent::FrameRate (+0x64)
-   is cached by the render-thread probe as TimeBetweenCaptures = 1/FrameRate
-   (+0x3C), built in USceneCaptureReflectComponent::CreateSceneCaptureProbe
-   (RVA 0x005A11F0, vtable slot +0x160). The stock FrameRate is 40, so the
-   0.025 s gate quantises to every 4th frame (~30 Hz) at 120 fps. Raising the
-   component's FrameRate just before the probe is built makes the probe update
-   every frame without touching the render-thread object directly.
+   into the rt_waterRef2 target (stock 256x256). USceneCaptureComponent::FrameRate
+   (+0x64) is cached by the render-thread probe as TimeBetweenCaptures =
+   1/FrameRate (+0x3C), built in USceneCaptureReflectComponent::
+   CreateSceneCaptureProbe (RVA 0x005A11F0, vtable slot +0x160). The stock
+   FrameRate is 40, so the 0.025 s gate quantises to every 4th frame (~30 Hz) at
+   120 fps. Raising the component's FrameRate just before the probe is built
+   makes the probe update every frame without touching the render-thread object.
+   For resolution (F-241) the component's TextureTarget (+0x7c) is a
+   UTextureRenderTarget2D (vtable RVA 0x01789640). Writing its SizeX/SizeY
+   (+0xE8/+0xEC) and calling UTexture::UpdateResource (vtable slot 75, RVA
+   0x00322840) rebuilds its render target resource at the new size on the game
+   thread; the probe and materials keep pointing at the same UTexture object.
    The entry bytes are `push ebp; mov ebp,esp; and esp,-16` (6 position-
    independent bytes), so they can be moved into the trampoline. */
 const uintptr_t kRvaCreateReflectProbe = 0x005A11F0;
 const size_t    kCreateReflectProbeBytes = 6;
+const uintptr_t kRvaTextureRenderTarget2dVtable = 0x01789640;
+const uintptr_t kRvaTextureUpdateResource = 0x00322840;
 const float     kWaterReflectionFrameRate = 1000.0f;
 
 typedef void* (__fastcall *CreateReflectProbeFn)(void* self, void* unused);
+typedef void (__fastcall *UpdateTextureResourceFn)(void* self, void* unused);
 CreateReflectProbeFn g_realCreateReflectProbe = NULL;
+void* g_textureRenderTarget2dVtable = NULL;
+void* g_textureUpdateResource = NULL;
 
 void* __fastcall CreateReflectProbeDetour(void* self, void* unused) {
-    if (g_settings.enabled && g_settings.waterReflectionUnlock && self) {
+    if (g_settings.enabled && self) {
         __try {
-            *(float*)((unsigned char*)self + 0x64) = kWaterReflectionFrameRate;
+            if (g_settings.waterReflectionUnlock) {
+                *(float*)((unsigned char*)self + 0x64) =
+                    kWaterReflectionFrameRate;
+            }
+            if (g_settings.waterReflectionResolution != 256) {
+                unsigned char* target =
+                    *(unsigned char**)((unsigned char*)self + 0x7c);
+                if (target && *(void**)target == g_textureRenderTarget2dVtable) {
+                    unsigned char* vt = *(unsigned char**)target;
+                    void* update = *(void**)(vt + 75 * 4);
+                    if (update && update == g_textureUpdateResource) {
+                        unsigned* sizeX = (unsigned*)(target + 0xe8);
+                        unsigned* sizeY = (unsigned*)(target + 0xec);
+                        const unsigned wanted =
+                            g_settings.waterReflectionResolution;
+                        if (*sizeX != wanted || *sizeY != wanted) {
+                            const unsigned oldX = *sizeX;
+                            const unsigned oldY = *sizeY;
+                            *sizeX = wanted;
+                            *sizeY = wanted;
+                            ((UpdateTextureResourceFn)update)(target, NULL);
+                            static unsigned loggedResizes = 0;
+                            if (loggedResizes < 4) {
+                                ++loggedResizes;
+                                Log(EE_LEVEL_INFO, "display: water reflection "
+                                    "target %ux%u -> %ux%u", oldX, oldY,
+                                    wanted, wanted);
+                            }
+                        }
+                    }
+                }
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -694,9 +737,14 @@ void* __fastcall CreateReflectProbeDetour(void* self, void* unused) {
 }
 
 bool InstallWaterReflectionHook(uintptr_t base) {
-    if (!g_settings.enabled || !g_settings.waterReflectionUnlock) {
-        Log(EE_LEVEL_INFO, "display: WaterReflectionUnlock=0 - the water "
-            "reflection capture cadence is left alone");
+    const bool wantCadence = g_settings.waterReflectionUnlock;
+    const bool wantResolution = g_settings.waterReflectionResolution != 256;
+    if (!g_settings.enabled || (!wantCadence && !wantResolution)) {
+        Log(EE_LEVEL_INFO, "display: water reflection hook off "
+            "(WaterReflectionUnlock=%d, WaterReflectionResolution=%u) - the "
+            "game's stock reflection cadence and target size are left alone",
+            g_settings.waterReflectionUnlock ? 1 : 0,
+            g_settings.waterReflectionResolution);
         return true;
     }
     if (!base) {
@@ -711,7 +759,7 @@ bool InstallWaterReflectionHook(uintptr_t base) {
         if (target[i] != expected[i]) {
             Log(EE_LEVEL_WARN, "display: %08X does not start like the reflection "
                 "probe factory this was written against - water reflections are "
-                "left at the stock cadence", (unsigned)(uintptr_t)target);
+                "left untouched", (unsigned)(uintptr_t)target);
             return false;
         }
     }
@@ -721,13 +769,19 @@ bool InstallWaterReflectionHook(uintptr_t base) {
                                             kCreateReflectProbeBytes);
     if (!trampoline) {
         Log(EE_LEVEL_WARN, "display: could not hook the reflection probe "
-            "factory - water reflections are left at the stock cadence");
+            "factory - water reflections are left untouched");
         return false;
     }
     g_realCreateReflectProbe = (CreateReflectProbeFn)trampoline;
-    Log(EE_LEVEL_INFO, "display: water reflection unlock on: probe factory at "
-        "%08X hooked (original %p), capture FrameRate %.0f",
-        (unsigned)(uintptr_t)target, trampoline, kWaterReflectionFrameRate);
+    g_textureRenderTarget2dVtable =
+        (void*)(base + kRvaTextureRenderTarget2dVtable);
+    g_textureUpdateResource = (void*)(base + kRvaTextureUpdateResource);
+    Log(EE_LEVEL_INFO, "display: water reflection hook on: probe factory at "
+        "%08X hooked (original %p), cadence=%s, target=%ux%u", 
+        (unsigned)(uintptr_t)target, trampoline,
+        wantCadence ? "every frame" : "stock 40 Hz",
+        g_settings.waterReflectionResolution,
+        g_settings.waterReflectionResolution);
     return true;
 }
 
@@ -3298,6 +3352,9 @@ const char* kDefaultIni =
     "; 1 = update the water reflection every frame; 0 = the game's stock 40 Hz capture cadence.\r\n"
     "WaterReflectionUnlock=1\r\n"
     "\r\n"
+    "; Square water reflection target resolution: 256 = stock, 512, 1024 or 2048.\r\n"
+    "WaterReflectionResolution=1024\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -3407,6 +3464,17 @@ void LoadSettings(const std::string& path) {
 
     g_settings.waterReflectionUnlock =
         GetPrivateProfileIntA("Display", "WaterReflectionUnlock", 1, ini) != 0;
+    g_settings.waterReflectionResolution = (unsigned)GetPrivateProfileIntA(
+        "Display", "WaterReflectionResolution", 1024, ini);
+    if (g_settings.waterReflectionResolution != 256 &&
+        g_settings.waterReflectionResolution != 512 &&
+        g_settings.waterReflectionResolution != 1024 &&
+        g_settings.waterReflectionResolution != 2048) {
+        Log(EE_LEVEL_WARN, "display: WaterReflectionResolution=%u is not 256, "
+            "512, 1024 or 2048 - using 1024",
+            g_settings.waterReflectionResolution);
+        g_settings.waterReflectionResolution = 1024;
+    }
 
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
@@ -3456,6 +3524,10 @@ void LogSettings() {
         g_settings.waterReflectionUnlock
             ? "every frame (WaterReflectionUnlock=1)"
             : "the game's stock 40 Hz capture cadence (WaterReflectionUnlock=0)");
+    Log(EE_LEVEL_INFO, "display: water reflection target: %ux%u%s",
+        g_settings.waterReflectionResolution,
+        g_settings.waterReflectionResolution,
+        g_settings.waterReflectionResolution == 256 ? " (stock)" : "");
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");
