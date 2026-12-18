@@ -191,12 +191,16 @@ struct VisualSettings {
     float shadowSlopeBias;  /* receiver-side slope-scaled shadow bias */
     float mipBias;          /* negative texture LOD bias */
     float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
+    int   modelLodBias;     /* -3 highest detail .. +3 lowest detail; 0 = stock */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0f, 0.0f, 0.0f, 0.0f };
+                             0.0f, 0.0f, 0.0f, 0.0f, 0 };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
+
+/* Recorded by EEPluginInitialize; the RVAs below are relative to it. */
+uintptr_t g_mainBase = 0;
 
 /* Post-process shader handles whose constant c10 is ours. Declared here
    because ResetDetour clears the list; the helpers live with the replacement
@@ -233,6 +237,7 @@ IDirect3DPixelShader9* g_motionShaders[8] = { NULL };
 unsigned g_motionShaderCount = 0;
 
 void ReleaseShadowBlurTextures();
+void UpdateStaticModelLodBias(int oldBias, int newBias);
 
 void ReadVisualsIni(bool force = false) {
     if (g_visualsIniPath.empty()) {
@@ -404,6 +409,18 @@ void ReadVisualsIni(bool force = false) {
     }
     if (g_visuals.mipBias > 1.0f) {
         g_visuals.mipBias = 1.0f;
+    }
+    int newModelLodBias = GetPrivateProfileIntA(
+        "Visuals", "ModelLodBias", 0, g_visualsIniPath.c_str());
+    if (newModelLodBias < -3) {
+        newModelLodBias = -3;
+    }
+    if (newModelLodBias > 3) {
+        newModelLodBias = 3;
+    }
+    if (newModelLodBias != g_visuals.modelLodBias) {
+        UpdateStaticModelLodBias(g_visuals.modelLodBias, newModelLodBias);
+        g_visuals.modelLodBias = newModelLodBias;
     }
     GetPrivateProfileStringA("Visuals", "Sharpen", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
@@ -1240,9 +1257,6 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
    any more, so there is nothing to correct afterwards. */
 const uintptr_t kRvaDeviceVtable = 0x01CA7298;
 
-/* Recorded by EEPluginInitialize; the RVAs above are relative to it. */
-uintptr_t g_mainBase = 0;
-
 /* ---- the size the engine itself believes (F-046) ---------------------------
    F-045 proved where the fault is. Moving FD3D9Viewport (the renderer's own
    view; SizeX at +0x10) makes the 3D scene cover the backbuffer, but the engine
@@ -1420,6 +1434,317 @@ bool InstallResizeViewportHook() {
         "is hooked (original %p)", kVtableDeviceResizeViewport, (void*)vtable,
         previous);
     return true;
+}
+
+/* ---- model LOD bias (F-245) -------------------------------------------------
+   The Visuals-tab "Model LOD bias" slider moves model detail from -3 (highest)
+   through 0 (stock) to +3 (lowest). It drives the two engine levers that exist
+   in this build:
+
+   - Static meshes: at scene-proxy creation, FStaticMeshSceneProxy's constructor
+     calls FPrimitiveSceneInfo vtable slot 2 (RVA 0x00685B40) to build the LOD
+     elements. That routine reads `sceneInfo+0xb0` (UStaticMesh) and either the
+     1-based `sceneInfo+0xc8` ForcedLodModel or, for automatic selection, builds
+     per-LOD distance ranges from `UStaticMesh::LODDistanceRatio` (+0x50) and
+     the 2000-unit base (+0x54): range(i) = [i * 2000 * ratio / N,
+     (i + 1) * 2000 * ratio / N], last upper bound +inf. The ranges are squared
+     into each 0x100-byte LOD element stored on the proxy (`proxy+0x10` array,
+     `proxy+0x14` count; element `+0xd4` lower squared distance, `+0xd8` upper
+     squared distance, `+0xdc` proxy, `+0xe8` LOD index). Scaling the ratio by
+     2^-bias shifts every LOD switch distance by that factor (bias -3 = 8x
+     farther = higher detail; +3 = 1/8 = lower detail sooner).
+
+     New/streamed proxies are handled by hooking RVA 0x00685B40 and scaling
+     `mesh+0x50` only around the original call (restored afterwards, so the
+     shared UStaticMesh asset is never left modified). Existing live proxies are
+     updated immediately when the slider changes by multiplying every LOD
+     element's `+0xd4`/`+0xd8` squared thresholds by (newScale/oldScale)^2,
+     enumerated from the live StaticMeshComponents in GObjObjects (RVA
+     0x0202B984) and validated against the FStaticMeshSceneProxy vtable (RVA
+     0x01947CA4) and the element's back-pointer at `+0xdc`.
+
+   - Skeletal meshes: `USkeletalMeshComponent::UpdateLODStatus` (RVA 0x00A33BC0)
+     adds the global `FSystemSettings::SkeletalMeshLODBias` at RVA 0x02034448
+     + 0x60 to the distance-derived LOD index. Its boot value (owner's
+     MonkeyEngine.ini profile: -1) is captured once on the first Present and the
+     slider adds its bias (clamped to -4..+4) live to that base. */
+
+const uintptr_t kRvaStaticMeshDraw = 0x00685B40;
+const size_t    kStaticMeshDrawBytes = 12;
+const uintptr_t kRvaStaticMeshProxyVtable = 0x01947CA4;
+const uintptr_t kRvaObjectArray = 0x0202B984;
+const uintptr_t kRvaSystemSettings = 0x02034448;
+const size_t    kSystemSettingsSkeletalMeshLodBias = 0x60;
+
+bool ReadObjectName(const void* object, char* out, size_t outSize);
+
+typedef void (__fastcall *StaticMeshDrawFn)(void* self, void* unused,
+                                            void* drawList);
+StaticMeshDrawFn g_realStaticMeshDraw = NULL;
+bool g_skeletalLodBiasCaptured = false;
+int  g_skeletalLodBiasBase = 0;
+int  g_skeletalLodBiasApplied = 0x7fffffff;
+
+float ModelLodDistanceScale(int bias) {
+    if (bias < 0) {
+        return (float)(1u << (-bias));          /* -3 -> 8x, -1 -> 2x */
+    }
+    if (bias > 0) {
+        return 1.0f / (float)(1u << bias);      /* +3 -> 1/8, +1 -> 1/2 */
+    }
+    return 1.0f;
+}
+
+void __fastcall StaticMeshDrawDetour(void* self, void* unused, void* drawList) {
+    if (!g_realStaticMeshDraw) {
+        return;
+    }
+    void* mesh = NULL;
+    float stockRatio = 0.0f;
+    bool scaled = false;
+    const int bias = g_visuals.modelLodBias;
+    if (bias != 0 && self) {
+        __try {
+            mesh = *(void* const*)((const unsigned char*)self + 0xb0);
+            if (mesh) {
+                float* ratio = (float*)((unsigned char*)mesh + 0x50);
+                stockRatio = *ratio;
+                *ratio = stockRatio * ModelLodDistanceScale(bias);
+                scaled = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            scaled = false;
+        }
+    }
+    if (scaled) {
+        __try {
+            g_realStaticMeshDraw(self, unused, drawList);
+        } __finally {
+            *(float*)((unsigned char*)mesh + 0x50) = stockRatio;
+        }
+    } else {
+        g_realStaticMeshDraw(self, unused, drawList);
+    }
+}
+
+bool InstallModelLodBiasHook() {
+    if (!g_mainBase) {
+        return false;
+    }
+    unsigned char* target = (unsigned char*)(g_mainBase + kRvaStaticMeshDraw);
+    static const unsigned char expected[12] = {
+        0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0, 0x81, 0xec, 0x44, 0x01, 0x00, 0x00
+    };
+    for (int i = 0; i < 12; ++i) {
+        if (target[i] != expected[i]) {
+            Log(EE_LEVEL_WARN, "display: %08X does not start like the static-mesh "
+                "LOD draw routine this was written against - the Model LOD bias "
+                "slider will not affect new static mesh proxies",
+                (unsigned)(uintptr_t)target);
+            return false;
+        }
+    }
+    void* trampoline = hook::InstallJmpHook(target,
+                                            (void*)&StaticMeshDrawDetour,
+                                            kStaticMeshDrawBytes);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: could not hook the static-mesh LOD draw "
+            "routine - the Model LOD bias slider will not affect new static mesh "
+            "proxies");
+        return false;
+    }
+    g_realStaticMeshDraw = (StaticMeshDrawFn)trampoline;
+    Log(EE_LEVEL_INFO, "display: model LOD bias hook on: static-mesh draw at "
+        "%08X hooked (original %p)", (unsigned)(uintptr_t)target, trampoline);
+    return true;
+}
+
+void* FindStaticMeshComponentClass() {
+    static void* cached = NULL;
+    if (cached) {
+        return cached;
+    }
+    if (!g_mainBase) {
+        return NULL;
+    }
+    __try {
+        const unsigned char* table =
+            (const unsigned char*)(g_mainBase + kRvaObjectArray);
+        const unsigned char* const* objects =
+            *(const unsigned char* const* const*)table;
+        const unsigned count = *(const unsigned*)(table + 4);
+        if (!objects || count > 2000000) {
+            return NULL;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned char* obj = objects[i];
+            if (!obj) {
+                continue;
+            }
+            char name[64];
+            if (!ReadObjectName(obj, name, sizeof(name)) ||
+                strcmp(name, "StaticMeshComponent") != 0) {
+                continue;
+            }
+            const unsigned char* cls =
+                *(const unsigned char* const*)(obj + 0x30);
+            char clsName[64];
+            if (cls && ReadObjectName(cls, clsName, sizeof(clsName)) &&
+                strcmp(clsName, "Class") == 0) {
+                cached = (void*)obj;
+                return cached;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return NULL;
+}
+
+struct SmcClassCacheEntry {
+    void* cls;
+    unsigned char isSmc;
+};
+SmcClassCacheEntry g_smcClassCache[2048];
+
+bool IsStaticMeshComponentClass(void* cls) {
+    if (!cls) {
+        return false;
+    }
+    void* root = FindStaticMeshComponentClass();
+    if (!root) {
+        return false;
+    }
+    if (cls == root) {
+        return true;
+    }
+    unsigned slot = ((unsigned)((uintptr_t)cls >> 4)) & 2047u;
+    for (unsigned n = 0; n < 2048; ++n) {
+        SmcClassCacheEntry* entry = &g_smcClassCache[slot];
+        if (entry->cls == cls) {
+            return entry->isSmc != 0;
+        }
+        if (!entry->cls) {
+            bool isSmc = false;
+            void* cur = cls;
+            for (int depth = 0; depth < 32 && cur; ++depth) {
+                if (cur == root) {
+                    isSmc = true;
+                    break;
+                }
+                void* super =
+                    *(void* const*)((const unsigned char*)cur + 0x38);
+                if (!super || super == cur) {
+                    break;
+                }
+                cur = super;
+            }
+            entry->cls = cls;
+            entry->isSmc = isSmc ? 1 : 0;
+            return isSmc;
+        }
+        slot = (slot + 1) & 2047u;
+    }
+    return false;
+}
+
+unsigned ScaleLiveStaticMeshLodRanges(float factorSq) {
+    if (!g_mainBase || factorSq == 1.0f) {
+        return 0;
+    }
+    unsigned updated = 0;
+    __try {
+        const unsigned char* table =
+            (const unsigned char*)(g_mainBase + kRvaObjectArray);
+        const unsigned char* const* objects =
+            *(const unsigned char* const* const*)table;
+        const unsigned count = *(const unsigned*)(table + 4);
+        if (!objects || count > 2000000 || !FindStaticMeshComponentClass()) {
+            return 0;
+        }
+        const void* proxyVtable =
+            (const void*)(g_mainBase + kRvaStaticMeshProxyVtable);
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned char* obj = objects[i];
+            if (!obj) {
+                continue;
+            }
+            void* cls = *(void* const*)(obj + 0x30);
+            if (!IsStaticMeshComponentClass(cls)) {
+                continue;
+            }
+            const unsigned char* proxy =
+                *(const unsigned char* const*)(obj + 0x54);
+            if (!proxy || *(const void* const*)proxy != proxyVtable) {
+                continue;
+            }
+            const unsigned char* data =
+                *(const unsigned char* const*)(proxy + 0x10);
+            const unsigned elemCount = *(const unsigned*)(proxy + 0x14);
+            if (!data || elemCount == 0 || elemCount > 64) {
+                continue;
+            }
+            for (unsigned e = 0; e < elemCount; ++e) {
+                const unsigned char* elem =
+                    *(const unsigned char* const*)(data + e * 4);
+                if (!elem ||
+                    *(const unsigned char* const*)(elem + 0xdc) != proxy) {
+                    continue;
+                }
+                float* lower = (float*)((unsigned char*)elem + 0xd4);
+                float* upper = (float*)((unsigned char*)elem + 0xd8);
+                if (*lower != 0.0f) {
+                    *lower *= factorSq;
+                }
+                if (*upper != 0.0f) {
+                    *upper *= factorSq;
+                }
+            }
+            ++updated;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return updated;
+}
+
+void UpdateStaticModelLodBias(int oldBias, int newBias) {
+    if (oldBias < -3) oldBias = -3;
+    if (oldBias > 3) oldBias = 3;
+    if (newBias < -3) newBias = -3;
+    if (newBias > 3) newBias = 3;
+    const float oldScale = ModelLodDistanceScale(oldBias);
+    const float newScale = ModelLodDistanceScale(newBias);
+    if (oldScale == newScale || !g_mainBase) {
+        return;
+    }
+    const float ratio = newScale / oldScale;
+    const unsigned updated = ScaleLiveStaticMeshLodRanges(ratio * ratio);
+    Log(EE_LEVEL_INFO, "display: model LOD bias %d: static LOD ranges x%g "
+        "(%u live proxies updated)", newBias, newScale, updated);
+}
+
+void ApplySkeletalModelLodBias(int bias) {
+    if (!g_mainBase) {
+        return;
+    }
+    if (bias < -3) bias = -3;
+    if (bias > 3) bias = 3;
+    int* skeletal = (int*)(g_mainBase + kRvaSystemSettings +
+                           kSystemSettingsSkeletalMeshLodBias);
+    if (!g_skeletalLodBiasCaptured) {
+        g_skeletalLodBiasBase = *skeletal;
+        g_skeletalLodBiasCaptured = true;
+    }
+    int target = g_skeletalLodBiasBase + bias;
+    if (target < -4) target = -4;
+    if (target > 4) target = 4;
+    if (*skeletal != target) {
+        *skeletal = target;
+    }
+    g_skeletalLodBiasApplied = bias;
+    if (bias != 0 || target != g_skeletalLodBiasBase) {
+        Log(EE_LEVEL_INFO, "display: model LOD bias %d: skeletal LOD bias "
+            "%d -> %d", bias, g_skeletalLodBiasBase, target);
+    }
 }
 
 /* ---- static-mesh proxy constructor hooks (F-243 foliage, F-244 Massive LOD) -
@@ -2662,6 +2987,10 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
     if (visualsNow - g_lastVisualsRead > 250) {
         g_lastVisualsRead = visualsNow;
         ReadVisualsIni();
+    }
+    if (g_mainBase && (!g_skeletalLodBiasCaptured ||
+                       g_skeletalLodBiasApplied != g_visuals.modelLodBias)) {
+        ApplySkeletalModelLodBias(g_visuals.modelLodBias);
     }
     /* The Hor+ value depends on the render aspect. Recompute it whenever the
        size the patch decided changes; Present is the one place that sees every
@@ -3939,6 +4268,8 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MipBias", "0.0",
                                    g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ModelLodBias", "0",
+                                   g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "Sharpen", "0.0",
                                    g_visualsIniPath.c_str());
     }
@@ -4000,6 +4331,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
        copies them keeps every visibility entry in the wanted state from the
        first level onward. */
     InstallStaticMeshProxyHooks();
+
+    /* Model LOD bias: static-mesh draw hook for live LOD distance scaling;
+       the skeletal half of the slider writes FSystemSettings live. */
+    InstallModelLodBiasHook();
 
     /* Both resize entries are patched here, at plugin start, while the process
        still has one thread and no device: nothing can be inside them yet. */

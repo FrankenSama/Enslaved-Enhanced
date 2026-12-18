@@ -7,6 +7,15 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Added
 
+- **Model LOD bias slider (F-245).** The F10 **Visuals** page gains **Models > Model LOD bias**
+  (`-3` highest detail .. `0` stock .. `+3` lowest, live), saved as `ModelLodBias` in
+  `EnslavedEnhanced\plugins\visuals.ini` (default 0; Reset category resets it). `display.asi`
+  hooks the static-mesh LOD setup routine (`FPrimitiveSceneInfo` vtable slot 2, RVA `0x685B40`)
+  to scale static-mesh LOD distance ranges by `2^-bias` for new/streamed proxies, and scales the
+  squared distance thresholds on live proxies immediately when the slider changes. The same
+  slider adds its bias to `FSystemSettings::SkeletalMeshLODBias` for skeletal/character LODs.
+  Only models authored with multiple LODs change; most Enslaved static meshes are single-LOD,
+  and Massive-LOD buildings remain governed by `MassiveLodHighDetail`.
 - **Massive-LOD buildings always high-detail (F-244).** The static-mesh proxy constructor hook
   now detects every Massive-LOD parent generically by `MassiveLODDistance > 0` (children are
   linked through `ReplacementPrimitive`) and raises the switch distance to `FLT_MAX` before the

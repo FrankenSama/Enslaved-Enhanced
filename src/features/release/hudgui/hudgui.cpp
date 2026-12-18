@@ -400,9 +400,10 @@ struct VisualValues {
     float bloomKaris;
     float bloomStrength;
     float mipBias;
+    int modelLodBias;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0 };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0 };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -441,6 +442,14 @@ void LoadVisualValues() {
     }
     if (g_visualValues.mipBias > 1.0f) {
         g_visualValues.mipBias = 1.0f;
+    }
+    g_visualValues.modelLodBias = GetPrivateProfileIntA(
+        "Visuals", "ModelLodBias", 0, g_visualsIniPath.c_str());
+    if (g_visualValues.modelLodBias < -3) {
+        g_visualValues.modelLodBias = -3;
+    }
+    if (g_visualValues.modelLodBias > 3) {
+        g_visualValues.modelLodBias = 3;
     }
     g_visualWritten = g_visualValues;
 }
@@ -503,6 +512,13 @@ void FlushVisualValues(bool force) {
     }
     if (g_visualValues.mipBias != g_visualWritten.mipBias) {
         WriteVisualFloat("MipBias", g_visualValues.mipBias);
+    }
+    if (g_visualValues.modelLodBias != g_visualWritten.modelLodBias) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.modelLodBias);
+        WritePrivateProfileStringA("Visuals", "ModelLodBias", text,
+                                   g_visualsIniPath.c_str());
     }
     g_visualWritten = g_visualValues;
 }
@@ -1430,6 +1446,14 @@ void DrawVisualsPage() {
                    "%.2f", "live");
     Hint("Negative values sample higher-resolution mips for sharper textures; 0 = the game's default.");
 
+    SectionHeader("Models");
+    RowSliderInt("Model LOD bias", &g_visualValues.modelLodBias, -3, 3, "%d",
+                 "live");
+    Hint("Negative values keep higher-detail model LODs at longer distances "
+         "(up to 8x at -3); positive values switch to lower-detail LODs "
+         "sooner (down to 1/8 at +3). 0 = the game's default. Applies to "
+         "models with multiple LODs.");
+
     ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
     if (BlueButton("Reset category to defaults")) {
         g_visualValues.tonemapEnabled = 1;
@@ -1438,6 +1462,7 @@ void DrawVisualsPage() {
         g_visualValues.renderScale = 100;
         g_visualValues.bloomEnabled = 1;
         g_visualValues.mipBias = 0.0f;
+        g_visualValues.modelLodBias = 0;
     }
 }
 
