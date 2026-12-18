@@ -27,6 +27,16 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 - **Engine console unlocked by `DebugMenu=1`** (loader change, F-239; next-release docs).
 - **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph; next release).
 
+### Fixed
+
+- **Foliage distance pop fixed (F-243).** Foliage-family `StaticMeshComponent` meshes
+  (`s_gen_foliage*`, `s_largeFoliageCover`, `ch11_thickVines*`, tree/vine sheets, ...) no longer
+  disappear with distance. `display.asi` hooks the static-mesh scene-proxy constructor before the
+  engine copies the cooked draw distance into the proxy and renderer visibility caches and zeros
+  it for foliage-family mesh names, covering every chapter and streamed level. Enabled by default
+  for existing configs; ini-only off-switch `FoliageUncull=0` under `[Display]` in
+  `EnslavedEnhanced\plugins\display.ini` (restart required, no F10 panel entry).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

@@ -154,15 +154,16 @@ struct Settings {
     bool     waterReflectionUnlock;  /* raise the water reflection capture to every frame */
     unsigned waterReflectionResolution; /* square size of the reflection target; 256 = stock */
     bool     tenBitOutput;           /* request a 10-bit SDR backbuffer (A2R10G10B10) */
+    bool     foliageUncull;          /* keep foliage-family static meshes at all distances */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
    anisotropic filtering, the every-frame water reflection, a 1024x1024 water
-   reflection target and 10-bit SDR output (MaxAnisotropy=0,
-   WaterReflectionUnlock=0, WaterReflectionResolution=256 and TenBitOutput=0
-   turn them off / restore stock). */
+   reflection target, 10-bit SDR output and uncapped foliage draw distances
+   (MaxAnisotropy=0, WaterReflectionUnlock=0, WaterReflectionResolution=256,
+   TenBitOutput=0 and FoliageUncull=0 turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
-                        1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true };
+                        1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true, true };
 bool g_tenBitActive = false; /* true only when the live backbuffer really is 10-bit */
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
@@ -1415,6 +1416,178 @@ bool InstallResizeViewportHook() {
     Log(EE_LEVEL_INFO, "display: the renderer's ResizeViewport (slot %d of %p) "
         "is hooked (original %p)", kVtableDeviceResizeViewport, (void*)vtable,
         previous);
+    return true;
+}
+
+/* ---- foliage distance-cull (F-243) -----------------------------------------
+   The green foliage pieces (s_gen_foliage*, s_largeFoliageCover,
+   ch11_thickVines*, s_gen_treeSheet*, ...) are plain StaticMeshComponents whose
+   cooked MaxDrawDistance is 2000-12000. Two renderer caches carry that value:
+     - UPrimitiveComponent stores the authored value at +0xF8
+       (LDMaxDrawDistance) and the effective value at +0xFC
+       (CachedMaxDrawDistance);
+     - FStaticMeshSceneProxy's constructor (RVA 0x00874BA0) copies +0xFC into
+       proxy+0x4C (normalising 0 to FLT_MAX), and the renderer's 0x54-byte
+       visibility entry squares proxy+0x4C into entry+0x30
+       (MaxDrawDistanceSquared), which the cull loop at RVA 0x0088B655 compares
+       with the view distance squared.
+   Patching the live component or proxy is not enough: entries already built
+   keep their squared cutoff. The durable spot is therefore the proxy
+   constructor, before it reads +0xFC: for foliage-family components zero both
+   component distances (the constructor normalises 0 to FLT_MAX) and set the
+   FPrimitiveSceneInfo mirror (+0x88) to FLT_MAX. Every visibility entry built
+   afterwards then squares FLT_MAX to +inf, exactly like stock meshes that were
+   never distance-culled.
+   The constructor is __thiscall with three stack arguments (this=ecx,
+   component, sceneInfo, arg3) and `ret 0xC`. Its first seven bytes are
+   `push -1` and `push <scope table>` - two immediates, safe to move into a
+   trampoline (same pattern as the viewport hook above). The detour filters on
+   the component's UStaticMesh object name through GNames (RVA 0x0202B954), so
+   every instance of the foliage family is covered in every chapter. */
+const uintptr_t kRvaStaticMeshProxyCtor = 0x00874BA0;
+const size_t    kStaticMeshProxyCtorBytes = 7;
+const uintptr_t kRvaNameTable = 0x0202B954;
+const float     kNoDistanceCull = 3.4028234663852886e+38f;
+
+typedef void* (__fastcall *StaticMeshProxyCtorFn)(void* self, void* unused,
+                                                   void* component,
+                                                   void* sceneInfo, void* arg3);
+StaticMeshProxyCtorFn g_realStaticMeshProxyCtor = NULL;
+
+bool ReadObjectName(const void* object, char* out, size_t outSize) {
+    if (!object || !g_mainBase || !out || outSize < 2) {
+        return false;
+    }
+    const unsigned char* objectBytes = (const unsigned char*)object;
+    const unsigned nameIndex = *(const unsigned*)(objectBytes + 0x28);
+    const unsigned char* table = (const unsigned char*)(g_mainBase + kRvaNameTable);
+    const unsigned char* entries = *(const unsigned char* const*)table;
+    const unsigned count = *(const unsigned*)(table + 4);
+    if (!entries || nameIndex >= count) {
+        return false;
+    }
+    const unsigned char* entry =
+        *(const unsigned char* const*)(entries + nameIndex * 4);
+    if (!entry) {
+        return false;
+    }
+    const char* text = (const char*)(entry + 0x10);
+    size_t length = 0;
+    while (length + 1 < outSize) {
+        const char c = text[length];
+        if (c == '\0') {
+            break;
+        }
+        out[length++] = c;
+    }
+    out[length] = '\0';
+    return length > 0;
+}
+
+bool ContainsNoCase(const char* text, const char* needle) {
+    const size_t needleLength = strlen(needle);
+    for (const char* p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < needleLength && p[i]) {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) {
+                break;
+            }
+            ++i;
+        }
+        if (i == needleLength) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsFoliageMeshName(const char* name) {
+    static const char* const kKeywords[] = {
+        "foliage", "weed", "palm", "cover", "vine", "plant", "bush", "grass",
+        "ivy", "fern", "tree"
+    };
+    for (unsigned i = 0; i < sizeof(kKeywords) / sizeof(kKeywords[0]); ++i) {
+        if (ContainsNoCase(name, kKeywords[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void* __fastcall StaticMeshProxyCtorDetour(void* self, void* unused,
+                                           void* component, void* sceneInfo,
+                                           void* arg3) {
+    if (g_settings.enabled && g_settings.foliageUncull && component) {
+        __try {
+            const unsigned char* componentBytes = (const unsigned char*)component;
+            const unsigned char* mesh =
+                *(const unsigned char* const*)(componentBytes + 0x1f4);
+            char meshName[64];
+            if (mesh && ReadObjectName(mesh, meshName, sizeof(meshName)) &&
+                IsFoliageMeshName(meshName)) {
+                *(float*)(componentBytes + 0xf8) = 0.0f;
+                *(float*)(componentBytes + 0xfc) = 0.0f;
+                if (sceneInfo) {
+                    *(float*)((unsigned char*)sceneInfo + 0x88) = kNoDistanceCull;
+                }
+                static unsigned loggedHits = 0;
+                if (loggedHits < 8) {
+                    ++loggedHits;
+                    Log(EE_LEVEL_INFO, "display: foliage uncull: %s "
+                        "(component %08X) kept at all distances", meshName,
+                        (unsigned)(uintptr_t)component);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_realStaticMeshProxyCtor) {
+        return g_realStaticMeshProxyCtor(self, unused, component, sceneInfo,
+                                         arg3);
+    }
+    return NULL;
+}
+
+bool InstallFoliageUncullHook() {
+    if (!g_settings.enabled || !g_settings.foliageUncull) {
+        Log(EE_LEVEL_INFO, "display: foliage distance-cull hook off "
+            "(FoliageUncull=0) - the game's stock per-mesh foliage draw "
+            "distances are left alone");
+        return true;
+    }
+    if (!g_mainBase) {
+        return false;
+    }
+
+    unsigned char* target = (unsigned char*)(g_mainBase + kRvaStaticMeshProxyCtor);
+    static const unsigned char expected[7] = {
+        0x6a, 0xff, 0x68, 0x76, 0x8f, 0x95, 0x01
+    };
+    for (int i = 0; i < 7; ++i) {
+        if (target[i] != expected[i]) {
+            Log(EE_LEVEL_WARN, "display: %08X does not start like the static-mesh "
+                "proxy constructor this was written against - foliage draw "
+                "distances are left untouched", (unsigned)(uintptr_t)target);
+            return false;
+        }
+    }
+
+    void* trampoline = hook::InstallJmpHook(target,
+                                            (void*)&StaticMeshProxyCtorDetour,
+                                            kStaticMeshProxyCtorBytes);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: could not hook the static-mesh proxy "
+            "constructor - foliage draw distances are left untouched");
+        return false;
+    }
+    g_realStaticMeshProxyCtor = (StaticMeshProxyCtorFn)trampoline;
+    Log(EE_LEVEL_INFO, "display: foliage uncull hook on: static-mesh proxy ctor "
+        "at %08X hooked (original %p); foliage-family meshes stay at all "
+        "distances", (unsigned)(uintptr_t)target, trampoline);
     return true;
 }
 
@@ -3443,6 +3616,9 @@ const char* kDefaultIni =
     "; 1 = 10-bit SDR backbuffer (A2R10G10B10) in windowed/borderless mode (default); 0 = stock 8-bit.\r\n"
     "TenBitOutput=1\r\n"
     "\r\n"
+    "; 1 = keep foliage-family meshes visible at all distances (default); 0 = stock per-mesh draw distances.\r\n"
+    "FoliageUncull=1\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -3567,6 +3743,9 @@ void LoadSettings(const std::string& path) {
     g_settings.tenBitOutput =
         GetPrivateProfileIntA("Display", "TenBitOutput", 1, ini) != 0;
 
+    g_settings.foliageUncull =
+        GetPrivateProfileIntA("Display", "FoliageUncull", 1, ini) != 0;
+
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
             "ignoring the one that was given");
@@ -3622,6 +3801,10 @@ void LogSettings() {
     Log(EE_LEVEL_INFO, "display: 10-bit SDR output: %s",
         g_settings.tenBitOutput ? "enabled (TenBitOutput=1)"
                                 : "disabled (TenBitOutput=0)");
+    Log(EE_LEVEL_INFO, "display: foliage distance culling: %s",
+        g_settings.foliageUncull
+            ? "off - foliage stays visible at any distance (FoliageUncull=1)"
+            : "stock per-mesh draw distances (FoliageUncull=0)");
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");
@@ -3756,6 +3939,11 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
        the component's FrameRate whenever the engine builds its reflection
        probe (level load / capture refresh). */
     InstallWaterReflectionHook(mainModule);
+
+    /* The static-mesh proxy constructor runs when a component's render state
+       is created; zeroing the foliage distances before it copies them keeps
+       every visibility entry uncapped from the first level onward. */
+    InstallFoliageUncullHook();
 
     /* Both resize entries are patched here, at plugin start, while the process
        still has one thread and no device: nothing can be inside them yet. */
