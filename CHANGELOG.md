@@ -3,6 +3,20 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
+## [Unreleased]
+
+### Added
+
+- **Every-frame water reflections (F-240).** `display.asi` hooks the game's
+  `SceneCaptureReflectComponent` probe factory and raises the water reflection capture's
+  `FrameRate` before its render probe is built, so the 256x256 `rt_waterRef2` target updates
+  every frame instead of landing on every 4th frame (~30 Hz at 120 FPS) under the stock cached
+  40 Hz interval. Enabled by default, including for existing `display.ini` files without the new
+  key. Off-switch: `WaterReflectionUnlock=0` under `[Display]` in
+  `EnslavedEnhanced\plugins\display.ini`, then restart. Ini-only (no F10 panel entry).
+- **Engine console unlocked by `DebugMenu=1`** (loader change, F-239; next-release docs).
+- **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph; next release).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

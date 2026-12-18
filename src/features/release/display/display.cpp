@@ -151,12 +151,14 @@ struct Settings {
     float    fovFixed;               /* > 0 forces this FOV in degrees */
     float    fovMax;                 /* ceiling for the Hor+ mapping */
     unsigned maxAnisotropy;          /* raise D3DSAMP_MAXANISOTROPY to this; 0/1 off */
+    bool     waterReflectionUnlock;  /* raise the water reflection capture to every frame */
 };
 
-/* The display defaults change nothing; the one quality default is 16x
-   anisotropic filtering, and MaxAnisotropy=0 turns it off. */
+/* The display defaults change nothing; the quality defaults are 16x
+   anisotropic filtering and the every-frame water reflection (MaxAnisotropy=0
+   and WaterReflectionUnlock=0 turn them off). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
-                        1, 65.0f, 100, 0.0f, 90.0f, 16 };
+                        1, 65.0f, 100, 0.0f, 90.0f, 16, true };
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
 struct VisualSettings {
@@ -657,6 +659,75 @@ bool InstallFovHook(uintptr_t base) {
     Log(EE_LEVEL_INFO, "display: FOV getter at %08X hooked (real %p); Hor+ on "
         "screens wider than 16:9, base %.1f", (unsigned)(uintptr_t)target,
         trampoline, g_settings.baseFov);
+    return true;
+}
+
+/* ---- water reflection cadence (F-240) --------------------------------------
+   The planar water reflection is rendered by the game's SceneCaptureReflectActor
+   into the 256x256 rt_waterRef2 target. USceneCaptureComponent::FrameRate (+0x64)
+   is cached by the render-thread probe as TimeBetweenCaptures = 1/FrameRate
+   (+0x3C), built in USceneCaptureReflectComponent::CreateSceneCaptureProbe
+   (RVA 0x005A11F0, vtable slot +0x160). The stock FrameRate is 40, so the
+   0.025 s gate quantises to every 4th frame (~30 Hz) at 120 fps. Raising the
+   component's FrameRate just before the probe is built makes the probe update
+   every frame without touching the render-thread object directly.
+   The entry bytes are `push ebp; mov ebp,esp; and esp,-16` (6 position-
+   independent bytes), so they can be moved into the trampoline. */
+const uintptr_t kRvaCreateReflectProbe = 0x005A11F0;
+const size_t    kCreateReflectProbeBytes = 6;
+const float     kWaterReflectionFrameRate = 1000.0f;
+
+typedef void* (__fastcall *CreateReflectProbeFn)(void* self, void* unused);
+CreateReflectProbeFn g_realCreateReflectProbe = NULL;
+
+void* __fastcall CreateReflectProbeDetour(void* self, void* unused) {
+    if (g_settings.enabled && g_settings.waterReflectionUnlock && self) {
+        __try {
+            *(float*)((unsigned char*)self + 0x64) = kWaterReflectionFrameRate;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_realCreateReflectProbe) {
+        return g_realCreateReflectProbe(self, unused);
+    }
+    return NULL;
+}
+
+bool InstallWaterReflectionHook(uintptr_t base) {
+    if (!g_settings.enabled || !g_settings.waterReflectionUnlock) {
+        Log(EE_LEVEL_INFO, "display: WaterReflectionUnlock=0 - the water "
+            "reflection capture cadence is left alone");
+        return true;
+    }
+    if (!base) {
+        return false;
+    }
+
+    unsigned char* target = (unsigned char*)(base + kRvaCreateReflectProbe);
+    static const unsigned char expected[6] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (target[i] != expected[i]) {
+            Log(EE_LEVEL_WARN, "display: %08X does not start like the reflection "
+                "probe factory this was written against - water reflections are "
+                "left at the stock cadence", (unsigned)(uintptr_t)target);
+            return false;
+        }
+    }
+
+    void* trampoline = hook::InstallJmpHook(target,
+                                            (void*)&CreateReflectProbeDetour,
+                                            kCreateReflectProbeBytes);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: could not hook the reflection probe "
+            "factory - water reflections are left at the stock cadence");
+        return false;
+    }
+    g_realCreateReflectProbe = (CreateReflectProbeFn)trampoline;
+    Log(EE_LEVEL_INFO, "display: water reflection unlock on: probe factory at "
+        "%08X hooked (original %p), capture FrameRate %.0f",
+        (unsigned)(uintptr_t)target, trampoline, kWaterReflectionFrameRate);
     return true;
 }
 
@@ -3224,6 +3295,9 @@ const char* kDefaultIni =
     "; Raise anisotropic filtering to this ceiling (16 = 16x); 0 or 1 leaves the game's value.\r\n"
     "MaxAnisotropy=16\r\n"
     "\r\n"
+    "; 1 = update the water reflection every frame; 0 = the game's stock 40 Hz capture cadence.\r\n"
+    "WaterReflectionUnlock=1\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -3331,6 +3405,9 @@ void LoadSettings(const std::string& path) {
         g_settings.maxAnisotropy = 16;
     }
 
+    g_settings.waterReflectionUnlock =
+        GetPrivateProfileIntA("Display", "WaterReflectionUnlock", 1, ini) != 0;
+
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
             "ignoring the one that was given");
@@ -3374,6 +3451,11 @@ void LogSettings() {
     Log(EE_LEVEL_INFO, "display: anisotropic filtering: %s",
         g_settings.maxAnisotropy > 1 ? "raise every aniso sampler to the ceiling"
                                      : "leave the game's own value alone");
+
+    Log(EE_LEVEL_INFO, "display: water reflection cadence: %s",
+        g_settings.waterReflectionUnlock
+            ? "every frame (WaterReflectionUnlock=1)"
+            : "the game's stock 40 Hz capture cadence (WaterReflectionUnlock=0)");
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");
@@ -3503,6 +3585,11 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
        on the first Present and whenever the size changes. */
     InstallFovHook(mainModule);
     UpdateFovState();
+
+    /* Hooked before any world or capture component exists. The detour raises
+       the component's FrameRate whenever the engine builds its reflection
+       probe (level load / capture refresh). */
+    InstallWaterReflectionHook(mainModule);
 
     /* Both resize entries are patched here, at plugin start, while the process
        still has one thread and no device: nothing can be inside them yet. */
