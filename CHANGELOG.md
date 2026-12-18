@@ -23,7 +23,9 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   active in the log at 3840x2160 @144 Hz; the format falls back to 8-bit with the original
   shaders if the driver refuses it. Ini-only off-switch: `TenBitOutput=0` under `[Display]` in
   `EnslavedEnhanced\plugins\display.ini`, then restart (no F10 panel entry). Exclusive fullscreen
-  keeps the 8-bit backbuffer for now.
+  keeps the 8-bit backbuffer for now. Note: Steam overlay F12 screenshots fail on the 10-bit
+  backbuffer (`unknown texture format`); set `TenBitOutput=0` and restart if you need Steam
+  screenshots.
 - **Engine console unlocked by `DebugMenu=1`** (loader change, F-239; next-release docs).
 - **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph; next release).
 
