@@ -3086,6 +3086,8 @@ void ApplyUserEngineIniOverrides() {
         "bSmoothFrameRate=False, MaxSmoothedFrameRate=300");
 }
 
+void PollInGameMotionBlur();
+
 #include "d3d10_hud_fix.inc"
 
 void PollInGameMotionBlur() {
