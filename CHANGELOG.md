@@ -19,12 +19,15 @@ Unreleased **DXVK edition** line (DXVK v3.2 wrapping the game's D3D9 renderer). 
   the depth-tested 3D/hologram UI passes into the LDR overlay, so the Locator/command ring, the
   Trip Shop / Level Up wheel and the menu holo overlays no longer go through the HDR tonemap.
   `display.asi` tracks the engine's render target and depth/blend state (`OMSetDepthStencilState`
-  is hooked in addition to `OMSetRenderTargets`/`OMSetBlendState`) and starts the overlay redirect
-  on the engine's `SRC_ALPHA` UI blend states with depth test on / depth write off / no stencil,
-  plus the RGB-only fullscreen UI overlay quad. The early `ONE/ONE`-only additive hologram pass
-  before the main scene pass is left in the HDR target, so its normally overwritten helper meshes
-  do not appear over the world. Still controlled by the existing `[Display] D3D10HudFix` switch
-  (default 1) and armed only for D3D10 runs.
+  is hooked in addition to `OMSetRenderTargets`/`OMSetBlendState`). Because the D3D10 HDR target
+  is 8x multisampled, the overlay is created at the target's sample count with a 1x resolve
+  target, and redirected depth-tested draws keep the engine's scene depth-stencil view bound so
+  water/oil layers and holo geometry stay correctly occluded. Redirecting starts on the
+  `SRC_ALPHA` UI blends (`SRC_ALPHA/INV_SRC_ALPHA` over or `SRC_ALPHA/ONE` additive 5774), or on
+  an alpha-over draw after a `ONE/ONE` additive segment, plus the RGB-only depth-off fullscreen
+  menu overlay quad; scene smoke/haze/particle draws and the early `ONE/ONE`-only additive helper
+  pass stay in the HDR target so their tonemap/bloom look is unchanged. Still controlled by the
+  existing `[Display] D3D10HudFix` switch (default 1) and armed only for D3D10 runs.
 
 ### Kept/Removed from the DXVK line
 

@@ -9,18 +9,27 @@
    locator/command ring, the Trip Shop / Level Up wheel and the menu holo
    decorations) into the HDR scene target with the scene depth bound, using
    the same UI blend states. Those passes are caught by their render state
-   (depth test on, depth write off, UI alpha/additive blends) and redirected
-   into the same LDR overlay so they also bypass the HDR tonemap.
+   (depth test on, depth write off, no stencil, UI alpha/additive blends) and
+   redirected into the same LDR overlay so they also bypass the HDR tonemap.
+   The late UI pass also contains scene haze/smoke/particle draws before its
+   final 5434+5774 holo pair; redirecting starts on that pair (or on a
+   SRC_ALPHA blend following a ONE/ONE additive segment), so those scene
+   draws stay in the HDR target and keep their tonemap/bloom look.
 
    This layer hooks the native D3D10 device's OMSetRenderTargets,
-   OMSetBlendState and OMSetDepthStencilState. When the engine binds a
+   OMSetBlendState and OMSetDepthStencilState. The engine's HDR target is
+   multisampled (8x on the live 4K D3D10 path), so the transparent
+   R8G8B8A8_UNORM overlay is created at the same width/height and sample
+   count, with the engine's MSAA scene depth-stencil view bound while
+   redirecting depth-tested draws (keeping their scene occlusion) and a 1x
+   resolve target for the Present composite. When the engine binds a
    full-size HDR target with no depth (the HUD/canvas pass), or draws the
-   depth-tested UI/hologram states, the draw goes into a transparent LDR
-   (R8G8B8A8_UNORM) overlay target with the engine's own shaders/blend states.
-   The finished overlay is alpha-composited over the swap-chain backbuffer at
-   Present, after the engine's tonemap and final copy, so the HUD/UI is
-   displayed in LDR with the same colours as the D3D9 path. The overlay
-   shaders are precompiled SM4 bytecode below (no runtime shader compilation).
+   depth-tested UI/hologram states, the draw goes into the overlay with the
+   engine's own shaders/blend states. The finished overlay is alpha-
+   composited over the swap-chain backbuffer at Present, after the engine's
+   tonemap and final copy, so the HUD/UI is displayed in LDR with the same
+   colours as the D3D9 path. The overlay shaders are precompiled SM4 bytecode
+   below (no runtime shader compilation).
 
    D3D10 is only hooked when the game is actually going to use it (the
    -d3d10 command-line flag or AllowD3D10=True in the user MonkeyEngine.ini),
@@ -208,11 +217,17 @@ void* InstallD3D10InlineHook(void* target, void* detour, const char* name) {
 }
 
 struct D3D10Overlay {
-    ID3D10Texture2D* texture;
+    ID3D10Texture2D* texture;         /* MSAA overlay RTV texture */
+    ID3D10Texture2D* resolveTexture;  /* 1x resolve target when MSAA */
     ID3D10RenderTargetView* rtv;
     ID3D10ShaderResourceView* srv;
+    DXGI_SAMPLE_DESC sampleDesc;
     UINT width;
     UINT height;
+    bool createFailed;
+    UINT failedWidth;
+    UINT failedHeight;
+    DXGI_SAMPLE_DESC failedSampleDesc;
     ID3D10VertexShader* vs;
     ID3D10PixelShader* ps;
     ID3D10BlendState* blend;
@@ -251,10 +266,15 @@ struct D3D10DeviceEntry {
     bool engineTargetIsHdrFull;
     UINT engineTargetWidth;
     UINT engineTargetHeight;
+    DXGI_SAMPLE_DESC engineTargetSampleDesc;
     bool trackedBlendValid;
     D3D10_BLEND_DESC trackedBlendDesc;
     bool trackedDepthValid;
     D3D10_DEPTH_STENCIL_DESC trackedDepthDesc;
+    bool passBlendSet;
+    bool passDepthSet;
+    bool passSawC7b4;
+    bool passSawSrcAlpha;
     int redirectMode; /* 0 = none, 1 = canvas (no depth), 2 = holo/UI (depth) */
     bool loggedHoloRedirect;
 };
@@ -292,10 +312,14 @@ D3D10DeviceEntry* AddD3D10Device(ID3D10Device* device) {
 }
 
 bool DescribeD3D10RTV(ID3D10RenderTargetView* view, UINT* width, UINT* height,
-                      DXGI_FORMAT* format) {
+                      DXGI_FORMAT* format, DXGI_SAMPLE_DESC* sampleDesc) {
     *width = 0;
     *height = 0;
     *format = DXGI_FORMAT_UNKNOWN;
+    if (sampleDesc) {
+        sampleDesc->Count = 1;
+        sampleDesc->Quality = 0;
+    }
     if (!view) {
         return false;
     }
@@ -313,6 +337,9 @@ bool DescribeD3D10RTV(ID3D10RenderTargetView* view, UINT* width, UINT* height,
         *width = desc.Width;
         *height = desc.Height;
         *format = desc.Format;
+        if (sampleDesc) {
+            *sampleDesc = desc.SampleDesc;
+        }
         texture->Release();
     }
     resource->Release();
@@ -320,10 +347,13 @@ bool DescribeD3D10RTV(ID3D10RenderTargetView* view, UINT* width, UINT* height,
 }
 
 bool DescribeD3D10DSV(ID3D10DepthStencilView* view, UINT* width, UINT* height,
-                      UINT* sampleCount) {
+                      DXGI_SAMPLE_DESC* sampleDesc) {
     *width = 0;
     *height = 0;
-    *sampleCount = 0;
+    if (sampleDesc) {
+        sampleDesc->Count = 1;
+        sampleDesc->Quality = 0;
+    }
     if (!view) {
         return false;
     }
@@ -340,7 +370,9 @@ bool DescribeD3D10DSV(ID3D10DepthStencilView* view, UINT* width, UINT* height,
         texture->GetDesc(&desc);
         *width = desc.Width;
         *height = desc.Height;
-        *sampleCount = desc.SampleDesc.Count;
+        if (sampleDesc) {
+            *sampleDesc = desc.SampleDesc;
+        }
         texture->Release();
     }
     resource->Release();
@@ -378,27 +410,27 @@ void FillDefaultD3D10DepthDesc(D3D10_DEPTH_STENCIL_DESC* desc) {
 /* The engine's 3D/hologram UI passes draw with depth test on, depth write
    off, LESS_EQUAL depth and no stencil, using the HUD's alpha/additive blend
    styles (alpha is ignored by the engine: ZERO / ONE). Scene passes use
-   depth writes or stencil and are never matched. ONE/ONE additive states
-   only count once the redirect is already running for the pass (see
-   D3D10TrackedStatesLookLikeUi). */
-bool D3D10BlendLooksLikeUiGeometry(const D3D10_BLEND_DESC& desc,
-                                   bool allowOneOneAdditive) {
-    if (!desc.BlendEnable[0] ||
-        desc.RenderTargetWriteMask[0] != D3D10_COLOR_WRITE_ENABLE_ALL ||
-        desc.BlendOp != D3D10_BLEND_OP_ADD ||
-        desc.BlendOpAlpha != D3D10_BLEND_OP_ADD ||
-        desc.SrcBlendAlpha != D3D10_BLEND_ZERO ||
-        desc.DestBlendAlpha != D3D10_BLEND_ONE) {
-        return false;
-    }
-    const bool alphaOver = desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
-                           desc.DestBlend == D3D10_BLEND_INV_SRC_ALPHA;
-    const bool additiveAlpha = desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
-                               desc.DestBlend == D3D10_BLEND_ONE;
-    if (alphaOver || additiveAlpha) {
-        return true;
-    }
-    return allowOneOneAdditive &&
+   depth writes or stencil and are never matched. */
+bool D3D10BlendIsUiProps(const D3D10_BLEND_DESC& desc) {
+    return desc.BlendEnable[0] &&
+           desc.RenderTargetWriteMask[0] == D3D10_COLOR_WRITE_ENABLE_ALL &&
+           desc.BlendOp == D3D10_BLEND_OP_ADD &&
+           desc.BlendOpAlpha == D3D10_BLEND_OP_ADD &&
+           desc.SrcBlendAlpha == D3D10_BLEND_ZERO &&
+           desc.DestBlendAlpha == D3D10_BLEND_ONE;
+}
+bool D3D10BlendIsSrcAlphaOver(const D3D10_BLEND_DESC& desc) {
+    return D3D10BlendIsUiProps(desc) &&
+           desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
+           desc.DestBlend == D3D10_BLEND_INV_SRC_ALPHA;
+}
+bool D3D10BlendIsSrcAlphaOne(const D3D10_BLEND_DESC& desc) {
+    return D3D10BlendIsUiProps(desc) &&
+           desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
+           desc.DestBlend == D3D10_BLEND_ONE;
+}
+bool D3D10BlendIsOneOne(const D3D10_BLEND_DESC& desc) {
+    return D3D10BlendIsUiProps(desc) &&
            desc.SrcBlend == D3D10_BLEND_ONE &&
            desc.DestBlend == D3D10_BLEND_ONE;
 }
@@ -433,26 +465,43 @@ bool D3D10DepthLooksLikeUiGeometry(const D3D10_DEPTH_STENCIL_DESC& desc) {
            !desc.StencilEnable;
 }
 
-/* True when the tracked state belongs to a depth-tested UI/hologram pass
-   that is safe to redirect. Passes that only use ONE/ONE additive blending
-   (C7B4) are not started on that state alone: the game draws some early
-   scene hologram/water helper meshes with the same additive state before
-   the main scene pass, and those are normally overwritten by the scene.
-   The real UI passes switch to a SRC_ALPHA blend (alpha over or
-   SRC_ALPHA/ONE additive), which starts the redirect; once active the
-   whole pass (including ONE/ONE additive layers) stays on the overlay. */
-bool D3D10TrackedStatesLookLikeUi(const D3D10DeviceEntry* entry,
-                                  bool alreadyRedirected) {
-    if (!entry->trackedBlendValid || !entry->trackedDepthValid) {
+/* Eligibility for redirecting the current pass into the LDR overlay:
+   - Depth-tested UI/hologram geometry uses SRC_ALPHA blends (alpha over
+     5434, or SRC_ALPHA/ONE additive 5774). A pass starts redirecting on a
+     5774 draw, or on a 5434 draw once the pass has already used ONE/ONE
+     additive (C7B4): the late UI/holo passes put scene haze/smoke/particle
+     draws under 5434 and C7B4 before the final 5434+5774 holo pair, and
+     those scene draws must stay in the HDR target. Passes that have started
+     keep ONE/ONE additive layers on the overlay as well.
+   - The RGB-only depth-off fullscreen menu overlay quad (7534-style) is
+     always redirected. */
+bool D3D10HoloPassStateEligible(const D3D10DeviceEntry* entry) {
+    if (!entry->passBlendSet || !entry->passDepthSet ||
+        !entry->trackedBlendValid || !entry->trackedDepthValid) {
         return false;
     }
-    if (D3D10DepthLooksLikeUiGeometry(entry->trackedDepthDesc)) {
-        return D3D10BlendLooksLikeUiGeometry(entry->trackedBlendDesc,
-                                             alreadyRedirected);
+    const D3D10_BLEND_DESC& blend = entry->trackedBlendDesc;
+    const D3D10_DEPTH_STENCIL_DESC& depth = entry->trackedDepthDesc;
+    if (D3D10DepthLooksLikeUiGeometry(depth)) {
+        const bool srcOver = D3D10BlendIsSrcAlphaOver(blend);
+        const bool srcOne = D3D10BlendIsSrcAlphaOne(blend);
+        const bool oneOne = D3D10BlendIsOneOne(blend);
+        if (entry->redirectMode == 2) {
+            if (srcOver || srcOne) {
+                return true;
+            }
+            return oneOne && entry->passSawSrcAlpha;
+        }
+        if (srcOne) {
+            return true;
+        }
+        if (srcOver) {
+            return entry->passSawC7b4;
+        }
+        return false;
     }
-    if (!entry->trackedDepthDesc.DepthEnable &&
-        !entry->trackedDepthDesc.StencilEnable &&
-        D3D10BlendLooksLikeUiFullscreenOverlay(entry->trackedBlendDesc)) {
+    if (!depth.DepthEnable && !depth.StencilEnable &&
+        D3D10BlendLooksLikeUiFullscreenOverlay(blend)) {
         return true;
     }
     return false;
@@ -471,6 +520,8 @@ void ReleaseD3D10EngineTarget(D3D10DeviceEntry* entry) {
     entry->engineTargetIsHdrFull = false;
     entry->engineTargetWidth = 0;
     entry->engineTargetHeight = 0;
+    entry->engineTargetSampleDesc.Count = 1;
+    entry->engineTargetSampleDesc.Quality = 0;
 }
 
 void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
@@ -490,12 +541,15 @@ void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
         UINT width = 0;
         UINT height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-        if (DescribeD3D10RTV(entry->engineRtv, &width, &height, &format) &&
+        DXGI_SAMPLE_DESC sampleDesc = { 1, 0 };
+        if (DescribeD3D10RTV(entry->engineRtv, &width, &height, &format,
+                             &sampleDesc) &&
             format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
             width >= 640 && height >= 360) {
             entry->engineTargetIsHdrFull = true;
             entry->engineTargetWidth = width;
             entry->engineTargetHeight = height;
+            entry->engineTargetSampleDesc = sampleDesc;
         }
     }
 }
@@ -506,10 +560,11 @@ ID3D10DepthStencilView* D3D10CompatibleOverlayDsv(D3D10DeviceEntry* entry) {
     }
     UINT width = 0;
     UINT height = 0;
-    UINT samples = 0;
-    if (DescribeD3D10DSV(entry->engineDsv, &width, &height, &samples) &&
+    DXGI_SAMPLE_DESC sampleDesc = { 1, 0 };
+    if (DescribeD3D10DSV(entry->engineDsv, &width, &height, &sampleDesc) &&
         width == entry->overlay.width && height == entry->overlay.height &&
-        samples <= 1) {
+        sampleDesc.Count == entry->overlay.sampleDesc.Count &&
+        sampleDesc.Quality == entry->overlay.sampleDesc.Quality) {
         return entry->engineDsv;
     }
     return NULL;
@@ -531,7 +586,10 @@ bool PrepareD3D10OverlayForFrame(D3D10DeviceEntry* entry) {
 void ReleaseD3D10OverlayTargets(D3D10Overlay& overlay) {
     if (overlay.srv) { overlay.srv->Release(); overlay.srv = NULL; }
     if (overlay.rtv) { overlay.rtv->Release(); overlay.rtv = NULL; }
+    if (overlay.resolveTexture) { overlay.resolveTexture->Release(); overlay.resolveTexture = NULL; }
     if (overlay.texture) { overlay.texture->Release(); overlay.texture = NULL; }
+    overlay.sampleDesc.Count = 1;
+    overlay.sampleDesc.Quality = 0;
     overlay.width = 0;
     overlay.height = 0;
     overlay.usedThisFrame = false;
@@ -680,11 +738,27 @@ bool CreateD3D10OverlayStates(D3D10DeviceEntry* entry) {
     return true;
 }
 
-bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, UINT width, UINT height) {
+bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, UINT width, UINT height,
+                        const DXGI_SAMPLE_DESC& requestedSamples) {
     D3D10Overlay& overlay = entry->overlay;
+    DXGI_SAMPLE_DESC sampleDesc = requestedSamples;
+    if (sampleDesc.Count < 1) {
+        sampleDesc.Count = 1;
+    }
+    if (sampleDesc.Count <= 1) {
+        sampleDesc.Quality = 0;
+    }
     if (overlay.texture && overlay.rtv && overlay.srv &&
-        overlay.width == width && overlay.height == height) {
+        overlay.width == width && overlay.height == height &&
+        overlay.sampleDesc.Count == sampleDesc.Count &&
+        overlay.sampleDesc.Quality == sampleDesc.Quality) {
         return true;
+    }
+    if (overlay.createFailed &&
+        overlay.failedWidth == width && overlay.failedHeight == height &&
+        overlay.failedSampleDesc.Count == sampleDesc.Count &&
+        overlay.failedSampleDesc.Quality == sampleDesc.Quality) {
+        return false;
     }
     if (!CreateD3D10OverlayStates(entry)) {
         return false;
@@ -692,6 +766,7 @@ bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, UINT width, UINT height) {
     ID3D10Device* device = entry->device;
     ReleaseD3D10OverlayTargets(overlay);
 
+    const bool multisampled = sampleDesc.Count > 1;
     D3D10_TEXTURE2D_DESC texture;
     ZeroMemory(&texture, sizeof(texture));
     texture.Width = width;
@@ -699,34 +774,79 @@ bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, UINT width, UINT height) {
     texture.MipLevels = 1;
     texture.ArraySize = 1;
     texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    texture.SampleDesc.Count = 1;
+    texture.SampleDesc = sampleDesc;
     texture.Usage = D3D10_USAGE_DEFAULT;
-    texture.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
-    if (FAILED(device->CreateTexture2D(&texture, NULL, &overlay.texture))) {
-        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay texture creation failed (%ux%u)",
-            width, height);
+    texture.BindFlags = D3D10_BIND_RENDER_TARGET |
+                        (multisampled ? 0 : D3D10_BIND_SHADER_RESOURCE);
+    HRESULT hr = device->CreateTexture2D(&texture, NULL, &overlay.texture);
+    if (FAILED(hr)) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay texture creation failed (%ux%u, %ux MSAA, hr=%08X)",
+            width, height, sampleDesc.Count, (unsigned)hr);
+        overlay.createFailed = true;
+        overlay.failedWidth = width;
+        overlay.failedHeight = height;
+        overlay.failedSampleDesc = sampleDesc;
         ReleaseD3D10OverlayTargets(overlay);
         return false;
     }
     D3D10_RENDER_TARGET_VIEW_DESC rtv;
     ZeroMemory(&rtv, sizeof(rtv));
     rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    rtv.ViewDimension = D3D10_RTV_DIMENSION_TEXTURE2D;
-    if (FAILED(device->CreateRenderTargetView(overlay.texture, &rtv, &overlay.rtv))) {
-        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay RTV creation failed");
+    rtv.ViewDimension = multisampled ? D3D10_RTV_DIMENSION_TEXTURE2DMS
+                                     : D3D10_RTV_DIMENSION_TEXTURE2D;
+    hr = device->CreateRenderTargetView(overlay.texture, &rtv, &overlay.rtv);
+    if (FAILED(hr)) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay RTV creation failed (%ux%u, %ux MSAA, hr=%08X)",
+            width, height, sampleDesc.Count, (unsigned)hr);
+        overlay.createFailed = true;
+        overlay.failedWidth = width;
+        overlay.failedHeight = height;
+        overlay.failedSampleDesc = sampleDesc;
         ReleaseD3D10OverlayTargets(overlay);
         return false;
     }
+    if (multisampled) {
+        D3D10_TEXTURE2D_DESC resolveDesc;
+        ZeroMemory(&resolveDesc, sizeof(resolveDesc));
+        resolveDesc.Width = width;
+        resolveDesc.Height = height;
+        resolveDesc.MipLevels = 1;
+        resolveDesc.ArraySize = 1;
+        resolveDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        resolveDesc.SampleDesc.Count = 1;
+        resolveDesc.Usage = D3D10_USAGE_DEFAULT;
+        resolveDesc.BindFlags = D3D10_BIND_SHADER_RESOURCE;
+        hr = device->CreateTexture2D(&resolveDesc, NULL,
+                                     &overlay.resolveTexture);
+        if (FAILED(hr)) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay resolve texture creation failed (hr=%08X)", (unsigned)hr);
+            overlay.createFailed = true;
+            overlay.failedWidth = width;
+            overlay.failedHeight = height;
+            overlay.failedSampleDesc = sampleDesc;
+            ReleaseD3D10OverlayTargets(overlay);
+            return false;
+        }
+    }
+    ID3D10Texture2D* srvTexture = multisampled ? overlay.resolveTexture
+                                               : overlay.texture;
     D3D10_SHADER_RESOURCE_VIEW_DESC srv;
     ZeroMemory(&srv, sizeof(srv));
     srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     srv.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
     srv.Texture2D.MipLevels = 1;
-    if (FAILED(device->CreateShaderResourceView(overlay.texture, &srv, &overlay.srv))) {
-        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay SRV creation failed");
+    hr = device->CreateShaderResourceView(srvTexture, &srv, &overlay.srv);
+    if (FAILED(hr)) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay SRV creation failed (hr=%08X)", (unsigned)hr);
+        overlay.createFailed = true;
+        overlay.failedWidth = width;
+        overlay.failedHeight = height;
+        overlay.failedSampleDesc = sampleDesc;
         ReleaseD3D10OverlayTargets(overlay);
         return false;
     }
+    overlay.createFailed = false;
+    overlay.sampleDesc = sampleDesc;
     overlay.width = width;
     overlay.height = height;
     overlay.usedThisFrame = false;
@@ -734,7 +854,8 @@ bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, UINT width, UINT height) {
     g_inD3D10InternalCall = true;
     device->ClearRenderTargetView(overlay.rtv, clear);
     g_inD3D10InternalCall = false;
-    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: LDR overlay ready %ux%u", width, height);
+    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: LDR overlay ready %ux%u (%ux MSAA)",
+        width, height, sampleDesc.Count);
     return true;
 }
 
@@ -754,6 +875,10 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
         return;
     }
     D3D10Overlay& overlay = entry->overlay;
+    if (overlay.sampleDesc.Count > 1 && overlay.resolveTexture) {
+        device->ResolveSubresource(overlay.resolveTexture, 0, overlay.texture, 0,
+                                   DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
     ID3D10Texture2D* backbuffer = NULL;
     if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
                                     (void**)&backbuffer)) || !backbuffer) {
@@ -1025,10 +1150,11 @@ void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry) {
     }
     const bool eligible = entry->engineTargetValid &&
         entry->engineTargetIsHdrFull && entry->engineDsv != NULL &&
-        D3D10TrackedStatesLookLikeUi(entry, entry->redirectMode == 2);
+        D3D10HoloPassStateEligible(entry);
     if (eligible && entry->redirectMode == 0) {
         if (EnsureD3D10Overlay(entry, entry->engineTargetWidth,
-                               entry->engineTargetHeight)) {
+                               entry->engineTargetHeight,
+                               entry->engineTargetSampleDesc)) {
             PrepareD3D10OverlayForFrame(entry);
             BeginD3D10HoloRedirect(entry);
         }
@@ -1053,14 +1179,20 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
         entry->omSetRenderTargets(device, numViews, renderTargets, depthStencil);
         return;
     }
+    entry->passBlendSet = false;
+    entry->passDepthSet = false;
+    entry->passSawC7b4 = false;
+    entry->passSawSrcAlpha = false;
     if (numViews == 1 && renderTargets && renderTargets[0] && !depthStencil) {
         UINT width = 0;
         UINT height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-        if (DescribeD3D10RTV(renderTargets[0], &width, &height, &format) &&
+        DXGI_SAMPLE_DESC sampleDesc = { 1, 0 };
+        if (DescribeD3D10RTV(renderTargets[0], &width, &height, &format,
+                             &sampleDesc) &&
             format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
             width >= 640 && height >= 360 &&
-            EnsureD3D10Overlay(entry, width, height)) {
+            EnsureD3D10Overlay(entry, width, height, sampleDesc)) {
             if (entry->redirectMode == 2) {
                 if (entry->inHudBlendRedirect) {
                     EndD3D10HudBlendRedirect(entry);
@@ -1093,15 +1225,6 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
     entry->redirectMode = 0;
     g_d3d10InHudRedirect = false;
     RecordD3D10EngineTarget(entry, numViews, renderTargets, depthStencil);
-    if (entry->engineTargetValid && entry->engineTargetIsHdrFull &&
-        entry->engineDsv != NULL &&
-        D3D10TrackedStatesLookLikeUi(entry, false) &&
-        EnsureD3D10Overlay(entry, entry->engineTargetWidth,
-                           entry->engineTargetHeight)) {
-        PrepareD3D10OverlayForFrame(entry);
-        BeginD3D10HoloRedirect(entry);
-        return;
-    }
     entry->omSetRenderTargets(device, numViews, renderTargets, depthStencil);
 }
 
@@ -1123,6 +1246,14 @@ void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
             FillDefaultD3D10BlendDesc(&entry->trackedBlendDesc);
         }
         entry->trackedBlendValid = true;
+        entry->passBlendSet = true;
+        if (D3D10BlendIsOneOne(entry->trackedBlendDesc)) {
+            entry->passSawC7b4 = true;
+        }
+        if (D3D10BlendIsSrcAlphaOver(entry->trackedBlendDesc) ||
+            D3D10BlendIsSrcAlphaOne(entry->trackedBlendDesc)) {
+            entry->passSawSrcAlpha = true;
+        }
     }
     if (entry->inHudBlendRedirect && !g_inD3D10InternalCall) {
         if (entry->hudSavedBlend) {
@@ -1172,6 +1303,7 @@ void STDMETHODCALLTYPE D3D10OMSetDepthStencilStateDetour(
             FillDefaultD3D10DepthDesc(&entry->trackedDepthDesc);
         }
         entry->trackedDepthValid = true;
+        entry->passDepthSet = true;
     }
     entry->omSetDepthStencilState(device, depthState, stencilRef);
     if (!g_inD3D10InternalCall) {
