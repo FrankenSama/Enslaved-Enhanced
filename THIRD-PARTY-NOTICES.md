@@ -20,9 +20,12 @@ copies or substantial portions of the software. `src/third_party/imgui/LICENSE.t
 is that notice, and it ships with this repository and with any build that links
 the panel.
 
-**Release 0.3.0** bundles Dear ImGui (in `hudgui.asi`); the player release carries
-this notice as `THIRD-PARTY-NOTICES.txt` and the project licence as
-`LICENSE.txt`. No game files are bundled.
+**Release 0.5.0** bundles only Dear ImGui (in `hudgui.asi`), plus this patch's own precompiled
+`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` and the two small
+precompiled SM4 overlay shaders embedded in `display.asi` for the D3D10 HUD fix (original work
+compiled offline from the patch's own HLSL sources; no third-party code). The player release
+carries this notice as `THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game
+files are bundled.
 
 ## Intel CMAA2 (research source only - not bundled)
 
@@ -86,4 +89,6 @@ The DXVK edition carries this notice as `THIRD-PARTY-NOTICES.txt` and as
 ## Not bundled
 
 - **ReShade** - linked, never bundled.
+- **DXVK** - not included in the standard (main) release; the DXVK edition
+  bundles the unmodified official 3.2 x32 DLLs with the notice above.
 - **dgVoodoo2** - not used. Its redistribution terms are restrictive.

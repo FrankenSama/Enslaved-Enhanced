@@ -1,0 +1,979 @@
+/* ---- D3D10 HUD fix (GitHub issue #1) --------------------------------------
+   The game's native D3D10 renderer draws the in-game HUD/canvas pass into the
+   HDR scene target (R16G16B16A16_FLOAT, depth unbound) after the scene and
+   most post-processing but before the final HDR -> LDR tonemap/copy. The
+   tonemap then clips and blooms the HUD bars/menus, which is the overbright
+   HUD from issue #1 (F-179..F-182).
+
+   This layer hooks the native D3D10 device's OMSetRenderTargets. When the
+   engine binds a full-size HDR target with no depth (the HUD pass), the draw
+   goes into a transparent LDR (R8G8B8A8_UNORM) overlay target with the
+   engine's own shaders/blend states. The finished overlay is alpha-composited
+   over the swap-chain backbuffer at Present, after the engine's tonemap and
+   final copy, so the HUD is displayed in LDR with the same colours as the
+   D3D9 path. The overlay shaders are precompiled SM4 bytecode below (no
+   runtime shader compilation).
+
+   D3D10 is only hooked when the game is actually going to use it (the
+   -d3d10 command-line flag or AllowD3D10=True in the user MonkeyEngine.ini),
+   so the D3D9 path never loads D3D10/DXGI or installs these hooks.          */
+
+static const unsigned char kD3D10OverlayVS[660] = {
+    0x44, 0x58, 0x42, 0x43, 0x52, 0x61, 0x64, 0x2B, 0xBE, 0x41, 0x34, 0xBC,
+    0xAF, 0x81, 0xE2, 0x12, 0xE2, 0x34, 0x09, 0xBC, 0x01, 0x00, 0x00, 0x00,
+    0x94, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,
+    0x80, 0x00, 0x00, 0x00, 0xB4, 0x00, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00,
+    0x18, 0x02, 0x00, 0x00, 0x52, 0x44, 0x45, 0x46, 0x44, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x1C, 0x00, 0x00, 0x00, 0x00, 0x04, 0xFE, 0xFF, 0x00, 0x81, 0x00, 0x00,
+    0x1C, 0x00, 0x00, 0x00, 0x4D, 0x69, 0x63, 0x72, 0x6F, 0x73, 0x6F, 0x66,
+    0x74, 0x20, 0x28, 0x52, 0x29, 0x20, 0x48, 0x4C, 0x53, 0x4C, 0x20, 0x53,
+    0x68, 0x61, 0x64, 0x65, 0x72, 0x20, 0x43, 0x6F, 0x6D, 0x70, 0x69, 0x6C,
+    0x65, 0x72, 0x20, 0x31, 0x30, 0x2E, 0x31, 0x00, 0x49, 0x53, 0x47, 0x4E,
+    0x2C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x53, 0x56, 0x5F, 0x56, 0x65, 0x72, 0x74, 0x65, 0x78, 0x49, 0x44, 0x00,
+    0x4F, 0x53, 0x47, 0x4E, 0x50, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0F, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x03, 0x0C, 0x00, 0x00, 0x53, 0x56, 0x5F, 0x50, 0x4F, 0x53, 0x49, 0x54,
+    0x49, 0x4F, 0x4E, 0x00, 0x54, 0x45, 0x58, 0x43, 0x4F, 0x4F, 0x52, 0x44,
+    0x00, 0xAB, 0xAB, 0xAB, 0x53, 0x48, 0x44, 0x52, 0x04, 0x01, 0x00, 0x00,
+    0x40, 0x00, 0x01, 0x00, 0x41, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x04,
+    0x12, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+    0x67, 0x00, 0x00, 0x04, 0xF2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x03, 0x32, 0x20, 0x10, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00,
+    0x36, 0x00, 0x00, 0x08, 0xC2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x20, 0x00, 0x00, 0x0A,
+    0x32, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x10, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x37, 0x00, 0x00, 0x0F, 0x32, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x46, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x40, 0x00, 0x00,
+    0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00, 0x80, 0xBF,
+    0x00, 0x00, 0x80, 0xBF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x07, 0x12, 0x20, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x0A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x40, 0x37, 0x00, 0x00, 0x09, 0x22, 0x20, 0x10, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x40, 0x00, 0x00, 0x00, 0x00, 0x80, 0xBF, 0x01, 0x40, 0x00, 0x00,
+    0x00, 0x00, 0x80, 0x3F, 0x3E, 0x00, 0x00, 0x01, 0x53, 0x54, 0x41, 0x54,
+    0x74, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const unsigned char kD3D10OverlayPS[592] = {
+    0x44, 0x58, 0x42, 0x43, 0x7C, 0x27, 0xB1, 0x94, 0x0F, 0x00, 0x3E, 0xF9,
+    0xC4, 0xBA, 0x3E, 0x05, 0x68, 0x60, 0xF5, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x50, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,
+    0xDC, 0x00, 0x00, 0x00, 0x34, 0x01, 0x00, 0x00, 0x68, 0x01, 0x00, 0x00,
+    0xD4, 0x01, 0x00, 0x00, 0x52, 0x44, 0x45, 0x46, 0xA0, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x1C, 0x00, 0x00, 0x00, 0x00, 0x04, 0xFF, 0xFF, 0x00, 0x81, 0x00, 0x00,
+    0x76, 0x00, 0x00, 0x00, 0x5C, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x6B, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x0D, 0x00, 0x00, 0x00, 0x6F, 0x76, 0x65, 0x72,
+    0x6C, 0x61, 0x79, 0x53, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x72, 0x00, 0x6F,
+    0x76, 0x65, 0x72, 0x6C, 0x61, 0x79, 0x54, 0x65, 0x78, 0x00, 0x4D, 0x69,
+    0x63, 0x72, 0x6F, 0x73, 0x6F, 0x66, 0x74, 0x20, 0x28, 0x52, 0x29, 0x20,
+    0x48, 0x4C, 0x53, 0x4C, 0x20, 0x53, 0x68, 0x61, 0x64, 0x65, 0x72, 0x20,
+    0x43, 0x6F, 0x6D, 0x70, 0x69, 0x6C, 0x65, 0x72, 0x20, 0x31, 0x30, 0x2E,
+    0x31, 0x00, 0xAB, 0xAB, 0x49, 0x53, 0x47, 0x4E, 0x50, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x53, 0x56, 0x5F, 0x50,
+    0x4F, 0x53, 0x49, 0x54, 0x49, 0x4F, 0x4E, 0x00, 0x54, 0x45, 0x58, 0x43,
+    0x4F, 0x4F, 0x52, 0x44, 0x00, 0xAB, 0xAB, 0xAB, 0x4F, 0x53, 0x47, 0x4E,
+    0x2C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00,
+    0x53, 0x56, 0x5F, 0x54, 0x41, 0x52, 0x47, 0x45, 0x54, 0x00, 0xAB, 0xAB,
+    0x53, 0x48, 0x44, 0x52, 0x64, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+    0x19, 0x00, 0x00, 0x00, 0x5A, 0x00, 0x00, 0x03, 0x00, 0x60, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x58, 0x18, 0x00, 0x04, 0x00, 0x70, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x55, 0x55, 0x00, 0x00, 0x62, 0x10, 0x00, 0x03,
+    0x32, 0x10, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x03,
+    0xF2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x09,
+    0xF2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, 0x10, 0x10, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x46, 0x7E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x60, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3E, 0x00, 0x00, 0x01,
+    0x53, 0x54, 0x41, 0x54, 0x74, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+};
+
+typedef HRESULT (WINAPI *D3D10CreateDeviceFn)(IDXGIAdapter*, D3D10_DRIVER_TYPE,
+                                              HMODULE, UINT, UINT,
+                                              ID3D10Device**);
+typedef HRESULT (WINAPI *CreateDXGIFactoryFn)(REFIID, void**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateSwapChain10Fn)(
+    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+typedef HRESULT (STDMETHODCALLTYPE *Present10Fn)(IDXGISwapChain*, UINT, UINT);
+typedef void (STDMETHODCALLTYPE *OMSetRenderTargets10Fn)(
+    ID3D10Device*, UINT, ID3D10RenderTargetView* const*,
+    ID3D10DepthStencilView*);
+typedef void (STDMETHODCALLTYPE *OMSetBlendState10Fn)(
+    ID3D10Device*, ID3D10BlendState*, const FLOAT[4], UINT);
+
+const int kVtable10CreateSwapChain    = 10;
+const int kVtable10Present            = 8;
+const int kVtable10OMSetRenderTargets = 24;
+const int kVtable10OMSetBlendState    = 25;
+
+D3D10CreateDeviceFn g_realD3D10CreateDevice = NULL;
+CreateDXGIFactoryFn g_realD3D10CreateFactory = NULL;
+CreateSwapChain10Fn g_realD3D10CreateSwapChain = NULL;
+Present10Fn g_realD3D10Present = NULL;
+OMSetRenderTargets10Fn g_realD3D10OMSetRenderTargets = NULL;
+OMSetBlendState10Fn g_realD3D10OMSetBlendState = NULL;
+bool g_inD3D10InternalCall = false;
+bool g_loggedD3D10OverlayComposite = false;
+
+struct D3D10InlineHookEntry {
+    void* target;
+    void* trampoline;
+};
+D3D10InlineHookEntry g_d3d10InlineHooks[16];
+int g_d3d10InlineHookCount = 0;
+
+void* InstallD3D10InlineHook(void* target, void* detour, const char* name) {
+    if (!target || !detour) {
+        return NULL;
+    }
+    for (int i = 0; i < g_d3d10InlineHookCount; ++i) {
+        if (g_d3d10InlineHooks[i].target == target) {
+            return g_d3d10InlineHooks[i].trampoline;
+        }
+    }
+    if (g_d3d10InlineHookCount >= 16) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: inline hook table full");
+        return NULL;
+    }
+    const unsigned char* bytes = (const unsigned char*)target;
+    if (!(bytes[0] == 0x8B && bytes[1] == 0xFF && bytes[2] == 0x55 &&
+          bytes[3] == 0x8B && bytes[4] == 0xEC)) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: %s at %p does not have the "
+            "expected hotpatch prologue - not hooked", name, target);
+        return NULL;
+    }
+    void* trampoline = hook::InstallJmpHook(target, detour, 5);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: could not hook %s at %p",
+            name, target);
+        return NULL;
+    }
+    g_d3d10InlineHooks[g_d3d10InlineHookCount].target = target;
+    g_d3d10InlineHooks[g_d3d10InlineHookCount].trampoline = trampoline;
+    ++g_d3d10InlineHookCount;
+    return trampoline;
+}
+
+struct D3D10Overlay {
+    ID3D10Texture2D* texture;
+    ID3D10RenderTargetView* rtv;
+    ID3D10ShaderResourceView* srv;
+    UINT width;
+    UINT height;
+    ID3D10VertexShader* vs;
+    ID3D10PixelShader* ps;
+    ID3D10BlendState* blend;
+    ID3D10BlendState* hudAlphaBlend;
+    ID3D10BlendState* hudPremulBlend;
+    ID3D10BlendState* hudOpaqueBlend;
+    ID3D10DepthStencilState* depth;
+    ID3D10RasterizerState* raster;
+    ID3D10SamplerState* sampler;
+    bool usedThisFrame;
+};
+
+struct D3D10DeviceEntry {
+    ID3D10Device* device;
+    OMSetRenderTargets10Fn omSetRenderTargets;
+    OMSetBlendState10Fn omSetBlendState;
+    D3D10Overlay overlay;
+    bool loggedRedirect;
+    /* Original blend state saved while the HUD pass is redirected, so the
+       engine's alpha-write-disabled state can be swapped for a coverage-
+       accumulating twin and restored when the pass ends. */
+    ID3D10BlendState* hudSavedBlend;
+    FLOAT hudSavedBlendFactor[4];
+    UINT hudSavedSampleMask;
+    bool inHudBlendRedirect;
+    bool hudBlendSubstituted;
+};
+bool g_d3d10InHudRedirect = false;
+int g_d3d10BlendLogs = 0;
+
+void EndD3D10HudBlendRedirect(D3D10DeviceEntry* entry);
+
+const int kMaxD3D10Devices = 8;
+D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
+int g_d3d10DeviceCount = 0;
+
+D3D10DeviceEntry* FindD3D10Device(ID3D10Device* device) {
+    for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+        if (g_d3d10Devices[i].device == device) {
+            return &g_d3d10Devices[i];
+        }
+    }
+    return NULL;
+}
+
+D3D10DeviceEntry* AddD3D10Device(ID3D10Device* device) {
+    D3D10DeviceEntry* existing = FindD3D10Device(device);
+    if (existing) {
+        return existing;
+    }
+    if (g_d3d10DeviceCount >= kMaxD3D10Devices) {
+        return NULL;
+    }
+    D3D10DeviceEntry& entry = g_d3d10Devices[g_d3d10DeviceCount++];
+    ZeroMemory(&entry, sizeof(entry));
+    entry.device = device;
+    return &entry;
+}
+
+bool DescribeD3D10RTV(ID3D10RenderTargetView* view, UINT* width, UINT* height,
+                      DXGI_FORMAT* format) {
+    *width = 0;
+    *height = 0;
+    *format = DXGI_FORMAT_UNKNOWN;
+    if (!view) {
+        return false;
+    }
+    ID3D10Resource* resource = NULL;
+    view->GetResource(&resource);
+    if (!resource) {
+        return false;
+    }
+    ID3D10Texture2D* texture = NULL;
+    if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D10Texture2D),
+                                           (void**)&texture)) && texture) {
+        D3D10_TEXTURE2D_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        texture->GetDesc(&desc);
+        *width = desc.Width;
+        *height = desc.Height;
+        *format = desc.Format;
+        texture->Release();
+    }
+    resource->Release();
+    return *width != 0 && *height != 0;
+}
+
+void ReleaseD3D10OverlayTargets(D3D10Overlay& overlay) {
+    if (overlay.srv) { overlay.srv->Release(); overlay.srv = NULL; }
+    if (overlay.rtv) { overlay.rtv->Release(); overlay.rtv = NULL; }
+    if (overlay.texture) { overlay.texture->Release(); overlay.texture = NULL; }
+    overlay.width = 0;
+    overlay.height = 0;
+    overlay.usedThisFrame = false;
+}
+void ReleaseD3D10OverlayStates(D3D10Overlay& overlay) {
+    ReleaseD3D10OverlayTargets(overlay);
+    if (overlay.vs) { overlay.vs->Release(); overlay.vs = NULL; }
+    if (overlay.ps) { overlay.ps->Release(); overlay.ps = NULL; }
+    if (overlay.blend) { overlay.blend->Release(); overlay.blend = NULL; }
+    if (overlay.hudAlphaBlend) { overlay.hudAlphaBlend->Release(); overlay.hudAlphaBlend = NULL; }
+    if (overlay.hudPremulBlend) { overlay.hudPremulBlend->Release(); overlay.hudPremulBlend = NULL; }
+    if (overlay.hudOpaqueBlend) { overlay.hudOpaqueBlend->Release(); overlay.hudOpaqueBlend = NULL; }
+    if (overlay.depth) { overlay.depth->Release(); overlay.depth = NULL; }
+    if (overlay.raster) { overlay.raster->Release(); overlay.raster = NULL; }
+    if (overlay.sampler) { overlay.sampler->Release(); overlay.sampler = NULL; }
+}
+
+bool CreateD3D10OverlayStates(D3D10DeviceEntry* entry) {
+    D3D10Overlay& overlay = entry->overlay;
+    if (overlay.vs && overlay.ps && overlay.blend && overlay.hudAlphaBlend &&
+        overlay.hudPremulBlend && overlay.hudOpaqueBlend && overlay.depth &&
+        overlay.raster && overlay.sampler) {
+        return true;
+    }
+    ID3D10Device* device = entry->device;
+    if (!overlay.vs && FAILED(device->CreateVertexShader(
+            kD3D10OverlayVS, sizeof(kD3D10OverlayVS), &overlay.vs))) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay vertex shader creation failed");
+        return false;
+    }
+    if (!overlay.ps && FAILED(device->CreatePixelShader(
+            kD3D10OverlayPS, sizeof(kD3D10OverlayPS), &overlay.ps))) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay pixel shader creation failed");
+        return false;
+    }
+    if (!overlay.blend) {
+        D3D10_BLEND_DESC blend;
+        ZeroMemory(&blend, sizeof(blend));
+        blend.BlendEnable[0] = TRUE;
+        blend.SrcBlend = D3D10_BLEND_ONE;
+        blend.DestBlend = D3D10_BLEND_INV_SRC_ALPHA;
+        blend.BlendOp = D3D10_BLEND_OP_ADD;
+        blend.SrcBlendAlpha = D3D10_BLEND_ONE;
+        blend.DestBlendAlpha = D3D10_BLEND_INV_SRC_ALPHA;
+        blend.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+        blend.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&blend, &overlay.blend))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay blend state creation failed");
+            return false;
+        }
+    }
+    if (!overlay.hudAlphaBlend) {
+        /* The engine's HUD blend state uses SRC_ALPHA / INV_SRC_ALPHA for RGB
+           but ZERO / ONE for alpha, so a transparent overlay would lose the
+           coverage alpha. This twin keeps the same RGB blend and accumulates
+           coverage in alpha (ONE / INV_SRC_ALPHA), which the final
+           ONE / INV_SRC_ALPHA composite needs. */
+        D3D10_BLEND_DESC hudBlend;
+        ZeroMemory(&hudBlend, sizeof(hudBlend));
+        hudBlend.BlendEnable[0] = TRUE;
+        hudBlend.SrcBlend = D3D10_BLEND_SRC_ALPHA;
+        hudBlend.DestBlend = D3D10_BLEND_INV_SRC_ALPHA;
+        hudBlend.BlendOp = D3D10_BLEND_OP_ADD;
+        hudBlend.SrcBlendAlpha = D3D10_BLEND_ONE;
+        hudBlend.DestBlendAlpha = D3D10_BLEND_INV_SRC_ALPHA;
+        hudBlend.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+        hudBlend.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&hudBlend, &overlay.hudAlphaBlend))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: HUD alpha blend state creation failed");
+            return false;
+        }
+    }
+    if (!overlay.hudPremulBlend) {
+        /* Premultiplied-alpha variant (ONE / INV_SRC_ALPHA for RGB) with the
+           same coverage-accumulating alpha channel. */
+        D3D10_BLEND_DESC hudBlend;
+        ZeroMemory(&hudBlend, sizeof(hudBlend));
+        hudBlend.BlendEnable[0] = TRUE;
+        hudBlend.SrcBlend = D3D10_BLEND_ONE;
+        hudBlend.DestBlend = D3D10_BLEND_INV_SRC_ALPHA;
+        hudBlend.BlendOp = D3D10_BLEND_OP_ADD;
+        hudBlend.SrcBlendAlpha = D3D10_BLEND_ONE;
+        hudBlend.DestBlendAlpha = D3D10_BLEND_INV_SRC_ALPHA;
+        hudBlend.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+        hudBlend.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&hudBlend, &overlay.hudPremulBlend))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: HUD premultiplied blend state creation failed");
+            return false;
+        }
+    }
+    if (!overlay.hudOpaqueBlend) {
+        /* The engine's HUD shaders do not write a usable alpha channel for
+           unblended draws (alpha is ignored by its blend state). To keep
+           opaque HUD elements opaque in the overlay, replace RGB and force
+           alpha to 1 through the blend factor. */
+        D3D10_BLEND_DESC hudBlend;
+        ZeroMemory(&hudBlend, sizeof(hudBlend));
+        hudBlend.BlendEnable[0] = TRUE;
+        hudBlend.SrcBlend = D3D10_BLEND_ONE;
+        hudBlend.DestBlend = D3D10_BLEND_ZERO;
+        hudBlend.BlendOp = D3D10_BLEND_OP_ADD;
+        hudBlend.SrcBlendAlpha = D3D10_BLEND_BLEND_FACTOR;
+        hudBlend.DestBlendAlpha = D3D10_BLEND_ZERO;
+        hudBlend.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+        hudBlend.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&hudBlend, &overlay.hudOpaqueBlend))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: HUD opaque blend state creation failed");
+            return false;
+        }
+    }
+    if (!overlay.depth) {
+        D3D10_DEPTH_STENCIL_DESC depth;
+        ZeroMemory(&depth, sizeof(depth));
+        depth.DepthEnable = FALSE;
+        depth.StencilEnable = FALSE;
+        if (FAILED(device->CreateDepthStencilState(&depth, &overlay.depth))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay depth state creation failed");
+            return false;
+        }
+    }
+    if (!overlay.raster) {
+        D3D10_RASTERIZER_DESC raster;
+        ZeroMemory(&raster, sizeof(raster));
+        raster.FillMode = D3D10_FILL_SOLID;
+        raster.CullMode = D3D10_CULL_NONE;
+        raster.DepthClipEnable = FALSE;
+        if (FAILED(device->CreateRasterizerState(&raster, &overlay.raster))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay raster state creation failed");
+            return false;
+        }
+    }
+    if (!overlay.sampler) {
+        D3D10_SAMPLER_DESC sampler;
+        ZeroMemory(&sampler, sizeof(sampler));
+        sampler.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = D3D10_TEXTURE_ADDRESS_CLAMP;
+        sampler.AddressV = D3D10_TEXTURE_ADDRESS_CLAMP;
+        sampler.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP;
+        sampler.ComparisonFunc = D3D10_COMPARISON_NEVER;
+        sampler.MaxLOD = D3D10_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&sampler, &overlay.sampler))) {
+            Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay sampler creation failed");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EnsureD3D10Overlay(D3D10DeviceEntry* entry, UINT width, UINT height) {
+    D3D10Overlay& overlay = entry->overlay;
+    if (overlay.texture && overlay.rtv && overlay.srv &&
+        overlay.width == width && overlay.height == height) {
+        return true;
+    }
+    if (!CreateD3D10OverlayStates(entry)) {
+        return false;
+    }
+    ID3D10Device* device = entry->device;
+    ReleaseD3D10OverlayTargets(overlay);
+
+    D3D10_TEXTURE2D_DESC texture;
+    ZeroMemory(&texture, sizeof(texture));
+    texture.Width = width;
+    texture.Height = height;
+    texture.MipLevels = 1;
+    texture.ArraySize = 1;
+    texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture.SampleDesc.Count = 1;
+    texture.Usage = D3D10_USAGE_DEFAULT;
+    texture.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&texture, NULL, &overlay.texture))) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay texture creation failed (%ux%u)",
+            width, height);
+        ReleaseD3D10OverlayTargets(overlay);
+        return false;
+    }
+    D3D10_RENDER_TARGET_VIEW_DESC rtv;
+    ZeroMemory(&rtv, sizeof(rtv));
+    rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtv.ViewDimension = D3D10_RTV_DIMENSION_TEXTURE2D;
+    if (FAILED(device->CreateRenderTargetView(overlay.texture, &rtv, &overlay.rtv))) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay RTV creation failed");
+        ReleaseD3D10OverlayTargets(overlay);
+        return false;
+    }
+    D3D10_SHADER_RESOURCE_VIEW_DESC srv;
+    ZeroMemory(&srv, sizeof(srv));
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1;
+    if (FAILED(device->CreateShaderResourceView(overlay.texture, &srv, &overlay.srv))) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: overlay SRV creation failed");
+        ReleaseD3D10OverlayTargets(overlay);
+        return false;
+    }
+    overlay.width = width;
+    overlay.height = height;
+    overlay.usedThisFrame = false;
+    const FLOAT clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    g_inD3D10InternalCall = true;
+    device->ClearRenderTargetView(overlay.rtv, clear);
+    g_inD3D10InternalCall = false;
+    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: LDR overlay ready %ux%u", width, height);
+    return true;
+}
+
+void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
+    if (!swapChain || g_inD3D10InternalCall) {
+        return;
+    }
+    ID3D10Device* device = NULL;
+    if (FAILED(swapChain->GetDevice(__uuidof(ID3D10Device), (void**)&device)) ||
+        !device) {
+        return;
+    }
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (!entry || !entry->overlay.usedThisFrame || !entry->overlay.rtv ||
+        !entry->overlay.srv) {
+        device->Release();
+        return;
+    }
+    D3D10Overlay& overlay = entry->overlay;
+    ID3D10Texture2D* backbuffer = NULL;
+    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
+                                    (void**)&backbuffer)) || !backbuffer) {
+        device->Release();
+        return;
+    }
+    D3D10_TEXTURE2D_DESC backDesc;
+    ZeroMemory(&backDesc, sizeof(backDesc));
+    backbuffer->GetDesc(&backDesc);
+    ID3D10RenderTargetView* backbufferRTV = NULL;
+    const HRESULT rtvResult = device->CreateRenderTargetView(backbuffer, NULL,
+                                                             &backbufferRTV);
+    backbuffer->Release();
+    if (FAILED(rtvResult) || !backbufferRTV) {
+        device->Release();
+        return;
+    }
+
+    ID3D10RenderTargetView* savedRTVs[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ZeroMemory(savedRTVs, sizeof(savedRTVs));
+    UINT savedRTVBoundCount = 0;
+    ID3D10DepthStencilView* savedDSV = NULL;
+    ID3D10VertexShader* savedVS = NULL;
+    ID3D10PixelShader* savedPS = NULL;
+    ID3D10GeometryShader* savedGS = NULL;
+    ID3D10InputLayout* savedLayout = NULL;
+    ID3D10BlendState* savedBlend = NULL;
+    FLOAT savedBlendFactor[4] = { 1, 1, 1, 1 };
+    UINT savedSampleMask = 0xFFFFFFFF;
+    ID3D10DepthStencilState* savedDepth = NULL;
+    UINT savedStencilRef = 0;
+    ID3D10RasterizerState* savedRaster = NULL;
+    ID3D10SamplerState* savedSampler = NULL;
+    ID3D10ShaderResourceView* savedSRV = NULL;
+    D3D10_PRIMITIVE_TOPOLOGY savedTopology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    UINT savedViewportCount = 16;
+    D3D10_VIEWPORT savedViewports[16];
+    ZeroMemory(savedViewports, sizeof(savedViewports));
+
+    g_inD3D10InternalCall = true;
+    device->OMGetRenderTargets(D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                               savedRTVs, &savedDSV);
+    for (UINT i = 0; i < D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (savedRTVs[i]) {
+            savedRTVBoundCount = i + 1;
+        }
+    }
+    device->VSGetShader(&savedVS);
+    device->PSGetShader(&savedPS);
+    device->GSGetShader(&savedGS);
+    device->IAGetInputLayout(&savedLayout);
+    device->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
+    device->OMGetDepthStencilState(&savedDepth, &savedStencilRef);
+    device->RSGetState(&savedRaster);
+    device->PSGetSamplers(0, 1, &savedSampler);
+    device->PSGetShaderResources(0, 1, &savedSRV);
+    device->IAGetPrimitiveTopology(&savedTopology);
+    device->RSGetViewports(&savedViewportCount, savedViewports);
+
+    D3D10_VIEWPORT viewport;
+    viewport.TopLeftX = 0;
+    viewport.TopLeftY = 0;
+    viewport.Width = backDesc.Width;
+    viewport.Height = backDesc.Height;
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+
+    device->OMSetRenderTargets(1, &backbufferRTV, NULL);
+    device->RSSetViewports(1, &viewport);
+    device->IASetInputLayout(NULL);
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    device->GSSetShader(NULL);
+    device->VSSetShader(overlay.vs);
+    device->PSSetShader(overlay.ps);
+    device->PSSetShaderResources(0, 1, &overlay.srv);
+    device->PSSetSamplers(0, 1, &overlay.sampler);
+    device->OMSetBlendState(overlay.blend, NULL, 0xFFFFFFFF);
+    device->OMSetDepthStencilState(overlay.depth, 0);
+    device->RSSetState(overlay.raster);
+    device->Draw(3, 0);
+
+    if (savedRTVBoundCount > 0) {
+        device->OMSetRenderTargets(savedRTVBoundCount, savedRTVs, savedDSV);
+    } else {
+        device->OMSetRenderTargets(0, NULL, savedDSV);
+    }
+    if (savedViewportCount > 0) {
+        device->RSSetViewports(savedViewportCount, savedViewports);
+    }
+    device->IASetInputLayout(savedLayout);
+    device->IASetPrimitiveTopology(savedTopology);
+    device->GSSetShader(savedGS);
+    device->VSSetShader(savedVS);
+    device->PSSetShader(savedPS);
+    device->PSSetShaderResources(0, 1, &savedSRV);
+    device->PSSetSamplers(0, 1, &savedSampler);
+    device->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
+    device->OMSetDepthStencilState(savedDepth, savedStencilRef);
+    device->RSSetState(savedRaster);
+    const FLOAT clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    device->ClearRenderTargetView(overlay.rtv, clear);
+    g_inD3D10InternalCall = false;
+    if (entry->inHudBlendRedirect) {
+        EndD3D10HudBlendRedirect(entry);
+    }
+    g_d3d10InHudRedirect = false;
+
+    if (!g_loggedD3D10OverlayComposite) {
+        g_loggedD3D10OverlayComposite = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: LDR overlay composited "
+            "over the %ux%u backbuffer", backDesc.Width, backDesc.Height);
+    }
+
+    for (UINT i = 0; i < D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (savedRTVs[i]) {
+            savedRTVs[i]->Release();
+        }
+    }
+    if (savedDSV) savedDSV->Release();
+    if (savedVS) savedVS->Release();
+    if (savedPS) savedPS->Release();
+    if (savedGS) savedGS->Release();
+    if (savedLayout) savedLayout->Release();
+    if (savedBlend) savedBlend->Release();
+    if (savedDepth) savedDepth->Release();
+    if (savedRaster) savedRaster->Release();
+    if (savedSampler) savedSampler->Release();
+    if (savedSRV) savedSRV->Release();
+    backbufferRTV->Release();
+    overlay.usedThisFrame = false;
+    device->Release();
+}
+
+void ReleaseD3D10HudBlendSave(D3D10DeviceEntry* entry) {
+    if (entry->hudSavedBlend) {
+        entry->hudSavedBlend->Release();
+        entry->hudSavedBlend = NULL;
+    }
+    entry->hudSavedBlendFactor[0] = 1.0f;
+    entry->hudSavedBlendFactor[1] = 1.0f;
+    entry->hudSavedBlendFactor[2] = 1.0f;
+    entry->hudSavedBlendFactor[3] = 1.0f;
+    entry->hudSavedSampleMask = 0xFFFFFFFFu;
+}
+
+/* Picks the overlay-side replacement for the engine's HUD blend state.
+   Returns true and fills `chosen`/`chosenFactor` when the state must be
+   swapped; returns false to pass the engine's state through unchanged. */
+bool ChooseD3D10HudBlendState(D3D10DeviceEntry* entry, ID3D10BlendState* blendState,
+                              const FLOAT inFactor[4], ID3D10BlendState** chosen,
+                              FLOAT chosenFactor[4]) {
+    D3D10Overlay& overlay = entry->overlay;
+    *chosen = NULL;
+    for (int i = 0; i < 4; ++i) {
+        chosenFactor[i] = inFactor ? inFactor[i] : 1.0f;
+    }
+    if (!blendState) {
+        *chosen = overlay.hudOpaqueBlend;
+        chosenFactor[0] = chosenFactor[1] = chosenFactor[2] = chosenFactor[3] = 1.0f;
+        return overlay.hudOpaqueBlend != NULL;
+    }
+    D3D10_BLEND_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    blendState->GetDesc(&desc);
+    const bool add = desc.BlendOp == D3D10_BLEND_OP_ADD;
+    if (!desc.BlendEnable[0]) {
+        /* Unblended HUD draws ignore alpha; make them opaque in the overlay. */
+        *chosen = overlay.hudOpaqueBlend;
+        chosenFactor[0] = chosenFactor[1] = chosenFactor[2] = chosenFactor[3] = 1.0f;
+        return overlay.hudOpaqueBlend != NULL;
+    }
+    if (add && desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
+        desc.DestBlend == D3D10_BLEND_INV_SRC_ALPHA) {
+        *chosen = overlay.hudAlphaBlend;
+        return overlay.hudAlphaBlend != NULL;
+    }
+    if (add && desc.SrcBlend == D3D10_BLEND_ONE &&
+        desc.DestBlend == D3D10_BLEND_INV_SRC_ALPHA) {
+        *chosen = overlay.hudPremulBlend;
+        return overlay.hudPremulBlend != NULL;
+    }
+    if (add && desc.DestBlend == D3D10_BLEND_ONE &&
+        desc.BlendOpAlpha == D3D10_BLEND_OP_ADD &&
+        desc.SrcBlendAlpha == D3D10_BLEND_ZERO &&
+        desc.DestBlendAlpha == D3D10_BLEND_ONE) {
+        /* Additive HUD layer: RGB is added and the coverage alpha is left
+           untouched, which is exactly what the final composite needs. */
+        return false;
+    }
+    if (g_d3d10BlendLogs < 4) {
+        ++g_d3d10BlendLogs;
+        Log(EE_LEVEL_INFO,
+            "display: D3D10 HUD fix: HUD pass keeps blend en=%d src=%d dst=%d op=%d "
+            "srcA=%d dstA=%d opA=%d mask=%X",
+            (int)desc.BlendEnable[0], (int)desc.SrcBlend,
+            (int)desc.DestBlend, (int)desc.BlendOp,
+            (int)desc.SrcBlendAlpha, (int)desc.DestBlendAlpha,
+            (int)desc.BlendOpAlpha,
+            (unsigned)desc.RenderTargetWriteMask[0]);
+    }
+    return false;
+}
+
+void BeginD3D10HudBlendRedirect(D3D10DeviceEntry* entry) {
+    ReleaseD3D10HudBlendSave(entry);
+    ID3D10Device* device = entry->device;
+    FLOAT factor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    UINT mask = 0xFFFFFFFFu;
+    device->OMGetBlendState(&entry->hudSavedBlend, factor, &mask);
+    for (int i = 0; i < 4; ++i) {
+        entry->hudSavedBlendFactor[i] = factor[i];
+    }
+    entry->hudSavedSampleMask = mask;
+    entry->inHudBlendRedirect = true;
+    entry->hudBlendSubstituted = false;
+    ID3D10BlendState* chosen = NULL;
+    FLOAT chosenFactor[4];
+    if (ChooseD3D10HudBlendState(entry, entry->hudSavedBlend, factor, &chosen,
+                                 chosenFactor) && chosen) {
+        entry->hudBlendSubstituted = true;
+        entry->omSetBlendState(device, chosen, chosenFactor, mask);
+    }
+}
+
+void EndD3D10HudBlendRedirect(D3D10DeviceEntry* entry) {
+    if (!entry->inHudBlendRedirect) {
+        return;
+    }
+    if (entry->hudBlendSubstituted) {
+        entry->omSetBlendState(entry->device, entry->hudSavedBlend,
+                               entry->hudSavedBlendFactor,
+                               entry->hudSavedSampleMask);
+    }
+    ReleaseD3D10HudBlendSave(entry);
+    entry->inHudBlendRedirect = false;
+    entry->hudBlendSubstituted = false;
+}
+
+void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
+    ID3D10Device* device, UINT numViews,
+    ID3D10RenderTargetView* const* renderTargets,
+    ID3D10DepthStencilView* depthStencil) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (!entry || !entry->omSetRenderTargets) {
+        if (g_realD3D10OMSetRenderTargets) {
+            g_realD3D10OMSetRenderTargets(device, numViews, renderTargets,
+                                          depthStencil);
+        }
+        return;
+    }
+    if (!g_inD3D10InternalCall) {
+        if (numViews == 1 && renderTargets && renderTargets[0] && !depthStencil) {
+            UINT width = 0;
+            UINT height = 0;
+            DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+            if (DescribeD3D10RTV(renderTargets[0], &width, &height, &format) &&
+                format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                width >= 640 && height >= 360 &&
+                EnsureD3D10Overlay(entry, width, height)) {
+                if (!entry->inHudBlendRedirect) {
+                    BeginD3D10HudBlendRedirect(entry);
+                }
+                g_d3d10InHudRedirect = true;
+                D3D10Overlay& overlay = entry->overlay;
+                if (!overlay.usedThisFrame) {
+                    const FLOAT clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    g_inD3D10InternalCall = true;
+                    device->ClearRenderTargetView(overlay.rtv, clear);
+                    g_inD3D10InternalCall = false;
+                    overlay.usedThisFrame = true;
+                    if (!entry->loggedRedirect) {
+                        entry->loggedRedirect = true;
+                        Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: redirected the "
+                            "HDR no-depth canvas pass (%ux%u) to the LDR overlay",
+                            width, height);
+                    }
+                }
+                g_inD3D10InternalCall = true;
+                entry->omSetRenderTargets(device, 1, &overlay.rtv, NULL);
+                g_inD3D10InternalCall = false;
+                return;
+            }
+        }
+        if (entry->inHudBlendRedirect) {
+            EndD3D10HudBlendRedirect(entry);
+        }
+        g_d3d10InHudRedirect = false;
+    }
+    entry->omSetRenderTargets(device, numViews, renderTargets, depthStencil);
+}
+
+void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
+    ID3D10Device* device, ID3D10BlendState* blendState,
+    const FLOAT blendFactor[4], UINT sampleMask) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (!entry || !entry->omSetBlendState) {
+        if (g_realD3D10OMSetBlendState) {
+            g_realD3D10OMSetBlendState(device, blendState, blendFactor, sampleMask);
+        }
+        return;
+    }
+    if (entry->inHudBlendRedirect && !g_inD3D10InternalCall) {
+        if (entry->hudSavedBlend) {
+            entry->hudSavedBlend->Release();
+        }
+        entry->hudSavedBlend = blendState;
+        if (entry->hudSavedBlend) {
+            entry->hudSavedBlend->AddRef();
+        }
+        for (int i = 0; i < 4; ++i) {
+            entry->hudSavedBlendFactor[i] = blendFactor ? blendFactor[i] : 1.0f;
+        }
+        entry->hudSavedSampleMask = sampleMask;
+        ID3D10BlendState* chosen = NULL;
+        FLOAT chosenFactor[4];
+        if (ChooseD3D10HudBlendState(entry, blendState, blendFactor, &chosen,
+                                     chosenFactor) && chosen) {
+            entry->hudBlendSubstituted = true;
+            entry->omSetBlendState(device, chosen, chosenFactor, sampleMask);
+        } else {
+            entry->hudBlendSubstituted = false;
+            entry->omSetBlendState(device, blendState, blendFactor, sampleMask);
+        }
+        return;
+    }
+    entry->omSetBlendState(device, blendState, blendFactor, sampleMask);
+}
+
+HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
+                                              UINT syncInterval, UINT flags) {
+    if (!g_inD3D10InternalCall) {
+        CompositeD3D10Overlay(swapChain);
+    }
+    if (!g_realD3D10Present) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    return g_realD3D10Present(swapChain, syncInterval, flags);
+}
+
+HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
+    IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** swapChain) {
+    const HRESULT result = g_realD3D10CreateSwapChain(factory, device, desc,
+                                                       swapChain);
+    if (SUCCEEDED(result) && swapChain && *swapChain) {
+        void** vtable = *(void***)*swapChain;
+        if (vtable[kVtable10Present] != (void*)&D3D10PresentDetour) {
+            void* previous = hook::PatchVtable(vtable, kVtable10Present,
+                                               (void*)&D3D10PresentDetour);
+            if (previous) {
+                g_realD3D10Present = (Present10Fn)previous;
+                Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: swap-chain Present hooked");
+            }
+        }
+    }
+    return result;
+}
+
+void HookD3D10Device(ID3D10Device* device) {
+    if (!device) {
+        return;
+    }
+    D3D10DeviceEntry* entry = AddD3D10Device(device);
+    if (!entry) {
+        return;
+    }
+    void** vtable = *(void***)device;
+    entry->omSetRenderTargets = (OMSetRenderTargets10Fn)InstallD3D10InlineHook(
+        vtable[kVtable10OMSetRenderTargets],
+        (void*)&D3D10OMSetRenderTargetsDetour, "OMSetRenderTargets");
+    if (entry->omSetRenderTargets) {
+        g_realD3D10OMSetRenderTargets = entry->omSetRenderTargets;
+    }
+    entry->omSetBlendState = (OMSetBlendState10Fn)InstallD3D10InlineHook(
+        vtable[kVtable10OMSetBlendState],
+        (void*)&D3D10OMSetBlendStateDetour, "OMSetBlendState");
+    if (entry->omSetBlendState) {
+        g_realD3D10OMSetBlendState = entry->omSetBlendState;
+    }
+}
+
+HRESULT WINAPI D3D10CreateDeviceDetour(IDXGIAdapter* adapter,
+                                       D3D10_DRIVER_TYPE driverType,
+                                       HMODULE software, UINT flags,
+                                       UINT sdkVersion, ID3D10Device** device) {
+    const HRESULT result = g_realD3D10CreateDevice(adapter, driverType, software,
+                                                    flags, sdkVersion, device);
+    if (SUCCEEDED(result) && device && *device) {
+        HookD3D10Device(*device);
+    }
+    return result;
+}
+
+HRESULT WINAPI CreateDXGIFactory10Detour(REFIID riid, void** factory) {
+    const HRESULT result = g_realD3D10CreateFactory(riid, factory);
+    if (SUCCEEDED(result) && factory && *factory) {
+        IDXGIFactory* dxgiFactory = (IDXGIFactory*)*factory;
+        void** vtable = *(void***)dxgiFactory;
+        if (vtable[kVtable10CreateSwapChain] !=
+            (void*)&D3D10CreateSwapChainDetour) {
+            void* previous = hook::PatchVtable(
+                vtable, kVtable10CreateSwapChain,
+                (void*)&D3D10CreateSwapChainDetour);
+            if (previous) {
+                g_realD3D10CreateSwapChain = (CreateSwapChain10Fn)previous;
+            }
+        }
+    }
+    return result;
+}
+
+bool CommandLineMentionsD3D10() {
+    const char* commandLine = GetCommandLineA();
+    if (!commandLine) {
+        return false;
+    }
+    for (const char* p = commandLine; *p; ++p) {
+        if (_strnicmp(p, "d3d10", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WantsD3D10Renderer() {
+    if (CommandLineMentionsD3D10()) {
+        return true;
+    }
+    char path[MAX_PATH];
+    std::vector<char> data;
+    if (UserEngineIniPath(path, sizeof(path)) && ReadWholeFile(path, data) &&
+        IsD3D10EnabledInText(data)) {
+        return true;
+    }
+    return false;
+}
+
+void InstallD3D10HudFix() {
+    const uintptr_t mainModule = (uintptr_t)GetModuleHandleA(NULL);
+    hook::PatchDelayIat(mainModule, "d3d10.dll", "D3D10CreateDevice",
+                        (void*)&D3D10CreateDeviceDetour);
+    HMODULE d3d10 = GetModuleHandleA("d3d10.dll");
+    if (!d3d10) {
+        d3d10 = LoadLibraryA("d3d10.dll");
+    }
+    g_realD3D10CreateDevice = (D3D10CreateDeviceFn)(d3d10
+        ? GetProcAddress(d3d10, "D3D10CreateDevice") : NULL);
+    hook::PatchDelayIat(mainModule, "dxgi.dll", "CreateDXGIFactory",
+                        (void*)&CreateDXGIFactory10Detour);
+    HMODULE dxgi = GetModuleHandleA("dxgi.dll");
+    if (!dxgi) {
+        dxgi = LoadLibraryA("dxgi.dll");
+    }
+    g_realD3D10CreateFactory = (CreateDXGIFactoryFn)(dxgi
+        ? GetProcAddress(dxgi, "CreateDXGIFactory") : NULL);
+    if (!g_realD3D10CreateDevice || !g_realD3D10CreateFactory) {
+        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: could not resolve the D3D10 "
+            "or DXGI entry points - the stock D3D10 HUD path is left untouched");
+        return;
+    }
+    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix armed (AllowD3D10 / -d3d10): "
+        "HDR canvas pass redirected to an LDR overlay and composited after tonemap");
+}

@@ -1,24 +1,24 @@
 # Enslaved: Odyssey to the West - Enhanced
 
-Drag-and-drop install, quality-of-life plugin for **Enslaved: Odyssey to the West**
+Quality-of-life plugin for **Enslaved: Odyssey to the West**
 
 ## What it does
 
-- **Proper Resolution Scaling:** the in-game menu is inert, but with the patch, you can scale the game at any 16:9 or 21:9 resolution
-- **Borderless Window:** Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
-- **Ultrawide 21:9 Support:** It now scales properly with a Hor+ field of view, showing more on the sides instead of cropping top and bottom
-- **HUD Scaling fixes**
-- **Hide HUD**
-- **Text Scaling (including subtitles)**
-- **VSync toggle**
+- **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolutions
+- **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
+- **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original hor FOV and gains vert+ view; 21:9 uses a Hor+ field of view mapped from the game's original value.
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider, 10-bit SDR output, every-frame 1024x1024 water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
+- **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
+- **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
-- **F10 Settings panel**
+- **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
+- **F10 / L3+R3 Settings panel**
 - **Startup logos skip**
 - **Optional debug menu**
 
 ## Screenshots
 
-**F10 settings panel:**
+**Settings panel:**
 
 ![F10 settings panel](assets/panel-1080.jpg)
 
@@ -30,17 +30,17 @@ Drag-and-drop install, quality-of-life plugin for **Enslaved: Odyssey to the Wes
 
 ![Ultrawide comparison](assets/ultrawide-compare.gif)
 
-
 ## Install
+
 1. Extract the release zip into `Enslaved\Binaries\Win32` - the folder containing `Enslaved.exe`.
 2. Launch the game from Steam.
 
-To uninstall, run `uninstall.bat` from that folder, or delete `dinput8.dll` and the five `.asi`
-files under `EnslavedEnhanced\plugins\`.
+To uninstall, run `uninstall.bat` from that folder, or delete
+`dinput8.dll` and the `EnslavedEnhanced` folder.
 
 ## Controls
 
-- **F10** - settings panel (HUD, Display and Panel tabs).
+- **F10** / **L3+R3** - settings panel (HUD, Display, Visuals, Panel). **Esc** closes it.
 - Debug menu, if enabled - Backspace+Escape (or Back+Start / Select+Start).
 
 ## Configuration and logs
@@ -48,27 +48,39 @@ files under `EnslavedEnhanced\plugins\`.
 On first launch the loader and plugins create their own files:
 
 ```
-EnslavedEnhanced\EnslavedEnhanced.ini
-EnslavedEnhanced\plugins\display.ini
-EnslavedEnhanced\plugins\framecap.ini
-EnslavedEnhanced\plugins\hudscale.ini
-EnslavedEnhanced\plugins\hudgui.ini
-EnslavedEnhanced\plugins\introskip.ini
+EnslavedEnhanced\
+├─ EnslavedEnhanced.ini
+├─ plugins\
+│  ├─ display.ini
+│  ├─ framecap.ini
+│  ├─ hudscale.ini
+│  ├─ hudgui.ini
+│  ├─ visuals.ini
+│  └─ introskip.ini
+└─ shaderinject\*.bin   (296 precompiled shader replacements)
 ```
-An existing `.ini` is never overwritten by an update; delete one and the next launch recreates it with the current defaults.
 
-The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the previous run as `EnslavedEnhanced.log.previous.log`. For a support report, attach both logs and the relevant `.ini`. The Panel tab's **Open log folder** and **Copy log path** buttons get you there.
+An existing `.ini` is never overwritten by an update; delete one and the next launch recreates it
+with the current defaults. The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the
+previous run as `EnslavedEnhanced.log.previous.log`. For a support report, attach both logs and the
+relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** buttons get you there.
 
 ## Notes and known limitations
 
-- The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display tab or
+- The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display page or
   `display.ini` instead.
+- The native Direct3D 10 renderer (`AllowD3D10=True` in your user `MonkeyEngine.ini`, or
+  `-d3d10`) is allowed and its overbright HUD is fixed by default (GitHub issue #1): the patch
+  composites the HUD/canvas pass in LDR so health/shield bars and menus keep their normal colours.
+  Set `[Display] D3D10HudFix=0` in `display.ini` for the stock D3D10 HUD path. D3D9 runs never
+  load D3D10/DXGI or install the D3D10 hooks. The D3D9-only display, panel and frame-cap features
+  still apply only to the D3D9 renderer.
 - A live resolution change is not supported. Save the setting and restart: this engine build
   crashes inside its own live-resize path with a world loaded.
 - At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay
-  stretched.
-- The Chapter 13 frame-cap guard is verified through the next two checkpoints; the tram puzzle at
-  uncapped rates remains a separate known issue.
+  stretched. At 16:10 the main-menu capture keeps the 16:9-tuned framing and can read slightly
+  narrower.
+- The Chapter 13 frame-cap guard is verified through the next two checkpoints.
 
 ## Credits and licence
 
@@ -78,4 +90,7 @@ The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the previous 
 
 ## Disclaimer
 
-**AI disclosure**. Most source, including the hooks, scaling math and install scripts, was generated from my directions. My role was to set the goals, supply reference captures and targets, test every change in the game on real hardware and reject what didn't work, tune values by eye against reference images, and to have the final say.
+**AI disclosure**. Most source, including the hooks, scaling math, shader tooling and install
+scripts, was generated from my directions. My role was to set the goals, supply reference captures
+and targets, test every change in the game on real hardware and reject what didn't work, tune
+values by eye against reference images, and to have the final say.

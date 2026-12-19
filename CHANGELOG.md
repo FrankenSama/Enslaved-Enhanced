@@ -3,36 +3,143 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
-## [Unreleased - local DXVK edition] - 2026-12-11
+## [Unreleased - DXVK edition] - 2026-12-19
 
-This is the local, unreleased **DXVK edition** branch (DXVK v3.2 wrapping the game's D3D9). The native 0.3.0 release below is unchanged and is not affected by these notes.
+Unreleased **DXVK edition** line (DXVK v3.2 wrapping the game's D3D9 renderer). It is not a public release; the shipped main build is 0.5.0.
+
+### Changed
+
+- Backported all main DX9 work through **0.5.0** (`7dc09e1`): GT7 tonemap/bloom/motion-blur replacement/PCF shadows/reshaded lighting/SSAA, 16:10 and Steam Deck support, the redesigned F10 panel with gamepad control, front-edge frame limiter, every-frame 1024x1024 water reflections, 10-bit SDR output, foliage uncull, Massive-LOD high-detail buildings, Model LOD bias slider, 800p fixes, debug console, frame-rate unlock seeding and the native **D3D10 HUD fix** (`AllowD3D10` left to the player, `D3D10HudFix=1`).
+- Kept the DXVK-only paths on top of main: offscreen world **MSAA** (2x/4x/8x via D3D9 render-target substitution, DXVK Vulkan interop colour/depth resolve and the Visuals-tab MSAA setting; F-206/F-218 - experimental, not shippable as the general AA path, SSAA remains the chosen path), `Display MSAA` swap-chain knob, and the DXVK windowed presentation fix (`SWAPEFFECT_COPY -> DISCARD`; F-207).
+- Removed the diagnostic `Clear` hook from `display.asi` (investigation-only logging).
+
+### Kept/Removed from the DXVK line
+
+- Shadow tuning stays locked at `ShadowFilterRadius=10`, `ShadowDepthBias=0.1`, `ShadowFilterQualityBias=8`, `MaxShadowResolution=2048`, `ShadowTexelsPerPixel=2.0` (F-195, owner-approved).
+- The upscaler / DLAA / TAA track, contact shadows, in-mod AO and in-mod CMAA remain removed; ReShade CMAA2/MXAO are the AA/AO paths. DXVK interop types live in `src/core/dxvk_interop.h`.
+- Known DXVK-line parked items: `TEXTUREGROUP_World/WorldNormalMap LODBias=0` crashes the build; keep the stock values.
+
+## [0.5.0] - 2026-12-19
 
 ### Added
 
-- Reshaded UE3 lighting: GT7 tonemap, bloom gather, motion-blur replacement, Specular AA, SSAA slider, and shadow refinement (32-tap rotated PCF, 3x3 mask denoise, 1-LSB dither).
-- Live shadow tuning locked at `ShadowFilterRadius=10`, `ShadowDepthBias=0.1`, `ShadowFilterQualityBias=8`, `MaxShadowResolution=2048`, `ShadowTexelsPerPixel=2.0` (F-195, owner-approved).
-- UE3 object layer (`GNames`/`GObjObjects`/property resolver) and a live LOD/cull audit; see `research/artifacts/ue3-object-layer.md`.
-- LOD profiles: `safe-hq` (streaming pool 512 MB, skeletal LOD -1, scene-capture 2x) and `geom1` (foliage radius 1.5x), both owner-approved.
+- **Model LOD bias slider (F-245).** The F10 **Visuals** page gains **Models > Model LOD bias**
+  (`-3` highest detail .. `0` stock .. `+3` lowest, live), saved as `ModelLodBias` in
+  `EnslavedEnhanced\plugins\visuals.ini` (default 0; Reset category resets it). `display.asi`
+  hooks the static-mesh LOD setup routine (`FPrimitiveSceneInfo` vtable slot 2, RVA `0x685B40`)
+  to scale static-mesh LOD distance ranges by `2^-bias` for new/streamed proxies, and scales the
+  squared distance thresholds on live proxies immediately when the slider changes. The same
+  slider adds its bias to `FSystemSettings::SkeletalMeshLODBias` for skeletal/character LODs.
+  Only models authored with multiple LODs change; most Enslaved static meshes are single-LOD,
+  and Massive-LOD buildings remain governed by `MassiveLodHighDetail`.
+- **Massive-LOD buildings always high-detail (F-244).** The static-mesh proxy constructor hook
+  now detects every Massive-LOD parent generically by `MassiveLODDistance > 0` (children are
+  linked through `ReplacementPrimitive`) and raises the switch distance to `FLT_MAX` before the
+  renderer builds its visibility cache. The low-detail placeholder parent is never drawn while
+  its high-detail child set exists, so buildings keep their full-detail pieces at every distance
+  across all chapters, streamed `*_LOD` sublevels and DLC; ordinary LOD-named meshes with
+  `MassiveLODDistance=0` are untouched. Enabled by default for existing configs; ini-only
+  off-switch `MassiveLodHighDetail=0` under `[Display]` in `EnslavedEnhanced\plugins\display.ini`
+  (restart required, no F10 panel entry). The Chapter 3 view draws up to 544 child components
+  instead of 9 placeholders, measured about 4-6% lower FPS at 4K in that view; the toggle is
+  intended for lower-end machines.
+- **Every-frame water reflections at 1024x1024 (F-240, F-241).** `display.asi` hooks the game's
+  `SceneCaptureReflectComponent` probe factory, raises the water reflection capture's `FrameRate`
+  before its render probe is built (so the target updates every frame instead of landing on
+  every 4th frame, ~30 Hz at 120 FPS, under the stock cached 40 Hz interval), and rebuilds the
+  reflection target at 1024x1024 instead of the stock 256x256. Both are enabled by default,
+  including for existing `display.ini` files without the new keys. Ini-only switches under
+  `[Display]` in `EnslavedEnhanced\plugins\display.ini` (restart required, no F10 panel entries):
+  `WaterReflectionUnlock=0` restores the stock cadence and
+  `WaterReflectionResolution=256|512|1024|2048` picks the square target size (default 1024; 256
+  is stock, invalid values fall back to 1024).
+- **10-bit SDR output by default (F-242).** In windowed/borderless mode `display.asi` requests a
+  `D3DFMT_A2R10G10B10` (10 bits per channel) backbuffer with a 10-bit-dither variant of the GT7
+  post shaders (`1/1023` IGN dither, shipped in `EnslavedEnhanced\shaderinject\10bit\`). Verified
+  active in the log at 3840x2160 @144 Hz; the format falls back to 8-bit with the original
+  shaders if the driver refuses it. Ini-only off-switch: `TenBitOutput=0` under `[Display]` in
+  `EnslavedEnhanced\plugins\display.ini`, then restart (no F10 panel entry). Exclusive fullscreen
+  keeps the 8-bit backbuffer for now. Note: Steam overlay F12 screenshots fail on the 10-bit
+  backbuffer (`unknown texture format`); set `TenBitOutput=0` and restart if you need Steam
+  screenshots.
+- **Engine console unlocked by `DebugMenu=1`** (loader change, F-239).
+- **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph).
 
-### Removed
+### Fixed
 
-- The entire upscaler / DLAA / TAA track (client, protocol, helper probes, `tools/upscaler`, TAA block, native velocity capture, F10 toggles, `Visuals` keys `Upscaler*`/`Taa*`/`DlssPreset`/`Dlaa*`) and the dead contact-shadow config. The DXVK interop types the MSAA path needs now live in `src/core/dxvk_interop.h`. See F-222.
-- In-mod ambient occlusion and CMAA. ReShade MXAO + UI mask is the AO path; ReShade CMAA2 is the AA path.
+- **Overbright HUD with `AllowD3D10=True` fixed on the native D3D10 renderer (GitHub issue #1,
+  F-251).** The engine's D3D10 renderer draws the HUD/canvas pass into the FP16 HDR scene target
+  (no depth bound) before the HDR-to-LDR copy, so tonemap clips health/shield bars and menus to
+  white. `display.asi` now hooks the D3D10 device (only when D3D10 is selected via
+  `AllowD3D10=True` or `-d3d10`), redirects that HDR no-depth canvas pass to an LDR
+  `R8G8B8A8_UNORM` overlay target with coverage-correct blend states, and composites the overlay
+  over the final backbuffer at swap-chain `Present` with a precompiled SM4 full-screen shader,
+  saving and restoring the engine's D3D10 state. HUD bars, pause and Options menus keep their
+  normal D3D9 colours. `AllowD3D10` is left to the player (no longer forced to `False`); the
+  D3D9 path never loads D3D10/DXGI or installs these hooks. Default-on ini off-switch:
+  `[Display] D3D10HudFix=0` in `display.ini` restores the stock D3D10 HUD path.
+- **Foliage distance pop fixed (F-243).** Foliage-family `StaticMeshComponent` meshes
+  (`s_gen_foliage*`, `s_largeFoliageCover`, `ch11_thickVines*`, tree/vine sheets, ...) no longer
+  disappear with distance. `display.asi` hooks the static-mesh scene-proxy constructor before the
+  engine copies the cooked draw distance into the proxy and renderer visibility caches and zeros
+  it for foliage-family mesh names, covering every chapter and streamed level. Enabled by default
+  for existing configs; ini-only off-switch `FoliageUncull=0` under `[Display]` in
+  `EnslavedEnhanced\plugins\display.ini` (restart required, no F10 panel entry).
 
-### Fixed (cleanup pass)
+## [0.4.0] - 2026-12-15
 
-- `display`: initialized the injected `c100.w` (was an uninitialized stack read); removed the per-call `SetPixelShaderConstantF` passthrough and the render-target/shader-dump probes; reset all cached shader handles on device Reset.
-- `loader`: `Diagnostics` now defaults to 0 (matching the shipped ini); the subtitle-font rewrite handles the read-only `MonkeyEngine.ini` and preserves its attributes; auto-resolution checks its ini writes; refused/export-less plugins are unloaded; `ApiScanModule` only scans known modules and caps `maxHits`.
-- `hook`: delay-IAT hooks now chain to the previous detour; jump displacements are range-checked; import descriptors are walked with a size bound.
-- `hudscale`: the duplicate menu-capture path was removed in the first cleanup pass and then **deliberately restored** after owner feedback ??? its `0.750` divider + `50 deg` FOV is the approved framing; the loader's `MenuAspect` stays `0`. `hudgui`: removed the unguarded GEngine probe, flushes visual edits on close, restores the cursor on the title-bar X, and guards a failed window subclass.
-- `framecap`: the limiter is now a **front-edge active-wait** limiter (RTSS "front edge sync" placement): the delay is applied immediately before the real Present, on a QPC grid, sleeping the bulk and spinning the last slice (capped at 3 ms). It also raises the 1 ms timer when the lock is enabled at runtime and logs front-edge/back-edge jitter every five seconds. Measured at 60 FPS: front-edge sd 0.01-0.03 ms, max 16.8 ms; back-edge sd ~0.6 ms. The camera hook is gated on the guard, the first armed tick cannot false-release, and the dead `BinkClose` hook is gone.
-- Build: `/WX` on, per-binary export verification, stale plugin outputs pruned, and a complete diagnostic-forbidden list in `package.ps1`.
+### Added
 
-### Parked
+- **Visual stack (native Direct3D 9 shaders, precompiled `ps_3_0` blobs in `EnslavedEnhanced\shaderinject`):**
+  - GT7 tonemapper with strength/saturation controls and 1-LSB output dither.
+  - 16-sample soft-knee/Karis bloom.
+  - 15-tap high-quality motion-blur replacement with depth guard and jitter, driven by the
+    game's own DISPLAY OPTIONS > MOTION BLUR switch (ON = replacement, OFF = none). The switch is
+    mirrored into the user `MonkeyEngine.ini` even when read-only, and aligned to the in-game OFF
+    default on first launch (F-226/F-228/F-229).
+  - 32-tap rotated PCF shadow projection and 3x3 shadow-mask denoise.
+  - Reshaded material lighting and specular anti-aliasing via hash-keyed shader replacements.
+  - Supersampling (SSAA, 100-400% pixels) rendered above the window and downsampled on Present.
+  - Texture LOD bias slider in the F10 Visuals page (-3.00 to 1.00, default 0.00 = game default).
+- **16:10 aspect ratio support (Steam Deck):** Display presets for 1280x800 (800p), 1920x1200,
+  2560x1600 and 3840x2400; AutoResolution detects 16:10 desktop modes and picks the nearest
+  preset; 16:10 keeps the authored horizontal FOV with extra vertical view (F-230).
+- **F10 panel redesign:** dark-blue sidebar panel with HUD / Display / Visuals / Panel pages,
+  custom title bar and close box, opacity slider, top-right stats box (FPS/frametime, 32-bit
+  address space, largest free block, free VRAM; optional while panel is closed), Esc close, and
+  automatic size scaling with render height so the overall panel keeps the same size at every
+  resolution and SSAA scale (F-227).
+- **Front-edge active-wait frame limiter:** sleep-then-spin QPC grid placed immediately before
+  the real Present, with front-edge/back-edge/late/overshoot/work telemetry (F-229).
+- **Level Up screen scaling and wrapping** at non-1440p resolutions; orb counter centring in the
+  menu chip; generalised to 16:10/21:9 using the width-based UI layout (F-223/F-231).
 
-- Water (per-frame planar reflection; no global cadence gate).
-- `TEXTUREGROUP_World`/`WorldNormalMap` `LODBias=0` (crashes the build).
-- Green-foliage `MaxDrawDistance` pop (needs a spawn-time hook, not a live write).
+### Fixed
+
+- **Frametime bumps at high refresh/caps:** eliminated Present-thread stalls from per-poll
+  `.ini` profile reads (`display.asi` visuals.ini polling, `framecap.asi` framecap.ini polling),
+  removed the once-per-second hudgui mouse log and per-frame VRAM query while the panel is open,
+  and turned off leftover HUD diagnostic logging (F-229).
+- **Level Up screen on 16:10:** description text wraps to the orange box and the orb counter sits
+  in the menu chip at 3840x2400 and other 16:10 sizes.
+- **Motion blur / ReadOnly user ini:** the in-game DISPLAY OPTIONS choice now persists across
+  launches without making `MonkeyEngine.ini` writable; fixed the ini line-ending writer bug that
+  could glue/eat following lines (F-228/F-230).
+- **Front-edge limiter edge cases:** no one-interval delay on the first frame after enabling a cap
+  or arming the guard; 1 ms timer only started when a cap is actually active.
+- **Shared hardening:** loader/hook range checks, delay-IAT chaining, read-only config handling,
+  HUD panel flush/cursor fixes.
+
+### Changed
+
+- **F10 Visuals page** now exposes only GT7 tonemap (enable/strength/saturation), Supersampling,
+  Bloom and Texture LOD bias. Removed the motion-blur toggle (now native to DISPLAY OPTIONS),
+  scene sharpen and shadow-bias sliders, Specular AA/AA notes and the parked photo-mode control.
+- **Shadow defaults:** `ShadowBias=0.0`, `ShadowSlopeBias=0.0` (matching the tuned configuration).
+- **Texture LOD bias default:** `0.0` (player choice via the Visuals page).
+- **Loader defaults:** `DebugMenu=0`, `Diagnostics=0`.
+- **Release payload:** now includes `EnslavedEnhanced\shaderinject\*.bin` (296 files),
+  `INSTALL.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `VERSION.txt`.
 
 ## [0.3.0] - 2026-12-04
 

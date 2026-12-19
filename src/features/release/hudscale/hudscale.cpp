@@ -1449,7 +1449,7 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
                 /* The orb *icon* is placed by the HUD's own scale, whose
                    relationship to the number's offset is not linear with
                    resolution. The owner's four tuned anchors, relative to the
-                   1440p base (OrbTextDX=61), are: 720p +11, 1080p +12,
+                   `OrbTextDX` 1440p base, are: 720p +11, 1080p +12,
                    1440p 0, 4K -9 design px. Use them directly, interpolated
                    between heights, and hold the ends. This also keeps a 2x
                    supersampled backbuffer correct (the base holds at 4K while
@@ -1616,7 +1616,7 @@ const char* kDefaultIni =
     "ReticleScale=100\r\n"
     "\r\n"
     "; Orb counter number nudge in design pixels.\r\n"
-    "OrbTextDX=61\r\n"
+    "OrbTextDX=50\r\n"
     "OrbTextDY=39\r\n"
     "; 1 = hold the counter on screen with DebugOrbValue.\r\n"
     "DebugOrb=0\r\n"
@@ -1861,7 +1861,7 @@ void LoadSettings(const std::string& path) {
     if (g_settings.infoTextReferenceHeight > 4320) {
         g_settings.infoTextReferenceHeight = 4320;
     }
-    g_settings.orbTextDX = GetPrivateProfileIntA("HUD", "OrbTextDX", 61, ini);
+    g_settings.orbTextDX = GetPrivateProfileIntA("HUD", "OrbTextDX", 50, ini);
     g_settings.orbTextDY = GetPrivateProfileIntA("HUD", "OrbTextDY", 39, ini);
     g_settings.debugOrb = GetPrivateProfileIntA("HUD", "DebugOrb", 0, ini) != 0;
     g_settings.debugOrbValue = GetPrivateProfileIntA("HUD", "DebugOrbValue", 1234, ini);
@@ -5206,6 +5206,24 @@ bool LeftAnchoredFrontendKey(const char* key) {
     return false;
 }
 
+/* Only these overlay families have numbered / suffixed localisation variants
+   that are still the same raw overlay label (the chapter card mission names,
+   the saving-info lines, the JPN loading label and the storage-device prompt).
+   Every other key must end at a token boundary: a bare prefix test let
+   "ui_No" swallow the scene-scaled "ui_Normal" / "ui_None" difficulty and
+   option labels, so they were double-scaled and drifted right (F-237). */
+bool FrontendOverlayKeyAllowsSuffix(const char* candidate) {
+    static const char* kStems[] = {
+        "ui_MissionName", "ui_Saving", "ui_Loading", "ui_Select",
+    };
+    for (unsigned i = 0; i < sizeof(kStems) / sizeof(kStems[0]); ++i) {
+        if (strcmp(candidate, kStems[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MatchFrontendOverlayKey(const wchar_t* data, unsigned count,
                              char* out, unsigned outSize) {
     if (!ReadWidePreview((unsigned)(uintptr_t)data, count, out, outSize)) {
@@ -5218,7 +5236,18 @@ bool MatchFrontendOverlayKey(const wchar_t* data, unsigned count,
     for (unsigned i = 0;
          i < sizeof(kFrontendOverlayKeys) / sizeof(kFrontendOverlayKeys[0]); ++i) {
         const char* candidate = kFrontendOverlayKeys[i];
-        if (strncmp(key, candidate, strlen(candidate)) == 0) {
+        const unsigned len = (unsigned)strlen(candidate);
+        if (strncmp(key, candidate, len) != 0) {
+            continue;
+        }
+        if (FrontendOverlayKeyAllowsSuffix(candidate)) {
+            return true;
+        }
+        const unsigned char next = (unsigned char)key[len];
+        const bool ident = (next >= '0' && next <= '9') ||
+                           (next >= 'A' && next <= 'Z') ||
+                           (next >= 'a' && next <= 'z') || next == '_';
+        if (!ident) {
             return true;
         }
     }
@@ -5229,37 +5258,344 @@ const unsigned kMaxScaledFrontendKeys = 32;
 unsigned g_scaledFrontendKeys[kMaxScaledFrontendKeys];
 unsigned g_scaledFrontendKeyCount = 0;
 
-void ScaleFrontendOverlay(unsigned node, unsigned item) {
+/* ---- Level Up (Upgrade) screen ---------------------------------------------
+   The upgrade screen is a UI scene like the frontend: its text nodes arrive
+   with raw styles (0.7 node labels, 1.0 titles / description / buttons, 1.3
+   headers) while the scene layout scales with the canvas. At the 1440p
+   reference the raw look is the approved one, so on this screen every node is
+   multiplied by k = canvasHeight / FrontendTextReferenceHeight and the layout
+   keeps its own positions (the scene already scaled the layout Y; no Y lift).
+
+   The description paragraph is wrapped by the game to the raw box width, which
+   grows with the layout, so it is re-wrapped and re-drawn here at the 1440p
+   line length: the panel's right edge is centre + 0.658 x height in the scene,
+   the paragraph's left edge centre + 0.2 x height. Inline button glyphs are
+   atomic words in the same stream. One-frame lag, like the EXTRAS info block. */
+DWORD g_upgradeUntil = 0;
+
+struct UpgradeToken {
+    wchar_t  text[512];
+    float    width;
+    float    x, y;
+    float    sx, sy;
+    float    itemH;
+    unsigned nodePtr;
+    unsigned arg1;
+    unsigned nodeCopy[0x80 / 4];
+    unsigned itemCopy[0x60 / 4];
+};
+
+struct UpgradeBlock {
+    bool     valid;
+    DWORD    last;
+    unsigned count;
+    float    x0, y0;
+    float    lastY, lastX;
+    unsigned lastNode;
+    UpgradeToken tokens[16];
+};
+
+UpgradeBlock g_upPending;
+UpgradeBlock g_upDraw;
+bool g_upDrawValid = false;
+bool g_upDrewThisBlock = false;
+
+void DrawUpgradePiece(const UpgradeToken* tok, const wchar_t* text,
+                      unsigned start, unsigned end, float x, float y, float k) {
+    if (end <= start) {
+        return;
+    }
+    wchar_t piece[512];
+    const unsigned n = end - start;
+    if (n == 0 || n > 511) {
+        return;
+    }
+    memcpy(piece, text + start, n * sizeof(wchar_t));
+    piece[n] = 0;
+    unsigned char nodeCopy[0x80];
+    unsigned char itemCopy[0x60];
+    memcpy(nodeCopy, tok->nodeCopy, sizeof(nodeCopy));
+    memcpy(itemCopy, tok->itemCopy, sizeof(itemCopy));
+    *(unsigned*)(nodeCopy + 0x2c) = (unsigned)(uintptr_t)piece;
+    *(unsigned*)(nodeCopy + 0x30) = n + 1;
+    *(unsigned*)(nodeCopy + 0x34) = n + 1;
+    *(float*)(itemCopy + 0x00) = x;
+    *(float*)(itemCopy + 0x04) = y;
+    *(float*)(itemCopy + 0x10) = tok->sx * k;
+    *(float*)(itemCopy + 0x14) = tok->sy * k;
+    g_drawStringOriginal(nodeCopy, tok->arg1, (unsigned)(uintptr_t)itemCopy);
+}
+
+void DrawUpgradeDescription() {
+    if (!g_upDrawValid || g_upDraw.count == 0 || g_drawStringOriginal == NULL) {
+        return;
+    }
+    float canvasW = (float)RenderCanvasWidth();
+    if (canvasW <= 0.0f) {
+        canvasW = (float)WindowClientWidth();
+    }
+    float canvasH = g_hudCanvasHeight;
+    if (canvasH <= 0.0f) {
+        canvasH = (float)RenderCanvasHeight();
+    }
+    if (canvasH <= 0.0f) {
+        canvasH = (float)WindowClientHeight();
+    }
+    if (canvasW <= 0.0f || canvasH <= 0.0f) {
+        return;
+    }
+    float k = (canvasH / (float)g_settings.frontendTextReferenceHeight) *
+              ((float)g_settings.frontendTextScale / 100.0f);
+    if (k < 0.25f) k = 0.25f;
+    if (k > 4.0f) k = 4.0f;
+
+    const float x0 = g_upDraw.x0;
+    /* The UI scene lays its horizontal geometry out against the screen width
+       (the 16:9 4K reference had width 3840 -> 2160 for the offset scale)
+       while vertical geometry scales with the canvas height. Using canvasH
+       here pushed the right edge 0.658 x 240 = 158 px past the orange box on
+       16:10 (3840x2400). */
+    const float layoutH = canvasW * 9.0f / 16.0f;
+    const float right = canvasW * 0.5f + 0.658f * layoutH;
+    const float pitch = g_upDraw.tokens[0].itemH * 0.75f * k;
+    float cursorX = x0;
+    float lineY = g_upDraw.y0;
+    unsigned lines = 1;
+    unsigned draws = 0;
+
+    for (unsigned t = 0; t < g_upDraw.count; ++t) {
+        const UpgradeToken* tok = &g_upDraw.tokens[t];
+        const wchar_t* text = tok->text;
+        unsigned len = 0;
+        while (len < 511 && text[len] != 0) {
+            ++len;
+        }
+        if (len == 0) {
+            continue;
+        }
+        const float W = tok->width * k;
+        bool hasSpace = false;
+        for (unsigned c = 0; c < len; ++c) {
+            if (text[c] == L' ' || text[c] == L'\t') {
+                hasSpace = true;
+                break;
+            }
+        }
+        if (!hasSpace) {
+            /* Atomic fragment: a button glyph or a single word. */
+            if (cursorX > x0 + 0.5f && cursorX + W > right) {
+                cursorX = x0;
+                lineY += pitch;
+                ++lines;
+            }
+            DrawUpgradePiece(tok, text, 0, len, cursorX, lineY, k);
+            ++draws;
+            cursorX += W;
+            continue;
+        }
+        unsigned first = 0;
+        if (cursorX <= x0 + 0.5f) {
+            while (first < len && (text[first] == L' ' || text[first] == L'\t')) {
+                ++first;
+            }
+        }
+        const float perChar = W / (float)len;
+        const float wholeW = (float)(len - first) * perChar;
+        if (cursorX + wholeW <= right + 0.5f) {
+            /* Fits whole: one continuous run keeps the game's kerning and word
+               spacing exactly. */
+            unsigned end = len;
+            unsigned start = first;
+            while (end > start &&
+                   (text[end - 1] == L' ' || text[end - 1] == L'\t')) {
+                --end;
+            }
+            if (end > start) {
+                DrawUpgradePiece(tok, text, start, end, cursorX, lineY, k);
+                ++draws;
+                cursorX += wholeW;
+            }
+            continue;
+        }
+        /* Too long for the line: break at word boundaries. Each line's piece
+           is still drawn as one substring, so only the break choice uses the
+           proportional estimate. */
+        unsigned i = first;
+        unsigned pieceStart = 0;
+        unsigned pieceEnd = 0;
+        bool gapPending = false;
+        while (i < len) {
+            unsigned ws = i;
+            while (ws < len && (text[ws] == L' ' || text[ws] == L'\t')) {
+                ++ws;
+            }
+            if (ws > i && ws > first) {
+                gapPending = true;
+            }
+            i = ws;
+            while (i < len && text[i] != L' ' && text[i] != L'\t') {
+                ++i;
+            }
+            if (i <= ws) {
+                break;
+            }
+            const float wordW = (float)(i - ws) * perChar;
+            if (pieceEnd > pieceStart &&
+                cursorX + ((float)(pieceEnd - pieceStart) * perChar) + wordW >
+                    right + 0.5f) {
+                DrawUpgradePiece(tok, text, pieceStart, pieceEnd, cursorX, lineY,
+                                 k);
+                ++draws;
+                cursorX = x0;
+                lineY += pitch;
+                ++lines;
+                pieceStart = pieceEnd = 0;
+                gapPending = false;
+            }
+            if (pieceEnd <= pieceStart) {
+                pieceStart = ws;
+                if (gapPending && cursorX > x0 + 0.5f) {
+                    cursorX += perChar;
+                }
+            }
+            pieceEnd = i;
+            gapPending = false;
+        }
+        if (pieceEnd > pieceStart) {
+            DrawUpgradePiece(tok, text, pieceStart, pieceEnd, cursorX, lineY, k);
+            ++draws;
+            cursorX += ((float)(pieceEnd - pieceStart) * perChar);
+        }
+    }
+    static unsigned loggedRuns = 0;
+    if (loggedRuns < 4) {
+        ++loggedRuns;
+        Log(EE_LEVEL_INFO, "hudscale: upgrade description re-wrapped: %u "
+            "tokens, %u draws, %u lines, X0=%g right=%g pitch=%g k=%.3f",
+            g_upDraw.count, draws, lines, x0, right, pitch, k);
+    }
+}
+
+bool HandleUpgradeDescription(unsigned node, unsigned item, unsigned arg1,
+                              DWORD now) {
+    __try {
+        const wchar_t* text = *(const wchar_t**)(uintptr_t)(node + 0x2c);
+        const unsigned num = *(const unsigned*)(uintptr_t)(node + 0x30);
+        if (!text || num < 1 || num > 512) {
+            return false;
+        }
+        unsigned len = num;
+        while (len > 0 && text[len - 1] == 0) {
+            --len;
+        }
+        if (len == 0 || len > 511) {
+            return false;
+        }
+        const float x = *(const float*)(uintptr_t)(item + 0x00);
+        const float y = *(const float*)(uintptr_t)(item + 0x04);
+        const float itemH = *(const float*)(uintptr_t)(item + 0x0c);
+        const float sx = *(const float*)(uintptr_t)(item + 0x10);
+        const float sy = *(const float*)(uintptr_t)(item + 0x14);
+        if (itemH < 1.0f) {
+            return false;
+        }
+
+        const bool newBlock = !g_upPending.valid || g_upPending.count == 0 ||
+            now - g_upPending.last > 300 ||
+            y < g_upPending.lastY - 0.5f ||
+            (fabsf(y - g_upPending.lastY) < 0.5f &&
+             x <= g_upPending.lastX + 0.01f) ||
+            node == g_upPending.lastNode;
+        if (newBlock) {
+            if (g_upPending.valid && g_upPending.count > 0) {
+                g_upDraw = g_upPending;
+                g_upDrawValid = true;
+            } else {
+                g_upDrawValid = false;
+            }
+            g_upPending.valid = true;
+            g_upPending.count = 0;
+            g_upPending.last = now;
+            g_upPending.x0 = x;
+            g_upPending.y0 = y;
+            g_upPending.lastY = y;
+            g_upPending.lastX = x;
+            g_upPending.lastNode = node;
+            g_upDrewThisBlock = false;
+        }
+        if (g_upPending.count < 16) {
+            UpgradeToken* t = &g_upPending.tokens[g_upPending.count++];
+            memcpy(t->text, text, len * sizeof(wchar_t));
+            t->text[len] = 0;
+            t->width = *(const float*)(uintptr_t)(node + 0x18);
+            t->x = x;
+            t->y = y;
+            t->sx = sx;
+            t->sy = sy;
+            t->itemH = itemH;
+            t->nodePtr = node;
+            t->arg1 = arg1;
+            memcpy(t->nodeCopy, (const void*)(uintptr_t)node,
+                   sizeof(t->nodeCopy));
+            memcpy(t->itemCopy, (const void*)(uintptr_t)item,
+                   sizeof(t->itemCopy));
+        }
+        g_upPending.last = now;
+        g_upPending.lastY = y;
+        g_upPending.lastX = x;
+        g_upPending.lastNode = node;
+
+        if (g_upDrawValid && g_upDraw.count > 0) {
+            if (!g_upDrewThisBlock) {
+                g_upDrewThisBlock = true;
+                DrawUpgradeDescription();
+            }
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool UpgradeOrbCounterNode(unsigned node) {
+    __try {
+        const wchar_t* text = *(const wchar_t**)(uintptr_t)(node + 0x2c);
+        const unsigned num = *(const unsigned*)(uintptr_t)(node + 0x30);
+        if (!text || num < 1 || num > 24) {
+            return false;
+        }
+        unsigned digits = 0;
+        for (unsigned i = 0; i < 12 && text[i] != 0; ++i) {
+            if (text[i] >= L'0' && text[i] <= L'9') {
+                ++digits;
+            } else if (text[i] != L',') {
+                return false;
+            }
+        }
+        return digits > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
     __try {
         const wchar_t* data = *(const wchar_t**)(uintptr_t)(node + 0x0c);
         const unsigned count = *(const unsigned*)(uintptr_t)(node + 0x10);
         char key[160];
-        const bool matched =
-            MatchFrontendOverlayKey(data, count, key, sizeof(key));
-        const char* keyName = matched ? strstr(key, "ui_") : NULL;
-
-        if (!matched) {
-            /* Literal labels (the EXTRAS/OPTIONS headers) sit at 1.0. Do not
-               touch the info-box copy at 0.7: its lines are pre-wrapped to the
-               panel width and its line pitch is fixed by the layout, so scaling
-               the glyphs alone makes it overlap and run past the panel. That
-               panel needs to be scaled as a unit (a separate task). */
-            const float authored = *(const float*)(uintptr_t)(item + 0x10);
-            if (!(authored > 0.95f && authored < 1.05f)) {
-                return;
+        key[0] = 0;
+        const DWORD nowTick = GetTickCount();
+        bool matched = false;
+        if (data && count > 0 &&
+            ReadWidePreview((unsigned)(uintptr_t)data, count, key,
+                            sizeof(key))) {
+            if (strstr(key, "MonkeyGame.Upgrades.") != NULL) {
+                g_upgradeUntil = nowTick + 300;
             }
-            const wchar_t* resolved =
-                *(const wchar_t**)(uintptr_t)(node + 0x2c);
-            const unsigned resolvedCount =
-                *(const unsigned*)(uintptr_t)(node + 0x30);
-            key[0] = 0;
-            ReadWidePreview((unsigned)(uintptr_t)resolved, resolvedCount,
-                            key, sizeof(key));
+            matched = MatchFrontendOverlayKey(data, count, key, sizeof(key));
         }
-
-        if (strstr(key, "EXTRAS")) {
-            g_extrasUntil = GetTickCount() + 1200;
-        }
+        const char* keyName = matched ? strstr(key, "ui_") : NULL;
         /* Any frontend text (Press To Start, legal strip, loading, mission
            name, select prompt) means the frontend is still on screen. */
 
@@ -5275,13 +5611,126 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
             width = WindowClientWidth();
         }
         if (height <= 0.0f || width == 0) {
-            return;
+            return false;
         }
-
         float k = (height / (float)g_settings.frontendTextReferenceHeight) *
                   ((float)g_settings.frontendTextScale / 100.0f);
         if (k < 0.25f) k = 0.25f;
         if (k > 4.0f) k = 4.0f;
+
+        const float authored = *(const float*)(uintptr_t)(item + 0x10);
+        float* x  = (float*)(uintptr_t)(item + 0x00);
+        float* y  = (float*)(uintptr_t)(item + 0x04);
+        float* sx = (float*)(uintptr_t)(item + 0x10);
+        float* sy = (float*)(uintptr_t)(item + 0x14);
+        const float oldX = *x;
+        const float oldY = *y;
+        const float oldSx = *sx;
+        const float itemH = *(const float*)(uintptr_t)(item + 0x0c);
+        const float centre = (float)width * 0.5f;
+
+        /* Prompt-line state, declared before the orb-counter check so a
+           digit-only style run inside a tutorial line is not mistaken for the
+           Level Up orb counter (F-238). */
+        static float linePrevOldX = -1.0f;
+        static float linePrevNewX = 0.0f;
+        static float linePrevW = 0.0f;
+        static float lineY = 0.0f;
+        static DWORD lineTick = 0;
+        const float lineAdvance = (linePrevOldX >= 0.0f) ? (oldX - linePrevOldX)
+                                                         : 0.0f;
+        const bool sameLine = linePrevOldX >= 0.0f &&
+                              lineAdvance > 0.5f && lineAdvance < 300.0f &&
+                              fabsf(oldY - lineY) < itemH * 0.75f &&
+                              nowTick - lineTick < 100;
+
+        if (authored > 0.95f && authored < 1.05f &&
+            UpgradeOrbCounterNode(node)) {
+            /* The Level Up flow (category wheel and upgrade tree) draws its
+               orb counter as a raw 1.0 UI string positioned by the menu
+               layout, not at the in-game HUD widget's anchor. Centre it in the
+               menu chip: measured on the 4K captures, the chip slot centre is
+               centre + 0.4984 x height in X and 0.16505 x height in Y, and the
+               ink sits half the advance wide and 12.67 x k below the item Y.
+               Its presence also marks both upgrade screens - the category
+               wheel has no Upgrades.* localisation keys of its own.
+
+               Only the standalone chip number qualifies: it lives in the
+               top-right orb chip. A rich-text button glyph such as
+               <Styles:TutorialButtons>1<Styles:/> is also a digit-only node at
+               raw 1.0, but sits in the bottom prompt line. Without this guard
+               it was moved to the chip and armed the 300 ms upgrade latch,
+               which threw the rest of the prompt (" to open the Command Menu")
+               to the top-right of the screen. */
+            const bool orbChipRegion = oldX > (float)width * 0.55f &&
+                                       oldY < (float)height * 0.45f;
+            if (orbChipRegion) {
+                g_upgradeUntil = nowTick + 300;
+                const float w = *(const float*)(uintptr_t)(node + 0x18);
+                const float layoutH = (float)width * 9.0f / 16.0f;
+                *x = (float)width * 0.5f + 0.4984f * layoutH - 0.5f * w * k;
+                *y = 0.16505f * height - 12.67f * k;
+                *sx *= k;
+                *sy *= k;
+                return false;
+            }
+        }
+        const bool upgrade = nowTick < g_upgradeUntil;
+        if (upgrade) {
+            if (k > 0.999f && k < 1.001f) {
+                return false;
+            }
+            const float ux = *(const float*)(uintptr_t)(item + 0x00);
+            const float uy = *(const float*)(uintptr_t)(item + 0x04);
+            const float centreX = (float)width * 0.5f;
+            const float layoutH = (float)width * 9.0f / 16.0f;
+            const bool lit = authored > 0.95f && authored < 1.05f;
+            const bool desc = lit &&
+                ux >= centreX + 0.19f * layoutH &&
+                ux < centreX + 0.65f * layoutH &&
+                uy >= 0.51f * height && uy <= 0.72f * height;
+            if (desc) {
+                return HandleUpgradeDescription(node, item, arg1, nowTick);
+            }
+            if (!lit) {
+                /* 0.7 node labels and 1.3 category headers: left-aligned at a
+                   layout position that already scales with the canvas. */
+                *(float*)(uintptr_t)(item + 0x10) *= k;
+                *(float*)(uintptr_t)(item + 0x14) *= k;
+                return false;
+            }
+            /* 1.0-scale titles, UNLOCKED and the button prompt use the overlay
+               anchoring below; the Y lift is skipped for this screen because
+               the scene has already scaled the layout Y. */
+        } else if (!matched) {
+            /* Literal labels (the EXTRAS/OPTIONS headers) sit at 1.0. Do not
+               touch the info-box copy at 0.7: its lines are pre-wrapped to the
+               panel width and its line pitch is fixed by the layout, so scaling
+               the glyphs alone makes it overlap and run past the panel. That
+               panel needs to be scaled as a unit (a separate task). */
+            if (!(authored > 0.95f && authored < 1.05f)) {
+                return false;
+            }
+            /* Scene-scaled labels arrive at canvasHeight / 768 (F-148). At
+               800p that is 1.0417, inside the raw-1.0 literal window: leave
+               them alone instead of scaling/re-anchoring them a second time
+               (which shrinks the text and drifts each line by its width). */
+            const float sceneScale = height / 768.0f;
+            if (fabsf(authored - sceneScale) < 0.01f) {
+                return false;
+            }
+            const wchar_t* resolved =
+                *(const wchar_t**)(uintptr_t)(node + 0x2c);
+            const unsigned resolvedCount =
+                *(const unsigned*)(uintptr_t)(node + 0x30);
+            key[0] = 0;
+            ReadWidePreview((unsigned)(uintptr_t)resolved, resolvedCount,
+                            key, sizeof(key));
+        }
+
+        if (!upgrade && strstr(key, "EXTRAS")) {
+            g_extrasUntil = nowTick + 1200;
+        }
 
         /* Do not let a long line (the legal strip) run off the screen. The node
            width is the string advance; the glyphs render a little wider. */
@@ -5294,35 +5743,14 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
             if (k < 1.0f) k = 1.0f;
         }
         if (k > 0.999f && k < 1.001f) {
-            return;
+            return false;
         }
-
-        float* x  = (float*)(uintptr_t)(item + 0x00);
-        float* y  = (float*)(uintptr_t)(item + 0x04);
-        float* sx = (float*)(uintptr_t)(item + 0x10);
-        float* sy = (float*)(uintptr_t)(item + 0x14);
-        const float oldX = *x;
-        const float oldY = *y;
-        const float oldSx = *sx;
-        const float itemH = *(const float*)(uintptr_t)(item + 0x0c);
-        const float centre = (float)width * 0.5f;
 
         /* A prompt line is several text items: "Press ", the button glyph,
            " to carry her". The game reuses one item and advances X by the
            *authored* advance, so scaling the font makes the fragments overlap,
            and lifting Y each time makes the line slope. Track the line and lay
            each fragment out along the scaled advance at one shared Y. */
-        static float linePrevOldX = -1.0f;
-        static float linePrevNewX = 0.0f;
-        static float linePrevW = 0.0f;
-        static float lineY = 0.0f;
-        static DWORD lineTick = 0;
-        const DWORD nowTick = GetTickCount();
-        const float advance = (linePrevOldX >= 0.0f) ? (oldX - linePrevOldX) : 0.0f;
-        const bool sameLine = linePrevOldX >= 0.0f &&
-                              advance > 0.5f && advance < 300.0f &&
-                              fabsf(oldY - lineY) < itemH * 0.75f &&
-                              nowTick - lineTick < 100;
         if (sameLine) {
             /* Continue the same line. At the 1440p reference the authored
                advance is correct; above it the scaled glyph width caps the
@@ -5331,8 +5759,9 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
                shrink with k or the half-size glyphs leave gaps that read as
                drift. */
             const float scaledPrev = linePrevW * k;
-            const float ceiling = (scaledPrev > advance) ? scaledPrev : advance;
-            const float scaledAdvance = advance * k;
+            const float ceiling = (scaledPrev > lineAdvance) ? scaledPrev
+                                                             : lineAdvance;
+            const float scaledAdvance = lineAdvance * k;
             const float base = (scaledAdvance > scaledPrev) ? scaledAdvance
                                                             : scaledPrev;
             /* A small proportional gap: the glyph ink is a little wider than
@@ -5352,9 +5781,15 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
                 /* Right-hand title: keep the right edge where it was. */
                 *x = oldX + w * (1.0f - k);
             }
-            /* The blitter grows the line downward from Y, so the box would sit
-               low. Move Y up by half the added height to keep its centre. */
-            *y = oldY - (k - 1.0f) * itemH * 0.5f;
+            if (upgrade) {
+                /* The upgrade scene scaled the layout Y with the canvas. */
+                *y = oldY;
+            } else {
+                /* The blitter grows the line downward from Y, so the box would
+                   sit low. Move Y up by half the added height to keep its
+                   centre. */
+                *y = oldY - (k - 1.0f) * itemH * 0.5f;
+            }
             lineY = *y;
         }
         linePrevOldX = oldX;
@@ -5371,7 +5806,7 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
         }
         for (unsigned i = 0; i < g_scaledFrontendKeyCount; ++i) {
             if (g_scaledFrontendKeys[i] == hash) {
-                return;
+                return false;
             }
         }
         if (g_scaledFrontendKeyCount < kMaxScaledFrontendKeys) {
@@ -5380,7 +5815,9 @@ void ScaleFrontendOverlay(unsigned node, unsigned item) {
                 "X=%g->%g Y=%g->%g SX=%g->%g canvas %ux%g scale=%.3f",
                 key, oldX, *x, oldY, *y, oldSx, *sx, width, height, k);
         }
+        return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
@@ -5686,7 +6123,10 @@ extern "C" void NoteDrawString(const unsigned* p) {
 
     /* The fix runs even when the diagnostic log is off. */
     if (g_settings.enabled && g_settings.frontendTextScale > 0) {
-        ScaleFrontendOverlay(node, item);
+        if (ScaleFrontendOverlay(node, item, p[1])) {
+            g_skipDrawString = 1;
+            return;
+        }
         if (DrawInfoBlock(node, item, p[1])) {
             g_skipDrawString = 1;
             return;

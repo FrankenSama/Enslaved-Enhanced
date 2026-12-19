@@ -53,7 +53,10 @@
    no code path in here that can leave the game unable to start.
    --------------------------------------------------------------------------- */
 #include <windows.h>
+#include <shlobj.h>
 #include <d3d9.h>
+#include <d3d10.h>
+#include <dxgi.h>
 
 #include <math.h>
 #include <stdarg.h>
@@ -82,7 +85,6 @@ const int kVtableCreateDevice    = 16;
 const int kVtableReset           = 16;
 const int kVtablePresent         = 17;
 const int kVtableSetSamplerState = 69;
-const int kVtableClear            = 43;
 /* Verified against Windows Kits 10.0.26100.0 shared\d3d9.h: SetFVF 89,
    GetFVF 90, SetIndices 104, GetIndices 105, CreatePixelShader 106.
    (90/105 hooked GetFVF/GetIndices - the original reason the shader probe
@@ -90,12 +92,11 @@ const int kVtableClear            = 43;
 const int kVtableCreatePixelShader = 106;
 const int kVtableSetPixelShader = 107;
 const int kVtableSetPixelShaderConstantF = 109;
-const int kVtableSetRenderTarget  = 37;
-const int kVtableGetRenderTarget  = 38;
-const int kVtableSetDepthStencil  = 39;
-const int kVtableGetDepthStencil  = 40;
-const int kVtableSetRenderState   = 57;
-const int kVtableSetTexture       = 65;
+const int kVtableSetRenderTarget      = 37;
+const int kVtableGetRenderTarget      = 38;
+const int kVtableSetDepthStencil      = 39;
+const int kVtableGetDepthStencil      = 40;
+const int kVtableSetTexture           = 65;
 
 typedef IDirect3D9* (WINAPI *Direct3DCreate9Fn)(UINT sdkVersion);
 typedef HRESULT (STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9*, UINT, D3DDEVTYPE,
@@ -121,21 +122,17 @@ typedef HRESULT (STDMETHODCALLTYPE *GetDepthStencilFn)(
     IDirect3DDevice9*, IDirect3DSurface9**);
 typedef HRESULT (STDMETHODCALLTYPE *SetTextureFn)(
     IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
-typedef HRESULT (STDMETHODCALLTYPE *ClearFn)(
-    IDirect3DDevice9*, DWORD, const D3DRECT*, DWORD, D3DCOLOR, float, DWORD);
-
 Direct3DCreate9Fn g_realDirect3DCreate9 = NULL;
 CreateDeviceFn    g_realCreateDevice = NULL;
 ResetFn           g_realReset = NULL;
 PresentFn         g_realPresent = NULL;
 SetSamplerStateFn g_realSetSamplerState = NULL;
 CreatePixelShaderFn  g_realCreatePixelShader = NULL;
-SetRenderTargetFn    g_realSetRenderTarget = NULL;
-GetRenderTargetFn    g_realGetRenderTarget = NULL;
-SetDepthStencilFn    g_realSetDepthStencil = NULL;
-GetDepthStencilFn    g_realGetDepthStencil = NULL;
-SetTextureFn         g_realSetTexture = NULL;
-ClearFn              g_realClear = NULL;
+SetRenderTargetFn     g_realSetRenderTarget = NULL;
+GetRenderTargetFn     g_realGetRenderTarget = NULL;
+SetDepthStencilFn     g_realSetDepthStencil = NULL;
+GetDepthStencilFn     g_realGetDepthStencil = NULL;
+SetTextureFn          g_realSetTexture = NULL;
 
 
 typedef HRESULT (STDMETHODCALLTYPE *SetPixelShaderFn)(
@@ -178,45 +175,59 @@ struct Settings {
     float    fovFixed;               /* > 0 forces this FOV in degrees */
     float    fovMax;                 /* ceiling for the Hor+ mapping */
     unsigned maxAnisotropy;          /* raise D3DSAMP_MAXANISOTROPY to this; 0/1 off */
-    unsigned msaa;                   /* force this many samples; 0 = game's choice */
+    bool     waterReflectionUnlock;  /* raise the water reflection capture to every frame */
+    unsigned waterReflectionResolution; /* square size of the reflection target; 256 = stock */
+    bool     tenBitOutput;           /* request a 10-bit SDR backbuffer (A2R10G10B10) */
+    bool     foliageUncull;          /* keep foliage-family static meshes at all distances */
+    bool     massiveLodHighDetail;   /* keep Massive-LOD buildings in high detail at all distances */
+    bool     d3d10HudFix;            /* redirect the D3D10 HDR canvas pass to an LDR overlay */
+    unsigned msaa;                   /* force this many samples on the swap chain; 0 = game's choice */
 };
 
-/* The display defaults change nothing; the one quality default is 16x
-   anisotropic filtering, and MaxAnisotropy=0 turns it off. */
+/* The display defaults change nothing; the quality defaults are 16x
+   anisotropic filtering, the every-frame water reflection, a 1024x1024 water
+   reflection target, 10-bit SDR output, uncapped foliage draw distances and
+   high-detail Massive-LOD buildings (MaxAnisotropy=0, WaterReflectionUnlock=0,
+   WaterReflectionResolution=256, TenBitOutput=0, FoliageUncull=0 and
+   MassiveLodHighDetail=0 turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
-                        1, 65.0f, 100, 0.0f, 90.0f, 16, 0 };
+                        1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true, true,
+                        true, true, 0 };
+bool g_tenBitActive = false; /* true only when the live backbuffer really is 10-bit */
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
 struct VisualSettings {
     int tonemapEnabled;
     float tonemapStrength;
     float saturation;
-    unsigned msaa;
+    unsigned msaa;          /* offscreen world MSAA: 0 off, 2/4/8 samples */
     unsigned renderScale;   /* percent of total pixels; >100 = SSAA */
     int bloomEnabled;
     float bloomThreshold;
     float bloomKnee;
     float bloomKaris;
     float bloomStrength;
-    int motionEnabled;
     float motionStrength;
     float motionDepth;
     int motionForceStatic;
     int motionDebug;
     float motionShutterAngle;
-    int motionHighQuality;
     float motionJitter;
     float motionMaxBlur;
     float shadowBias;       /* receiver-side constant shadow depth bias */
     float shadowSlopeBias;  /* receiver-side slope-scaled shadow bias */
     float mipBias;          /* negative texture LOD bias */
     float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
+    int   modelLodBias;     /* -3 highest detail .. +3 lowest detail; 0 = stock */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
-                             1, 1.0f, 60.0f, 0, 0, 180.0f, 1, 1.0f, 0.02f,
-                             0.0005f, 2.0f, -1.0f, 0.15f };
+                             1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
+                             0.0f, 0.0f, 0.0f, 0.0f, 0 };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
+
+/* Recorded by EEPluginInitialize; the RVAs below are relative to it. */
+uintptr_t g_mainBase = 0;
 
 /* Post-process shader handles whose constant c10 is ours. Declared here
    because ResetDetour clears the list; the helpers live with the replacement
@@ -253,10 +264,31 @@ IDirect3DPixelShader9* g_motionShaders[8] = { NULL };
 unsigned g_motionShaderCount = 0;
 
 void ReleaseShadowBlurTextures();
+void UpdateStaticModelLodBias(int oldBias, int newBias);
 
-void ReadVisualsIni() {
+void ReadVisualsIni(bool force = false) {
     if (g_visualsIniPath.empty()) {
         return;
+    }
+    /* The 20 profile calls below open and parse the file each time; doing
+       that four times a second inside Present was ~4 ms of frame-time spike
+       per poll. Only re-read when the file actually changed. */
+    static FILETIME cachedWrite = { 0, 0 };
+    static DWORD cachedSize = 0;
+    if (!force) {
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if (GetFileAttributesExA(g_visualsIniPath.c_str(),
+                                 GetFileExInfoStandard, &info)) {
+            if (cachedWrite.dwLowDateTime ==
+                    info.ftLastWriteTime.dwLowDateTime &&
+                cachedWrite.dwHighDateTime ==
+                    info.ftLastWriteTime.dwHighDateTime &&
+                cachedSize == info.nFileSizeLow) {
+                return;
+            }
+            cachedWrite = info.ftLastWriteTime;
+            cachedSize = info.nFileSizeLow;
+        }
     }
     char buffer[64];
     g_visuals.tonemapEnabled =
@@ -334,8 +366,6 @@ void ReadVisualsIni() {
         g_visuals.bloomStrength = 2.0f;
     }
 
-    g_visuals.motionEnabled = GetPrivateProfileIntA(
-        "Visuals", "MotionBlurQuality", 1, g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.motionStrength = (float)atof(buffer);
@@ -367,8 +397,6 @@ void ReadVisualsIni() {
     if (g_visuals.motionShutterAngle > 360.0f) {
         g_visuals.motionShutterAngle = 360.0f;
     }
-    g_visuals.motionHighQuality = GetPrivateProfileIntA(
-        "Visuals", "MotionHighQuality", 1, g_visualsIniPath.c_str());
     GetPrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.motionJitter = (float)atof(buffer);
@@ -387,7 +415,7 @@ void ReadVisualsIni() {
     if (g_visuals.motionMaxBlur > 0.1f) {
         g_visuals.motionMaxBlur = 0.1f;
     }
-    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0005", buffer,
+    GetPrivateProfileStringA("Visuals", "ShadowBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.shadowBias = (float)atof(buffer);
     if (g_visuals.shadowBias < 0.0f) {
@@ -396,7 +424,7 @@ void ReadVisualsIni() {
     if (g_visuals.shadowBias > 0.2f) {
         g_visuals.shadowBias = 0.2f;
     }
-    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "2.0", buffer,
+    GetPrivateProfileStringA("Visuals", "ShadowSlopeBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.shadowSlopeBias = (float)atof(buffer);
     if (g_visuals.shadowSlopeBias < 0.0f) {
@@ -406,7 +434,7 @@ void ReadVisualsIni() {
         g_visuals.shadowSlopeBias = 8.0f;
     }
 
-    GetPrivateProfileStringA("Visuals", "MipBias", "-1.0", buffer,
+    GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.mipBias = (float)atof(buffer);
     if (g_visuals.mipBias < -3.0f) {
@@ -415,7 +443,19 @@ void ReadVisualsIni() {
     if (g_visuals.mipBias > 1.0f) {
         g_visuals.mipBias = 1.0f;
     }
-    GetPrivateProfileStringA("Visuals", "Sharpen", "0.15", buffer,
+    int newModelLodBias = GetPrivateProfileIntA(
+        "Visuals", "ModelLodBias", 0, g_visualsIniPath.c_str());
+    if (newModelLodBias < -3) {
+        newModelLodBias = -3;
+    }
+    if (newModelLodBias > 3) {
+        newModelLodBias = 3;
+    }
+    if (newModelLodBias != g_visuals.modelLodBias) {
+        UpdateStaticModelLodBias(g_visuals.modelLodBias, newModelLodBias);
+        g_visuals.modelLodBias = newModelLodBias;
+    }
+    GetPrivateProfileStringA("Visuals", "Sharpen", "0.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
     g_visuals.sharpen = (float)atof(buffer);
     if (g_visuals.sharpen < 0.0f) {
@@ -545,8 +585,9 @@ const char* IntervalName(DWORD interval) {
    65 -> 30 becomes 81.4 -> 39.7 and keeps its relative framing. The value we
    return is written back for the camera's direct read; the last authored value
    is remembered so a repeat read (the field still holds our output) is not
-   transformed a second time. At 16:9 and narrower the map is the identity and
-   nothing is touched.
+   transformed a second time. At 16:9 and narrower (including 16:10) the map is
+   the identity: the authored horizontal FOV is kept and the taller 16:10 frame
+   simply gains vertical view.
    --------------------------------------------------------------------------- */
 typedef void (__fastcall *FovGetterFn)(void*, void*, void*, void*);
 
@@ -630,7 +671,9 @@ void UpdateFovState() {
         return;
     }
     const float aspect = (float)w / (float)h;
-    /* 16:9 and narrower is the authored presentation: identity map. */
+    /* 16:9 and narrower (16:10 included) is the authored presentation:
+       identity map, so the authored horizontal FOV is kept and the taller
+       frame gains vertical view. */
     if (aspect <= (16.0f / 9.0f) + 0.001f) {
         Log(EE_LEVEL_INFO, "display: field of view %ux%u (aspect %.4f) is 16:9 "
             "or narrower; the game's own FOV and cutscene zooms are untouched",
@@ -675,6 +718,127 @@ bool InstallFovHook(uintptr_t base) {
     Log(EE_LEVEL_INFO, "display: FOV getter at %08X hooked (real %p); Hor+ on "
         "screens wider than 16:9, base %.1f", (unsigned)(uintptr_t)target,
         trampoline, g_settings.baseFov);
+    return true;
+}
+
+/* ---- water reflection cadence and resolution (F-240, F-241) ----------------
+   The planar water reflection is rendered by the game's SceneCaptureReflectActor
+   into the rt_waterRef2 target (stock 256x256). USceneCaptureComponent::FrameRate
+   (+0x64) is cached by the render-thread probe as TimeBetweenCaptures =
+   1/FrameRate (+0x3C), built in USceneCaptureReflectComponent::
+   CreateSceneCaptureProbe (RVA 0x005A11F0, vtable slot +0x160). The stock
+   FrameRate is 40, so the 0.025 s gate quantises to every 4th frame (~30 Hz) at
+   120 fps. Raising the component's FrameRate just before the probe is built
+   makes the probe update every frame without touching the render-thread object.
+   For resolution (F-241) the component's TextureTarget (+0x7c) is a
+   UTextureRenderTarget2D (vtable RVA 0x01789640). Writing its SizeX/SizeY
+   (+0xE8/+0xEC) and calling UTexture::UpdateResource (vtable slot 75, RVA
+   0x00322840) rebuilds its render target resource at the new size on the game
+   thread; the probe and materials keep pointing at the same UTexture object.
+   The entry bytes are `push ebp; mov ebp,esp; and esp,-16` (6 position-
+   independent bytes), so they can be moved into the trampoline. */
+const uintptr_t kRvaCreateReflectProbe = 0x005A11F0;
+const size_t    kCreateReflectProbeBytes = 6;
+const uintptr_t kRvaTextureRenderTarget2dVtable = 0x01789640;
+const uintptr_t kRvaTextureUpdateResource = 0x00322840;
+const float     kWaterReflectionFrameRate = 1000.0f;
+
+typedef void* (__fastcall *CreateReflectProbeFn)(void* self, void* unused);
+typedef void (__fastcall *UpdateTextureResourceFn)(void* self, void* unused);
+CreateReflectProbeFn g_realCreateReflectProbe = NULL;
+void* g_textureRenderTarget2dVtable = NULL;
+void* g_textureUpdateResource = NULL;
+
+void* __fastcall CreateReflectProbeDetour(void* self, void* unused) {
+    if (g_settings.enabled && self) {
+        __try {
+            if (g_settings.waterReflectionUnlock) {
+                *(float*)((unsigned char*)self + 0x64) =
+                    kWaterReflectionFrameRate;
+            }
+            if (g_settings.waterReflectionResolution != 256) {
+                unsigned char* target =
+                    *(unsigned char**)((unsigned char*)self + 0x7c);
+                if (target && *(void**)target == g_textureRenderTarget2dVtable) {
+                    unsigned char* vt = *(unsigned char**)target;
+                    void* update = *(void**)(vt + 75 * 4);
+                    if (update && update == g_textureUpdateResource) {
+                        unsigned* sizeX = (unsigned*)(target + 0xe8);
+                        unsigned* sizeY = (unsigned*)(target + 0xec);
+                        const unsigned wanted =
+                            g_settings.waterReflectionResolution;
+                        if (*sizeX != wanted || *sizeY != wanted) {
+                            const unsigned oldX = *sizeX;
+                            const unsigned oldY = *sizeY;
+                            *sizeX = wanted;
+                            *sizeY = wanted;
+                            ((UpdateTextureResourceFn)update)(target, NULL);
+                            static unsigned loggedResizes = 0;
+                            if (loggedResizes < 4) {
+                                ++loggedResizes;
+                                Log(EE_LEVEL_INFO, "display: water reflection "
+                                    "target %ux%u -> %ux%u", oldX, oldY,
+                                    wanted, wanted);
+                            }
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_realCreateReflectProbe) {
+        return g_realCreateReflectProbe(self, unused);
+    }
+    return NULL;
+}
+
+bool InstallWaterReflectionHook(uintptr_t base) {
+    const bool wantCadence = g_settings.waterReflectionUnlock;
+    const bool wantResolution = g_settings.waterReflectionResolution != 256;
+    if (!g_settings.enabled || (!wantCadence && !wantResolution)) {
+        Log(EE_LEVEL_INFO, "display: water reflection hook off "
+            "(WaterReflectionUnlock=%d, WaterReflectionResolution=%u) - the "
+            "game's stock reflection cadence and target size are left alone",
+            g_settings.waterReflectionUnlock ? 1 : 0,
+            g_settings.waterReflectionResolution);
+        return true;
+    }
+    if (!base) {
+        return false;
+    }
+
+    unsigned char* target = (unsigned char*)(base + kRvaCreateReflectProbe);
+    static const unsigned char expected[6] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (target[i] != expected[i]) {
+            Log(EE_LEVEL_WARN, "display: %08X does not start like the reflection "
+                "probe factory this was written against - water reflections are "
+                "left untouched", (unsigned)(uintptr_t)target);
+            return false;
+        }
+    }
+
+    void* trampoline = hook::InstallJmpHook(target,
+                                            (void*)&CreateReflectProbeDetour,
+                                            kCreateReflectProbeBytes);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: could not hook the reflection probe "
+            "factory - water reflections are left untouched");
+        return false;
+    }
+    g_realCreateReflectProbe = (CreateReflectProbeFn)trampoline;
+    g_textureRenderTarget2dVtable =
+        (void*)(base + kRvaTextureRenderTarget2dVtable);
+    g_textureUpdateResource = (void*)(base + kRvaTextureUpdateResource);
+    Log(EE_LEVEL_INFO, "display: water reflection hook on: probe factory at "
+        "%08X hooked (original %p), cadence=%s, target=%ux%u", 
+        (unsigned)(uintptr_t)target, trampoline,
+        wantCadence ? "every frame" : "stock 40 Hz",
+        g_settings.waterReflectionResolution,
+        g_settings.waterReflectionResolution);
     return true;
 }
 
@@ -1026,7 +1190,7 @@ bool ApplyDisplaySettings(IDirect3D9* d3d, unsigned adapter,
        kept for compatibility: the game asks for 0 even with its ini set to 4.
        The world does not render here anyway (it uses a full-size offscreen
        target), so the panel's MSAA setting drives the render-target
-       substitution instead - see the msaa block further down. */
+       substitution instead - see the offscreen multisampling block below. */
     const unsigned wantMsaa = g_settings.msaa;
     if (wantMsaa > 0) {
         const D3DMULTISAMPLE_TYPE type = (D3DMULTISAMPLE_TYPE)wantMsaa;
@@ -1144,7 +1308,7 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
         p->FullScreen_RefreshRateInHz = g_settings.refreshHz;
     }
 
-    ReadVisualsIni();
+    ReadVisualsIni(true);
     /* display.ini's MSAA forces the swap chain only; the panel's MSAA value is
        consumed by the offscreen render-target substitution. */
     const unsigned wantMsaa = g_settings.msaa;
@@ -1198,9 +1362,6 @@ void ApplyResetSettings(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* p,
    request was rewritten (F-046/F-049): the engine never asks for the wrong size
    any more, so there is nothing to correct afterwards. */
 const uintptr_t kRvaDeviceVtable = 0x01CA7298;
-
-/* Recorded by EEPluginInitialize; the RVAs above are relative to it. */
-uintptr_t g_mainBase = 0;
 
 /* ---- the size the engine itself believes (F-046) ---------------------------
    F-045 proved where the fault is. Moving FD3D9Viewport (the renderer's own
@@ -1378,6 +1539,532 @@ bool InstallResizeViewportHook() {
     Log(EE_LEVEL_INFO, "display: the renderer's ResizeViewport (slot %d of %p) "
         "is hooked (original %p)", kVtableDeviceResizeViewport, (void*)vtable,
         previous);
+    return true;
+}
+
+/* ---- model LOD bias (F-245) -------------------------------------------------
+   The Visuals-tab "Model LOD bias" slider moves model detail from -3 (highest)
+   through 0 (stock) to +3 (lowest). It drives the two engine levers that exist
+   in this build:
+
+   - Static meshes: at scene-proxy creation, FStaticMeshSceneProxy's constructor
+     calls FPrimitiveSceneInfo vtable slot 2 (RVA 0x00685B40) to build the LOD
+     elements. That routine reads `sceneInfo+0xb0` (UStaticMesh) and either the
+     1-based `sceneInfo+0xc8` ForcedLodModel or, for automatic selection, builds
+     per-LOD distance ranges from `UStaticMesh::LODDistanceRatio` (+0x50) and
+     the 2000-unit base (+0x54): range(i) = [i * 2000 * ratio / N,
+     (i + 1) * 2000 * ratio / N], last upper bound +inf. The ranges are squared
+     into each 0x100-byte LOD element stored on the proxy (`proxy+0x10` array,
+     `proxy+0x14` count; element `+0xd4` lower squared distance, `+0xd8` upper
+     squared distance, `+0xdc` proxy, `+0xe8` LOD index). Scaling the ratio by
+     2^-bias shifts every LOD switch distance by that factor (bias -3 = 8x
+     farther = higher detail; +3 = 1/8 = lower detail sooner).
+
+     New/streamed proxies are handled by hooking RVA 0x00685B40 and scaling
+     `mesh+0x50` only around the original call (restored afterwards, so the
+     shared UStaticMesh asset is never left modified). Existing live proxies are
+     updated immediately when the slider changes by multiplying every LOD
+     element's `+0xd4`/`+0xd8` squared thresholds by (newScale/oldScale)^2,
+     enumerated from the live StaticMeshComponents in GObjObjects (RVA
+     0x0202B984) and validated against the FStaticMeshSceneProxy vtable (RVA
+     0x01947CA4) and the element's back-pointer at `+0xdc`.
+
+   - Skeletal meshes: `USkeletalMeshComponent::UpdateLODStatus` (RVA 0x00633BC0,
+     absolute VA 0x00A33BC0)
+     adds the global `FSystemSettings::SkeletalMeshLODBias` at RVA 0x02034448
+     + 0x60 to the distance-derived LOD index (xref RVA 0x00633C23, absolute VA
+     0x00A33C23). Its boot value (owner's
+     MonkeyEngine.ini profile: -1) is captured once on the first Present and the
+     slider adds its bias (clamped to -4..+4) live to that base. */
+
+const uintptr_t kRvaStaticMeshDraw = 0x00685B40;
+const size_t    kStaticMeshDrawBytes = 12;
+const uintptr_t kRvaStaticMeshProxyVtable = 0x01947CA4;
+const uintptr_t kRvaObjectArray = 0x0202B984;
+const uintptr_t kRvaSystemSettings = 0x02034448;
+const size_t    kSystemSettingsSkeletalMeshLodBias = 0x60;
+
+bool ReadObjectName(const void* object, char* out, size_t outSize);
+
+typedef void (__fastcall *StaticMeshDrawFn)(void* self, void* unused,
+                                            void* drawList);
+StaticMeshDrawFn g_realStaticMeshDraw = NULL;
+bool g_skeletalLodBiasCaptured = false;
+int  g_skeletalLodBiasBase = 0;
+int  g_skeletalLodBiasApplied = 0x7fffffff;
+
+float ModelLodDistanceScale(int bias) {
+    if (bias < 0) {
+        return (float)(1u << (-bias));          /* -3 -> 8x, -1 -> 2x */
+    }
+    if (bias > 0) {
+        return 1.0f / (float)(1u << bias);      /* +3 -> 1/8, +1 -> 1/2 */
+    }
+    return 1.0f;
+}
+
+void __fastcall StaticMeshDrawDetour(void* self, void* unused, void* drawList) {
+    if (!g_realStaticMeshDraw) {
+        return;
+    }
+    void* mesh = NULL;
+    float stockRatio = 0.0f;
+    bool scaled = false;
+    const int bias = g_visuals.modelLodBias;
+    if (bias != 0 && self) {
+        __try {
+            mesh = *(void* const*)((const unsigned char*)self + 0xb0);
+            if (mesh) {
+                float* ratio = (float*)((unsigned char*)mesh + 0x50);
+                stockRatio = *ratio;
+                *ratio = stockRatio * ModelLodDistanceScale(bias);
+                scaled = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            scaled = false;
+        }
+    }
+    if (scaled) {
+        __try {
+            g_realStaticMeshDraw(self, unused, drawList);
+        } __finally {
+            *(float*)((unsigned char*)mesh + 0x50) = stockRatio;
+        }
+    } else {
+        g_realStaticMeshDraw(self, unused, drawList);
+    }
+}
+
+bool InstallModelLodBiasHook() {
+    if (!g_mainBase) {
+        return false;
+    }
+    unsigned char* target = (unsigned char*)(g_mainBase + kRvaStaticMeshDraw);
+    static const unsigned char expected[12] = {
+        0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0, 0x81, 0xec, 0x44, 0x01, 0x00, 0x00
+    };
+    for (int i = 0; i < 12; ++i) {
+        if (target[i] != expected[i]) {
+            Log(EE_LEVEL_WARN, "display: %08X does not start like the static-mesh "
+                "LOD draw routine this was written against - the Model LOD bias "
+                "slider will not affect new static mesh proxies",
+                (unsigned)(uintptr_t)target);
+            return false;
+        }
+    }
+    void* trampoline = hook::InstallJmpHook(target,
+                                            (void*)&StaticMeshDrawDetour,
+                                            kStaticMeshDrawBytes);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: could not hook the static-mesh LOD draw "
+            "routine - the Model LOD bias slider will not affect new static mesh "
+            "proxies");
+        return false;
+    }
+    g_realStaticMeshDraw = (StaticMeshDrawFn)trampoline;
+    Log(EE_LEVEL_INFO, "display: model LOD bias hook on: static-mesh draw at "
+        "%08X hooked (original %p)", (unsigned)(uintptr_t)target, trampoline);
+    return true;
+}
+
+void* FindStaticMeshComponentClass() {
+    static void* cached = NULL;
+    if (cached) {
+        return cached;
+    }
+    if (!g_mainBase) {
+        return NULL;
+    }
+    __try {
+        const unsigned char* table =
+            (const unsigned char*)(g_mainBase + kRvaObjectArray);
+        const unsigned char* const* objects =
+            *(const unsigned char* const* const*)table;
+        const unsigned count = *(const unsigned*)(table + 4);
+        if (!objects || count > 2000000) {
+            return NULL;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned char* obj = objects[i];
+            if (!obj) {
+                continue;
+            }
+            char name[64];
+            if (!ReadObjectName(obj, name, sizeof(name)) ||
+                strcmp(name, "StaticMeshComponent") != 0) {
+                continue;
+            }
+            const unsigned char* cls =
+                *(const unsigned char* const*)(obj + 0x30);
+            char clsName[64];
+            if (cls && ReadObjectName(cls, clsName, sizeof(clsName)) &&
+                strcmp(clsName, "Class") == 0) {
+                cached = (void*)obj;
+                return cached;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return NULL;
+}
+
+struct SmcClassCacheEntry {
+    void* cls;
+    unsigned char isSmc;
+};
+SmcClassCacheEntry g_smcClassCache[2048];
+
+bool IsStaticMeshComponentClass(void* cls) {
+    if (!cls) {
+        return false;
+    }
+    void* root = FindStaticMeshComponentClass();
+    if (!root) {
+        return false;
+    }
+    if (cls == root) {
+        return true;
+    }
+    unsigned slot = ((unsigned)((uintptr_t)cls >> 4)) & 2047u;
+    for (unsigned n = 0; n < 2048; ++n) {
+        SmcClassCacheEntry* entry = &g_smcClassCache[slot];
+        if (entry->cls == cls) {
+            return entry->isSmc != 0;
+        }
+        if (!entry->cls) {
+            bool isSmc = false;
+            void* cur = cls;
+            for (int depth = 0; depth < 32 && cur; ++depth) {
+                if (cur == root) {
+                    isSmc = true;
+                    break;
+                }
+                void* super =
+                    *(void* const*)((const unsigned char*)cur + 0x38);
+                if (!super || super == cur) {
+                    break;
+                }
+                cur = super;
+            }
+            entry->cls = cls;
+            entry->isSmc = isSmc ? 1 : 0;
+            return isSmc;
+        }
+        slot = (slot + 1) & 2047u;
+    }
+    return false;
+}
+
+unsigned ScaleLiveStaticMeshLodRanges(float factorSq) {
+    if (!g_mainBase || factorSq == 1.0f) {
+        return 0;
+    }
+    unsigned updated = 0;
+    __try {
+        const unsigned char* table =
+            (const unsigned char*)(g_mainBase + kRvaObjectArray);
+        const unsigned char* const* objects =
+            *(const unsigned char* const* const*)table;
+        const unsigned count = *(const unsigned*)(table + 4);
+        if (!objects || count > 2000000 || !FindStaticMeshComponentClass()) {
+            return 0;
+        }
+        const void* proxyVtable =
+            (const void*)(g_mainBase + kRvaStaticMeshProxyVtable);
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned char* obj = objects[i];
+            if (!obj) {
+                continue;
+            }
+            void* cls = *(void* const*)(obj + 0x30);
+            if (!IsStaticMeshComponentClass(cls)) {
+                continue;
+            }
+            const unsigned char* proxy =
+                *(const unsigned char* const*)(obj + 0x54);
+            if (!proxy || *(const void* const*)proxy != proxyVtable) {
+                continue;
+            }
+            const unsigned char* data =
+                *(const unsigned char* const*)(proxy + 0x10);
+            const unsigned elemCount = *(const unsigned*)(proxy + 0x14);
+            if (!data || elemCount == 0 || elemCount > 64) {
+                continue;
+            }
+            for (unsigned e = 0; e < elemCount; ++e) {
+                const unsigned char* elem =
+                    *(const unsigned char* const*)(data + e * 4);
+                if (!elem ||
+                    *(const unsigned char* const*)(elem + 0xdc) != proxy) {
+                    continue;
+                }
+                float* lower = (float*)((unsigned char*)elem + 0xd4);
+                float* upper = (float*)((unsigned char*)elem + 0xd8);
+                if (*lower != 0.0f) {
+                    *lower *= factorSq;
+                }
+                if (*upper != 0.0f) {
+                    *upper *= factorSq;
+                }
+            }
+            ++updated;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return updated;
+}
+
+void UpdateStaticModelLodBias(int oldBias, int newBias) {
+    if (oldBias < -3) oldBias = -3;
+    if (oldBias > 3) oldBias = 3;
+    if (newBias < -3) newBias = -3;
+    if (newBias > 3) newBias = 3;
+    const float oldScale = ModelLodDistanceScale(oldBias);
+    const float newScale = ModelLodDistanceScale(newBias);
+    if (oldScale == newScale || !g_mainBase) {
+        return;
+    }
+    const float ratio = newScale / oldScale;
+    const unsigned updated = ScaleLiveStaticMeshLodRanges(ratio * ratio);
+    Log(EE_LEVEL_INFO, "display: model LOD bias %d: static LOD ranges x%g "
+        "(%u live proxies updated)", newBias, newScale, updated);
+}
+
+void ApplySkeletalModelLodBias(int bias) {
+    if (!g_mainBase) {
+        return;
+    }
+    if (bias < -3) bias = -3;
+    if (bias > 3) bias = 3;
+    int* skeletal = (int*)(g_mainBase + kRvaSystemSettings +
+                           kSystemSettingsSkeletalMeshLodBias);
+    if (!g_skeletalLodBiasCaptured) {
+        g_skeletalLodBiasBase = *skeletal;
+        g_skeletalLodBiasCaptured = true;
+    }
+    int target = g_skeletalLodBiasBase + bias;
+    if (target < -4) target = -4;
+    if (target > 4) target = 4;
+    if (*skeletal != target) {
+        *skeletal = target;
+    }
+    g_skeletalLodBiasApplied = bias;
+    if (bias != 0 || target != g_skeletalLodBiasBase) {
+        Log(EE_LEVEL_INFO, "display: model LOD bias %d: skeletal LOD bias "
+            "%d -> %d", bias, g_skeletalLodBiasBase, target);
+    }
+}
+
+/* ---- static-mesh proxy constructor hooks (F-243 foliage, F-244 Massive LOD) -
+   FStaticMeshSceneProxy's constructor (RVA 0x00874BA0) copies four
+   UPrimitiveComponent distance fields into the proxy, and the renderer's
+   0x54-byte visibility entry squares them into cull cutoffs:
+     - +0xF8 (LDMaxDrawDistance) / +0xFC (CachedMaxDrawDistance) -> proxy+0x4C
+       (0 normalised to FLT_MAX) -> entry+0x30 (MaxDrawDistanceSquared);
+     - +0xF4 (MassiveLODDistance) -> proxy+0x54 -> entry+0x3C
+       (MassiveLODDistanceSquared).
+   F-243 (foliage): the green foliage pieces (s_gen_foliage*, s_largeFoliageCover,
+   ch11_thickVines*, s_gen_treeSheet*, ...) have cooked MaxDrawDistance
+   2000-12000. Before the constructor reads +0xFC, matching foliage-family
+   components get +0xF8/+0xFC zeroed (normalised to FLT_MAX) and the
+   FPrimitiveSceneInfo mirror (+0x88) set to FLT_MAX; every visibility entry
+   built afterwards squares FLT_MAX to +inf.
+   F-244 (Massive LOD): a Massive-LOD parent is any component with
+   MassiveLODDistance > 0; its high-detail child components carry
+   ReplacementPrimitive (+0xC4) pointing at the parent. The renderer associates
+   children with the parent's visibility entry (entry+0x44 array, entry+0x48
+   count) and the cull loop at RVA 0x0088B655 does:
+     if (MassiveLODDistanceSquared > boxDistanceSquared && childCount > 0)
+         cull the parent placeholder and recurse into its children;
+     else
+         keep the parent (and do not recurse while Massive LOD is active).
+   Forcing the parent's MassiveLODDistance to FLT_MAX before the constructor
+   reads +0xF4 makes entry+0x3C square to +inf, so the camera is always inside
+   the switch distance: the placeholder parent is culled and its high-detail
+   children always draw, in every chapter and streamed level. The selector is
+   field-based (no per-chapter name list).
+   The constructor is __thiscall with three stack arguments (this=ecx,
+   component, sceneInfo, arg3) and `ret 0xC`. Its first seven bytes are
+   `push -1` and `push <scope table>` - two immediates, safe to move into a
+   trampoline (same pattern as the viewport hook above). The F-243 sibling test
+   uses the component's UStaticMesh object name through GNames
+   (RVA 0x0202B954). */
+const uintptr_t kRvaStaticMeshProxyCtor = 0x00874BA0;
+const size_t    kStaticMeshProxyCtorBytes = 7;
+const uintptr_t kRvaNameTable = 0x0202B954;
+const float     kNoDistanceCull = 3.4028234663852886e+38f;
+
+typedef void* (__fastcall *StaticMeshProxyCtorFn)(void* self, void* unused,
+                                                   void* component,
+                                                   void* sceneInfo, void* arg3);
+StaticMeshProxyCtorFn g_realStaticMeshProxyCtor = NULL;
+
+bool ReadObjectName(const void* object, char* out, size_t outSize) {
+    if (!object || !g_mainBase || !out || outSize < 2) {
+        return false;
+    }
+    const unsigned char* objectBytes = (const unsigned char*)object;
+    const unsigned nameIndex = *(const unsigned*)(objectBytes + 0x28);
+    const unsigned char* table = (const unsigned char*)(g_mainBase + kRvaNameTable);
+    const unsigned char* entries = *(const unsigned char* const*)table;
+    const unsigned count = *(const unsigned*)(table + 4);
+    if (!entries || nameIndex >= count) {
+        return false;
+    }
+    const unsigned char* entry =
+        *(const unsigned char* const*)(entries + nameIndex * 4);
+    if (!entry) {
+        return false;
+    }
+    const char* text = (const char*)(entry + 0x10);
+    size_t length = 0;
+    while (length + 1 < outSize) {
+        const char c = text[length];
+        if (c == '\0') {
+            break;
+        }
+        out[length++] = c;
+    }
+    out[length] = '\0';
+    return length > 0;
+}
+
+bool ContainsNoCase(const char* text, const char* needle) {
+    const size_t needleLength = strlen(needle);
+    for (const char* p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < needleLength && p[i]) {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) {
+                break;
+            }
+            ++i;
+        }
+        if (i == needleLength) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsFoliageMeshName(const char* name) {
+    static const char* const kKeywords[] = {
+        "foliage", "weed", "palm", "cover", "vine", "plant", "bush", "grass",
+        "ivy", "fern", "tree"
+    };
+    for (unsigned i = 0; i < sizeof(kKeywords) / sizeof(kKeywords[0]); ++i) {
+        if (ContainsNoCase(name, kKeywords[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void* __fastcall StaticMeshProxyCtorDetour(void* self, void* unused,
+                                           void* component, void* sceneInfo,
+                                           void* arg3) {
+    bool massiveParent = false;
+    if (g_settings.enabled && component) {
+        __try {
+            const unsigned char* componentBytes = (const unsigned char*)component;
+            const unsigned char* mesh =
+                *(const unsigned char* const*)(componentBytes + 0x1f4);
+            char meshName[64];
+            const bool haveName =
+                mesh && ReadObjectName(mesh, meshName, sizeof(meshName));
+            if (g_settings.foliageUncull && haveName &&
+                IsFoliageMeshName(meshName)) {
+                *(float*)(componentBytes + 0xf8) = 0.0f;
+                *(float*)(componentBytes + 0xfc) = 0.0f;
+                if (sceneInfo) {
+                    *(float*)((unsigned char*)sceneInfo + 0x88) = kNoDistanceCull;
+                }
+                static unsigned loggedFoliage = 0;
+                if (loggedFoliage < 8) {
+                    ++loggedFoliage;
+                    Log(EE_LEVEL_INFO, "display: foliage uncull: %s "
+                        "(component %08X) kept at all distances", meshName,
+                        (unsigned)(uintptr_t)component);
+                }
+            }
+            if (g_settings.massiveLodHighDetail) {
+                const float massiveDistance =
+                    *(const float*)(componentBytes + 0xf4);
+                if (massiveDistance > 0.0f) {
+                    massiveParent = true;
+                    *(float*)(componentBytes + 0xf4) = kNoDistanceCull;
+                    static unsigned loggedMassive = 0;
+                    if (loggedMassive < 16) {
+                        ++loggedMassive;
+                        Log(EE_LEVEL_INFO, "display: Massive LOD high-detail: "
+                            "%s (component %08X, stock switch %.0f) kept at "
+                            "all distances",
+                            haveName ? meshName : "(unnamed)",
+                            (unsigned)(uintptr_t)component, massiveDistance);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_realStaticMeshProxyCtor) {
+        void* proxy = g_realStaticMeshProxyCtor(self, unused, component,
+                                                sceneInfo, arg3);
+        if (massiveParent && self) {
+            __try {
+                *(float*)((unsigned char*)self + 0x54) = kNoDistanceCull;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return proxy;
+    }
+    return NULL;
+}
+
+bool InstallStaticMeshProxyHooks() {
+    const bool foliage = g_settings.enabled && g_settings.foliageUncull;
+    const bool massive = g_settings.enabled && g_settings.massiveLodHighDetail;
+    if (!foliage && !massive) {
+        Log(EE_LEVEL_INFO, "display: static-mesh proxy hooks off "
+            "(FoliageUncull=0, MassiveLodHighDetail=0) - the game's stock "
+            "foliage draw distances and Massive LOD swaps are left alone");
+        return true;
+    }
+    if (!g_mainBase) {
+        return false;
+    }
+
+    unsigned char* target = (unsigned char*)(g_mainBase + kRvaStaticMeshProxyCtor);
+    static const unsigned char expected[7] = {
+        0x6a, 0xff, 0x68, 0x76, 0x8f, 0x95, 0x01
+    };
+    for (int i = 0; i < 7; ++i) {
+        if (target[i] != expected[i]) {
+            Log(EE_LEVEL_WARN, "display: %08X does not start like the static-mesh "
+                "proxy constructor this was written against - foliage draw "
+                "distances and Massive LOD swaps are left untouched",
+                (unsigned)(uintptr_t)target);
+            return false;
+        }
+    }
+
+    void* trampoline = hook::InstallJmpHook(target,
+                                            (void*)&StaticMeshProxyCtorDetour,
+                                            kStaticMeshProxyCtorBytes);
+    if (!trampoline) {
+        Log(EE_LEVEL_WARN, "display: could not hook the static-mesh proxy "
+            "constructor - foliage draw distances and Massive LOD swaps are "
+            "left untouched");
+        return false;
+    }
+    g_realStaticMeshProxyCtor = (StaticMeshProxyCtorFn)trampoline;
+    Log(EE_LEVEL_INFO, "display: static-mesh proxy ctor at %08X hooked "
+        "(original %p); foliage uncull=%s; Massive LOD high-detail=%s",
+        (unsigned)(uintptr_t)target, trampoline,
+        foliage ? "on" : "off", massive ? "on" : "off");
     return true;
 }
 
@@ -1610,6 +2297,33 @@ void InstallBorderlessSubclass(HWND window) {
 
 void HookDevice(IDirect3DDevice9* device);
 
+/* Re-reads the real backbuffer format after CreateDevice/Reset. The 10-bit
+   dither shader blobs are only selected while this reports A2R10G10B10, so a
+   refused 10-bit request falls back cleanly to the 8-bit blobs. */
+void UpdateTenBitState(IDirect3DDevice9* device, const char* where) {
+    bool active = false;
+    D3DFORMAT format = D3DFMT_UNKNOWN;
+    IDirect3DSurface9* surface = NULL;
+    if (device &&
+        SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &surface)) &&
+        surface) {
+        D3DSURFACE_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        if (SUCCEEDED(surface->GetDesc(&desc))) {
+            format = desc.Format;
+            active = format == D3DFMT_A2R10G10B10;
+        }
+        surface->Release();
+    }
+    if (g_settings.enabled && g_settings.tenBitOutput) {
+        Log(active ? EE_LEVEL_INFO : EE_LEVEL_WARN,
+            "display: %s: backbuffer format=%u (35 = A2R10G10B10), 10-bit SDR "
+            "output %s", where, (unsigned)format,
+            active ? "active" : "unavailable (8-bit fallback)");
+    }
+    g_tenBitActive = active;
+}
+
 HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
                                              D3DDEVTYPE type, HWND window,
                                              DWORD behaviorFlags,
@@ -1639,6 +2353,31 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
 
         DescribeParameters("device creation requested", parameters);
         adjusted = ApplyDisplaySettings(self, adapter, parameters, "device creation");
+        if (g_settings.tenBitOutput) {
+            D3DDISPLAYMODE desktop;
+            ZeroMemory(&desktop, sizeof(desktop));
+            if (!parameters->Windowed) {
+                Log(EE_LEVEL_WARN, "display: TenBitOutput=1 is only wired for "
+                    "windowed/borderless mode - keeping the game's 8-bit "
+                    "backbuffer in exclusive fullscreen");
+            } else if (FAILED(self->GetAdapterDisplayMode(adapter, &desktop))) {
+                Log(EE_LEVEL_WARN, "display: TenBitOutput: could not read the "
+                    "desktop mode - keeping the game's 8-bit backbuffer");
+            } else if (FAILED(self->CheckDeviceType(
+                           adapter, type, desktop.Format,
+                           D3DFMT_A2R10G10B10, TRUE))) {
+                Log(EE_LEVEL_WARN, "display: TenBitOutput: an A2R10G10B10 "
+                    "windowed backbuffer is not supported over adapter format "
+                    "%u - keeping the game's 8-bit backbuffer",
+                    (unsigned)desktop.Format);
+            } else if (parameters->BackBufferFormat != D3DFMT_A2R10G10B10) {
+                Log(EE_LEVEL_INFO, "display: TenBitOutput: backbuffer format "
+                    "%u -> D3DFMT_A2R10G10B10 (35)",
+                    (unsigned)parameters->BackBufferFormat);
+                parameters->BackBufferFormat = D3DFMT_A2R10G10B10;
+                adjusted = true;
+            }
+        }
         if (adjusted) {
             Log(EE_LEVEL_INFO, "display: device creation adjusted");
         }
@@ -1755,6 +2494,7 @@ HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
             Log(EE_LEVEL_INFO, "display: device created, displaying %ux%u @%uHz",
                 mode.Width, mode.Height, mode.RefreshRate);
         }
+        UpdateTenBitState(*device, "device creation");
 
         HookDevice(*device);
     }
@@ -1783,6 +2523,13 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     if (g_settings.enabled && parameters) {
         DescribeParameters("reset requested", parameters);
         ApplyResetSettings(self, parameters, "the game");
+        if (g_settings.tenBitOutput && g_tenBitActive && parameters->Windowed &&
+            parameters->BackBufferFormat != D3DFMT_A2R10G10B10) {
+            Log(EE_LEVEL_INFO, "display: TenBitOutput: reset backbuffer format "
+                "%u -> D3DFMT_A2R10G10B10 (35)",
+                (unsigned)parameters->BackBufferFormat);
+            parameters->BackBufferFormat = D3DFMT_A2R10G10B10;
+        }
         DescribeParameters("reset applied", parameters);
 
         g_activeWidth = parameters->BackBufferWidth;
@@ -1808,6 +2555,7 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     const HRESULT result = g_realReset(self, parameters);
     g_insideReset = false;
     if (SUCCEEDED(result)) {
+        UpdateTenBitState(self, "reset");
         /* D3D9 shader objects survive Reset (they are not default-pool
            resources). Keep the post-shader registry, otherwise the tonemap
            constant stops being injected after an alt-tab or resolution change.
@@ -1824,6 +2572,566 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
     return result;
 }
 
+/* ---- in-game motion blur persistence -------------------------------------
+   The in-game DISPLAY OPTIONS screen changes the engine's MotionBlur switch
+   through `SCALE SET MotionBlur ...` (FSystemSettings::MotionBlur, globals +
+   0x2034474). The user MonkeyEngine.ini is ReadOnly so the game cannot save
+   that change; without persisting it the next launch seeds MotionBlur from the
+   stale ini value and the blur returns behind the menu's back. */
+const uintptr_t kRvaEngineMotionBlur = 0x2034474;
+
+bool WriteUserIniMotionBlur(bool enabled) {
+    char documents[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
+        return false;
+    }
+    char path[MAX_PATH];
+    sprintf_s(path, sizeof(path),
+              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+              documents);
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > 2 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    std::vector<char> data((size_t)size.QuadPart);
+    DWORD got = 0;
+    const bool readOk =
+        ReadFile(h, data.data(), (DWORD)data.size(), &got, NULL) != 0 &&
+        got == (DWORD)data.size();
+    CloseHandle(h);
+    if (!readOk) {
+        return false;
+    }
+    const char* desired = enabled ? "MotionBlur=True" : "MotionBlur=False";
+    const size_t desiredLen = strlen(desired);
+    std::vector<char> out;
+    out.reserve(data.size() + 16);
+    bool inSystemSettings = false;
+    bool changed = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen >= 1 && data[pos] == '[') {
+            inSystemSettings =
+                lineLen == strlen("[SystemSettings]") &&
+                memcmp(data.data() + pos, "[SystemSettings]", lineLen) == 0;
+        } else if (inSystemSettings && lineLen >= 11 &&
+                   _strnicmp(data.data() + pos, "MotionBlur=", 11) == 0) {
+            const bool same = lineLen == desiredLen &&
+                              strncmp(data.data() + pos, desired,
+                                      desiredLen) == 0;
+            if (!same) {
+                out.insert(out.end(), desired, desired + desiredLen);
+                if (eol < data.size()) {
+                    /* Keep the line ending (including the LF) so the next
+                       line does not get glued onto this one. */
+                    out.insert(out.end(), data.begin() + contentEnd,
+                               data.begin() + eol + 1);
+                }
+                changed = true;
+                pos = (eol < data.size()) ? eol + 1 : data.size();
+                continue;
+            }
+        }
+        out.insert(out.end(), data.begin() + pos,
+                   data.begin() + (eol < data.size() ? eol + 1 : data.size()));
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    if (!changed) {
+        return true;
+    }
+    const DWORD attrs = GetFileAttributesA(path);
+    const bool wasReadOnly = attrs != INVALID_FILE_ATTRIBUTES &&
+                             (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool wrote = false;
+    HANDLE w = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (w != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (SetFilePointer(w, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+            WriteFile(w, out.data(), (DWORD)out.size(), &written, NULL) &&
+            written == (DWORD)out.size() && SetEndOfFile(w)) {
+            wrote = true;
+        }
+        CloseHandle(w);
+    }
+    if (wasReadOnly) {
+        SetFileAttributesA(path, attrs);
+    }
+    if (wrote) {
+        Log(EE_LEVEL_INFO,
+            "display: in-game motion blur %s; persisted to the user "
+            "MonkeyEngine.ini",
+            enabled ? "ON (HQ replacement)" : "OFF");
+    } else {
+        Log(EE_LEVEL_WARN,
+            "display: could not persist in-game motion blur to "
+            "MonkeyEngine.ini");
+    }
+    return wrote;
+}
+
+/* ---- user MonkeyEngine.ini overrides -------------------------------------
+   Applied before the game reads its config:
+   - [Engine.Engine] bSmoothFrameRate=False / MaxSmoothedFrameRate=300: a stock
+     user config has TRUE/62 and UE3 sleeps frames toward that ceiling. The
+     patch owns the cap (framecap.ini, panel Display page), so disable the
+     engine smoothing; a fresh install seeds the user config from the game's
+     shipped MonkeyEngine.ini so the first session is already unlocked.
+   - AllowD3D10 is left to the player. When D3D10 is enabled, the D3D10 HUD
+     fix (d3d10_hud_fix.inc) keeps the HUD on an LDR overlay instead of
+     letting the HDR tonemap blow it out (GitHub issue #1). */
+bool g_engineIniOverridesApplied = false;
+
+bool UserEngineIniPath(char* path, size_t pathSize) {
+    char documents[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
+        return false;
+    }
+    sprintf_s(path, pathSize,
+              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+              documents);
+    return true;
+}
+
+bool GameEngineIniPath(char* path, size_t pathSize) {
+    char exe[MAX_PATH] = {0};
+    if (!GetModuleFileNameA(NULL, exe, MAX_PATH)) {
+        return false;
+    }
+    char* slash = strrchr(exe, '\\');
+    if (!slash) {
+        return false;
+    }
+    *slash = 0;
+    sprintf_s(path, pathSize,
+              "%s\\..\\..\\MonkeyGame\\Config\\MonkeyEngine.ini", exe);
+    return true;
+}
+
+bool EnsureParentDirectories(const char* path) {
+    char buffer[MAX_PATH];
+    if (!path || strlen(path) >= sizeof(buffer)) {
+        return false;
+    }
+    strcpy_s(buffer, sizeof(buffer), path);
+    char* slash = strrchr(buffer, '\\');
+    if (!slash) {
+        return false;
+    }
+    *slash = 0;
+    for (char* cursor = buffer; *cursor; ++cursor) {
+        if (*cursor == '\\' && cursor != buffer && cursor[-1] != ':') {
+            *cursor = 0;
+            if (!CreateDirectoryA(buffer, NULL) &&
+                GetLastError() != ERROR_ALREADY_EXISTS) {
+                *cursor = '\\';
+                return false;
+            }
+            *cursor = '\\';
+        }
+    }
+    if (!CreateDirectoryA(buffer, NULL) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+    }
+    return true;
+}
+
+bool ReadWholeFile(const char* path, std::vector<char>& data) {
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > 2 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    data.resize((size_t)size.QuadPart);
+    DWORD got = 0;
+    const bool ok = ReadFile(h, data.data(), (DWORD)data.size(), &got, NULL) != 0 &&
+                    got == (DWORD)data.size();
+    CloseHandle(h);
+    return ok;
+}
+
+bool WriteWholeFile(const char* path, const std::vector<char>& data,
+                    bool createNew) {
+    DWORD attrs = GetFileAttributesA(path);
+    const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
+    if (createNew && existed) {
+        return false;
+    }
+    const bool wasReadOnly =
+        existed && (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool wrote = false;
+    HANDLE w = CreateFileA(path, GENERIC_WRITE, 0, NULL,
+                           existed ? OPEN_EXISTING : CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (w != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (SetFilePointer(w, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+            WriteFile(w, data.data(), (DWORD)data.size(), &written, NULL) &&
+            written == (DWORD)data.size() && SetEndOfFile(w)) {
+            wrote = true;
+        }
+        CloseHandle(w);
+    }
+    if (existed && wasReadOnly) {
+        SetFileAttributesA(path, attrs);
+    }
+    if (!wrote && !existed) {
+        DeleteFileA(path);
+    }
+    return wrote;
+}
+
+bool IsEngineSmoothingDisabled(const std::vector<char>& data) {
+    const char* section = "[Engine.Engine]";
+    const char* key = "bSmoothFrameRate";
+    const size_t sectionLen = strlen(section);
+    const size_t keyLen = strlen(key);
+    bool inEngine = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen && data[pos] == '[') {
+            inEngine = lineLen == sectionLen &&
+                       _strnicmp(data.data() + pos, section, sectionLen) == 0;
+        } else if (inEngine && lineLen > keyLen &&
+                   _strnicmp(data.data() + pos, key, keyLen) == 0 &&
+                   data[pos + keyLen] == '=') {
+            size_t valueStart = pos + keyLen + 1;
+            while (valueStart < contentEnd &&
+                   (data[valueStart] == ' ' || data[valueStart] == '\t')) {
+                ++valueStart;
+            }
+            size_t valueEnd = contentEnd;
+            while (valueEnd > valueStart &&
+                   (data[valueEnd - 1] == ' ' || data[valueEnd - 1] == '\t')) {
+                --valueEnd;
+            }
+            const std::string value(data.data() + valueStart,
+                                    valueEnd - valueStart);
+            if (_stricmp(value.c_str(), "false") == 0 ||
+                value == "0") {
+                return true;
+            }
+            return false;
+        }
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    return false;
+}
+
+bool DisableEngineSmoothingInText(std::vector<char>& data) {
+    const char* section = "[Engine.Engine]";
+    const char* smoothKey = "bSmoothFrameRate";
+    const char* maxKey = "MaxSmoothedFrameRate";
+    const char* desiredSmooth = "bSmoothFrameRate=False";
+    const char* desiredMax = "MaxSmoothedFrameRate=300";
+    const size_t sectionLen = strlen(section);
+    const size_t smoothKeyLen = strlen(smoothKey);
+    const size_t maxKeyLen = strlen(maxKey);
+
+    const char* newline = "\r\n";
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (data[i] == '\n' && (i == 0 || data[i - 1] != '\r')) {
+            newline = "\n";
+            break;
+        }
+    }
+    const size_t newlineLen = strlen(newline);
+
+    std::vector<char> out;
+    out.reserve(data.size() + 96);
+    bool inEngine = false;
+    bool engineSeen = false;
+    bool sawSmooth = false;
+    bool sawMax = false;
+    bool changed = false;
+    auto appendMissing = [&]() {
+        if (!inEngine) {
+            return;
+        }
+        if (!sawSmooth) {
+            if (!out.empty() && out.back() != '\n') {
+                out.push_back('\n');
+            }
+            out.insert(out.end(), desiredSmooth,
+                       desiredSmooth + strlen(desiredSmooth));
+            out.insert(out.end(), newline, newline + newlineLen);
+            sawSmooth = true;
+            changed = true;
+        }
+        if (!sawMax) {
+            if (!out.empty() && out.back() != '\n') {
+                out.push_back('\n');
+            }
+            out.insert(out.end(), desiredMax, desiredMax + strlen(desiredMax));
+            out.insert(out.end(), newline, newline + newlineLen);
+            sawMax = true;
+            changed = true;
+        }
+    };
+
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        const bool isSection = lineLen && data[pos] == '[';
+        if (isSection) {
+            if (inEngine) {
+                appendMissing();
+            }
+            inEngine = lineLen == sectionLen &&
+                       _strnicmp(data.data() + pos, section, sectionLen) == 0;
+            if (inEngine) {
+                engineSeen = true;
+            }
+            out.insert(out.end(), data.begin() + pos,
+                       data.begin() + (eol < data.size() ? eol + 1
+                                                         : data.size()));
+        } else if (inEngine && lineLen > smoothKeyLen &&
+                   _strnicmp(data.data() + pos, smoothKey, smoothKeyLen) == 0 &&
+                   data[pos + smoothKeyLen] == '=') {
+            out.insert(out.end(), desiredSmooth,
+                       desiredSmooth + strlen(desiredSmooth));
+            if (eol < data.size()) {
+                out.insert(out.end(), data.begin() + contentEnd,
+                           data.begin() + eol + 1);
+            }
+            sawSmooth = true;
+            changed = true;
+        } else if (inEngine && lineLen > maxKeyLen &&
+                   _strnicmp(data.data() + pos, maxKey, maxKeyLen) == 0 &&
+                   data[pos + maxKeyLen] == '=') {
+            out.insert(out.end(), desiredMax, desiredMax + strlen(desiredMax));
+            if (eol < data.size()) {
+                out.insert(out.end(), data.begin() + contentEnd,
+                           data.begin() + eol + 1);
+            }
+            sawMax = true;
+            changed = true;
+        } else {
+            out.insert(out.end(), data.begin() + pos,
+                       data.begin() + (eol < data.size() ? eol + 1
+                                                         : data.size()));
+        }
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    if (inEngine) {
+        appendMissing();
+    }
+    if (!engineSeen) {
+        if (!out.empty() && out.back() != '\n') {
+            out.push_back('\n');
+        }
+        const char* block = "[Engine.Engine]\r\nbSmoothFrameRate=False\r\n"
+                            "MaxSmoothedFrameRate=300\r\n";
+        out.insert(out.end(), block, block + strlen(block));
+        changed = true;
+    }
+    if (changed) {
+        data.swap(out);
+    }
+    return changed;
+}
+
+bool IsIniBoolOff(const char* data, size_t valueStart, size_t valueEnd) {
+    while (valueStart < valueEnd &&
+           (data[valueStart] == ' ' || data[valueStart] == '\t')) {
+        ++valueStart;
+    }
+    while (valueEnd > valueStart &&
+           (data[valueEnd - 1] == ' ' || data[valueEnd - 1] == '\t')) {
+        --valueEnd;
+    }
+    const size_t len = valueEnd - valueStart;
+    if (len == 5 && _strnicmp(data + valueStart, "false", 5) == 0) {
+        return true;
+    }
+    return len == 1 && data[valueStart] == '0';
+}
+
+/* True when [SystemSettings] has an AllowD3D10 line whose value would enable
+   the native D3D10 renderer (True/1 or anything other than False/0). A missing
+   key leaves the game default (False). */
+bool IsD3D10EnabledInText(const std::vector<char>& data) {
+    const char* section = "[SystemSettings]";
+    const char* key = "AllowD3D10";
+    const size_t sectionLen = strlen(section);
+    const size_t keyLen = strlen(key);
+    bool inSystemSettings = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen && data[pos] == '[') {
+            inSystemSettings =
+                lineLen == sectionLen &&
+                _strnicmp(data.data() + pos, section, sectionLen) == 0;
+        } else if (inSystemSettings && lineLen > keyLen &&
+                   _strnicmp(data.data() + pos, key, keyLen) == 0 &&
+                   data[pos + keyLen] == '=') {
+            return !IsIniBoolOff(data.data(), pos + keyLen + 1, contentEnd);
+        }
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    return false;
+}
+
+void ApplyUserEngineIniOverrides() {
+    if (g_engineIniOverridesApplied) {
+        return;
+    }
+    char path[MAX_PATH];
+    if (!UserEngineIniPath(path, sizeof(path))) {
+        Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not resolve "
+            "the user Documents folder");
+        return;
+    }
+    std::vector<char> data;
+    if (!ReadWholeFile(path, data)) {
+        char gamePath[MAX_PATH];
+        if (!GameEngineIniPath(gamePath, sizeof(gamePath)) ||
+            !ReadWholeFile(gamePath, data)) {
+            Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: not present yet "
+                "and the game config could not be read; will retry");
+            return;
+        }
+        DisableEngineSmoothingInText(data);
+        if (!EnsureParentDirectories(path) ||
+            !WriteWholeFile(path, data, true)) {
+            Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not seed "
+                "the user config");
+            return;
+        }
+        /* Freeze the seeded file like the tuned user configs: on a fresh
+           first run the engine recreates a writable user config from its
+           shipped defaults and would throw the overrides away. */
+        const DWORD seededAttrs = GetFileAttributesA(path);
+        if (seededAttrs != INVALID_FILE_ATTRIBUTES) {
+            SetFileAttributesA(path, seededAttrs | FILE_ATTRIBUTE_READONLY);
+        }
+        g_engineIniOverridesApplied = true;
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini: seeded from the "
+            "game default with bSmoothFrameRate=False, "
+            "MaxSmoothedFrameRate=300 (read-only)");
+        return;
+    }
+    if (IsEngineSmoothingDisabled(data)) {
+        g_engineIniOverridesApplied = true;
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini already has "
+            "bSmoothFrameRate=False");
+        return;
+    }
+    if (!DisableEngineSmoothingInText(data) ||
+        !WriteWholeFile(path, data, false)) {
+        Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not write "
+            "bSmoothFrameRate=False to the user config");
+        return;
+    }
+    g_engineIniOverridesApplied = true;
+    Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
+        "bSmoothFrameRate=False, MaxSmoothedFrameRate=300");
+}
+
+#include "d3d10_hud_fix.inc"
+
+void PollInGameMotionBlur() {
+    static int lastValue = -1;
+    if (!g_mainBase) {
+        return;
+    }
+    int normalized = *(const int*)(g_mainBase + kRvaEngineMotionBlur) != 0
+                         ? 1
+                         : 0;
+    if (lastValue < 0) {
+        /* First launch of this version: a stock user MonkeyEngine.ini has
+           MotionBlur=True while a fresh in-game profile has Motion Blur OFF, so
+           the menu would read OFF while the game quietly ran the blur. Once
+           synced (marker in display.ini) the in-game DISPLAY OPTIONS choice is
+           authoritative and persisted back to the user ini on every change. */
+        const bool synced =
+            !g_iniPath.empty() &&
+            GetPrivateProfileIntA("Display", "MotionBlurSynced", 0,
+                                  g_iniPath.c_str()) != 0;
+        if (!synced) {
+            bool liveForced = false;
+            if (normalized != 0) {
+                *(int*)(g_mainBase + kRvaEngineMotionBlur) = 0;
+                normalized = 0;
+                liveForced = true;
+            }
+            if (WriteUserIniMotionBlur(false)) {
+                if (!g_iniPath.empty()) {
+                    WritePrivateProfileStringA("Display", "MotionBlurSynced",
+                                               "1", g_iniPath.c_str());
+                }
+                Log(EE_LEVEL_INFO,
+                    "display: first run - motion blur aligned to the in-game "
+                    "OFF default%s",
+                    liveForced ? " (live switch forced off)" : "");
+            }
+        }
+        lastValue = normalized;
+        return;
+    }
+    if (normalized != lastValue) {
+        lastValue = normalized;
+        WriteUserIniMotionBlur(normalized != 0);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* source,
                                         const RECT* destination, HWND window,
                                         const RGNDATA* dirty) {
@@ -1832,6 +3140,11 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
             "never recorded. Returning D3DERR_INVALIDCALL.");
         return D3DERR_INVALIDCALL;
     }
+
+    if (g_settings.enabled) {
+        ApplyUserEngineIniOverrides();
+    }
+    PollInGameMotionBlur();
 
     /* Pick up Visuals-tab changes without a restart. The file is tiny and
        checked four times a second. */
@@ -1848,14 +3161,19 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
         static unsigned msaaResolveMark = 0;
         if (++msaaPresentFrames >= 600) {
             const unsigned resolves = g_msaaColorResolveCount - msaaResolveMark;
-            Log(EE_LEVEL_INFO, "display: msaa: %u colour resolves / %u frames "
-                "(%.2f/frame)", resolves, msaaPresentFrames,
-                (double)resolves / (double)msaaPresentFrames);
+            if (resolves > 0) {
+                Log(EE_LEVEL_INFO, "display: msaa: %u colour resolves / %u frames "
+                    "(%.2f/frame)", resolves, msaaPresentFrames,
+                    (double)resolves / (double)msaaPresentFrames);
+            }
             msaaResolveMark = g_msaaColorResolveCount;
             msaaPresentFrames = 0;
         }
     }
-
+    if (g_mainBase && (!g_skeletalLodBiasCaptured ||
+                       g_skeletalLodBiasApplied != g_visuals.modelLodBias)) {
+        ApplySkeletalModelLodBias(g_visuals.modelLodBias);
+    }
     /* The Hor+ value depends on the render aspect. Recompute it whenever the
        size the patch decided changes; Present is the one place that sees every
        path (startup, Reset, level load). */
@@ -2005,6 +3323,23 @@ bool ReadWholeFile(const char* path, std::vector<unsigned char>* out) {
 /* Replacement blobs are keyed by the FNV-1a hash of the original token stream
    and shipped as EnslavedEnhanced\shaderinject\<hash>.bin. Missing or malformed
    files fall back to the original shader. */
+bool ReadShaderReplacementFile(const char* path, std::vector<unsigned char>* out) {
+    if (!ReadWholeFile(path, out)) {
+        return false;
+    }
+    if (out->size() < 16 || (out->size() & 3) != 0) {
+        out->clear();
+        return false;
+    }
+    unsigned first = (unsigned)(*out)[0] | ((unsigned)(*out)[1] << 8) |
+                     ((unsigned)(*out)[2] << 16) | ((unsigned)(*out)[3] << 24);
+    if (first != 0xFFFF0300u && first != 0xFFFE0300u) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
 bool FindShaderReplacement(unsigned hash, std::vector<unsigned char>* out) {
     static char dir[MAX_PATH] = {0};
     static bool dirReady = false;
@@ -2023,22 +3358,26 @@ bool FindShaderReplacement(unsigned hash, std::vector<unsigned char>* out) {
     if (!dir[0]) {
         return false;
     }
+    /* 10-bit SDR backbuffers need the post shaders' IGN dither at 1/1023
+       instead of 1/255 (F-242). They live in shaderinject\10bit\; every other
+       shader and an 8-bit fallback still reads the normal folder. */
+    if (g_tenBitActive) {
+        char tenFile[MAX_PATH];
+        sprintf_s(tenFile, sizeof(tenFile), "%s\\10bit\\%08X.bin", dir, hash);
+        if (ReadShaderReplacementFile(tenFile, out)) {
+            static unsigned loggedTenBit = 0;
+            if (loggedTenBit < 6) {
+                ++loggedTenBit;
+                Log(EE_LEVEL_INFO, "display: using 10-bit shader blob %08X "
+                    "(%u bytes)", hash, (unsigned)out->size());
+            }
+            return true;
+        }
+        out->clear();
+    }
     char file[MAX_PATH];
     sprintf_s(file, sizeof(file), "%s\\%08X.bin", dir, hash);
-    if (!ReadWholeFile(file, out)) {
-        return false;
-    }
-    if (out->size() < 16 || (out->size() & 3) != 0) {
-        out->clear();
-        return false;
-    }
-    unsigned first = (unsigned)(*out)[0] | ((unsigned)(*out)[1] << 8) |
-                     ((unsigned)(*out)[2] << 16) | ((unsigned)(*out)[3] << 24);
-    if (first != 0xFFFF0300u && first != 0xFFFE0300u) {
-        out->clear();
-        return false;
-    }
-    return true;
+    return ReadShaderReplacementFile(file, out);
 }
 
 /* The Visuals tab in hudgui writes visual.ini; the display plugin injects
@@ -2093,52 +3432,6 @@ bool IsPostShader(IDirect3DPixelShader9* shader) {
         }
     }
     return false;
-}
-
-/* One-shot: can the GPU multisample the scene colour and depth formats? MSAA
-   injection is only viable when both accept the same sample count. */
-void ProbeMsaaSupport(IDirect3DDevice9* device) {
-    static bool done = false;
-    if (done || !device) {
-        return;
-    }
-    done = true;
-    D3DFORMAT colourFormat = D3DFMT_UNKNOWN;
-    IDirect3DBaseTexture9* base = NULL;
-    if (SUCCEEDED(device->GetTexture(0, &base)) && base) {
-        IDirect3DTexture9* tex = NULL;
-        if (SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9),
-                                           (void**)&tex)) && tex) {
-            D3DSURFACE_DESC desc = {};
-            if (SUCCEEDED(tex->GetLevelDesc(0, &desc))) {
-                colourFormat = desc.Format;
-            }
-            tex->Release();
-        }
-        base->Release();
-    }
-    IDirect3D9* d3d = NULL;
-    if (FAILED(device->GetDirect3D(&d3d)) || !d3d) {
-        return;
-    }
-    D3DDEVICE_CREATION_PARAMETERS cp = {};
-    device->GetCreationParameters(&cp);
-    const D3DFORMAT fmts[3] = { colourFormat, D3DFMT_D24S8, D3DFMT_D24X8 };
-    for (int f = 0; f < 3; ++f) {
-        if (fmts[f] == D3DFMT_UNKNOWN) {
-            continue;
-        }
-        for (unsigned samples = 2; samples <= 8; samples *= 2) {
-            DWORD quality = 0;
-            const HRESULT hr = d3d->CheckDeviceMultiSampleType(
-                cp.AdapterOrdinal, cp.DeviceType, fmts[f], TRUE,
-                (D3DMULTISAMPLE_TYPE)samples, &quality);
-            Log(EE_LEVEL_INFO,
-                "display: MSAA probe format %u x%u -> 0x%08X quality %u",
-                (unsigned)fmts[f], samples, (unsigned)hr, quality);
-        }
-    }
-    d3d->Release();
 }
 
 /* ---- offscreen multisampling (render-target substitution) -----------------
@@ -2753,29 +4046,6 @@ void MsaaDropToPassthrough(IDirect3DDevice9* device) {
     }
 }
 
-HRESULT STDMETHODCALLTYPE ClearDetour(IDirect3DDevice9* device, DWORD count,
-                                      const D3DRECT* rects, DWORD flags,
-                                      D3DCOLOR color, float z, DWORD stencil) {
-    if (!g_realClear) {
-        return D3DERR_INVALIDCALL;
-    }
-    static unsigned loggedClears = 0;
-    if ((flags & D3DCLEAR_ZBUFFER) && loggedClears < 60) {
-        ++loggedClears;
-        IDirect3DSurface9* depth = NULL;
-        device->GetDepthStencilSurface(&depth);
-        D3DSURFACE_DESC dd = {};
-        if (depth) {
-            depth->GetDesc(&dd);
-            depth->Release();
-        }
-        Log(EE_LEVEL_INFO, "display: clear flags=0x%X z=%.3f color=0x%08X "
-            "depth=%p %ux%u fmt=%u", (unsigned)flags, z, (unsigned)color,
-            (void*)depth, dd.Width, dd.Height, (unsigned)dd.Format);
-    }
-    return g_realClear(device, count, rects, flags, color, z, stencil);
-}
-
 HRESULT STDMETHODCALLTYPE SetTextureDetour(IDirect3DDevice9* device,
                                            DWORD stage,
                                            IDirect3DBaseTexture9* texture) {
@@ -3033,8 +4303,6 @@ void HookMsaaHooks(IDirect3DDevice9* device) {
           (void**)&g_realGetDepthStencil, "GetDepthStencilSurface" },
         { kVtableSetTexture, (void*)&SetTextureDetour,
           (void**)&g_realSetTexture, "SetTexture" },
-        { kVtableClear, (void*)&ClearDetour,
-          (void**)&g_realClear, "Clear" },
     };
     for (unsigned i = 0; i < sizeof(specs) / sizeof(specs[0]); ++i) {
         if (vtable[specs[i].slot] == specs[i].detour) {
@@ -3142,17 +4410,29 @@ HRESULT STDMETHODCALLTYPE SetPixelShaderDetour(IDirect3DDevice9* self,
 
     if (SUCCEEDED(result) && shader && g_realSetPixelShaderConstantF &&
         IsMotionShader(shader)) {
+        /* The engine only runs this pass while its own MotionBlur switch (the
+           in-game DISPLAY OPTIONS > MOTION BLUR setting) is on, so the
+           replacement always renders the high-quality 15-tap blur. */
         float motionParams[4] = {
-            g_visuals.motionEnabled ? g_visuals.motionStrength : 0.0f,
+            g_visuals.motionStrength,
             g_visuals.motionDepth,
             g_visuals.motionForceStatic ? 1.0f : 0.0f,
             g_visuals.motionDebug ? 1.0f : 0.0f};
         g_realSetPixelShaderConstantF(self, 200, motionParams, 1);
         float motionParams2[4] = {g_visuals.motionShutterAngle / 360.0f,
-                                  g_visuals.motionHighQuality ? 1.0f : 0.0f,
+                                  1.0f,
                                   g_visuals.motionJitter,
                                   g_visuals.motionMaxBlur};
         g_realSetPixelShaderConstantF(self, 201, motionParams2, 1);
+        static bool loggedMotion = false;
+        if (!loggedMotion) {
+            loggedMotion = true;
+            Log(EE_LEVEL_INFO,
+                "display: motion blur replacement active (15-tap HQ, "
+                "strength=%.2f, depth=%.0f, shutter=%.0f)",
+                g_visuals.motionStrength, g_visuals.motionDepth,
+                g_visuals.motionShutterAngle);
+        }
     }
 
     if (SUCCEEDED(result) && shader && IsShadowShader(shader)) {
@@ -3752,7 +5032,7 @@ const char* kDefaultIni =
     "; Master switch: 0 leaves the game's display settings untouched.\r\n"
     "Enabled=1\r\n"
     "\r\n"
-    "; 1 = pick the monitor's current 16:9/21:9 mode at startup; 0 = use Width/Height below.\r\n"
+    "; 1 = pick the monitor's current 16:9/16:10/21:9 mode at startup; 0 = use Width/Height below.\r\n"
     "AutoResolution=1\r\n"
     "\r\n"
     "; Render size in pixels; 0 = the game's choice, and ignored when AutoResolution=1.\r\n"
@@ -3775,6 +5055,25 @@ const char* kDefaultIni =
     "; The world renders to an offscreen target, so this only affects the HUD path;\r\n"
     "; the Visuals tab's MSAA value is the one that anti-aliases the scene.\r\n"
     "MSAA=0\r\n"
+    "\r\n"
+    "; 1 = update the water reflection every frame; 0 = the game's stock 40 Hz capture cadence.\r\n"
+    "WaterReflectionUnlock=1\r\n"
+    "\r\n"
+    "; Square water reflection target resolution: 256 = stock, 512, 1024 or 2048.\r\n"
+    "WaterReflectionResolution=1024\r\n"
+    "\r\n"
+    "; 1 = 10-bit SDR backbuffer (A2R10G10B10) in windowed/borderless mode (default); 0 = stock 8-bit.\r\n"
+    "TenBitOutput=1\r\n"
+    "\r\n"
+    "; 1 = keep foliage-family meshes visible at all distances (default); 0 = stock per-mesh draw distances.\r\n"
+    "FoliageUncull=1\r\n"
+    "\r\n"
+    "; 1 = keep Massive LOD buildings in their high-detail form at all distances (default); 0 = stock distance swaps.\r\n"
+    "MassiveLodHighDetail=1\r\n"
+    "\r\n"
+    "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
+    "D3D10HudFix=1\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -3890,6 +5189,32 @@ void LoadSettings(const std::string& path) {
         g_settings.msaa = 0;
     }
 
+    g_settings.waterReflectionUnlock =
+        GetPrivateProfileIntA("Display", "WaterReflectionUnlock", 1, ini) != 0;
+    g_settings.waterReflectionResolution = (unsigned)GetPrivateProfileIntA(
+        "Display", "WaterReflectionResolution", 1024, ini);
+    if (g_settings.waterReflectionResolution != 256 &&
+        g_settings.waterReflectionResolution != 512 &&
+        g_settings.waterReflectionResolution != 1024 &&
+        g_settings.waterReflectionResolution != 2048) {
+        Log(EE_LEVEL_WARN, "display: WaterReflectionResolution=%u is not 256, "
+            "512, 1024 or 2048 - using 1024",
+            g_settings.waterReflectionResolution);
+        g_settings.waterReflectionResolution = 1024;
+    }
+
+    g_settings.tenBitOutput =
+        GetPrivateProfileIntA("Display", "TenBitOutput", 1, ini) != 0;
+
+    g_settings.foliageUncull =
+        GetPrivateProfileIntA("Display", "FoliageUncull", 1, ini) != 0;
+
+    g_settings.massiveLodHighDetail =
+        GetPrivateProfileIntA("Display", "MassiveLodHighDetail", 1, ini) != 0;
+
+    g_settings.d3d10HudFix =
+        GetPrivateProfileIntA("Display", "D3D10HudFix", 1, ini) != 0;
+
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
             "ignoring the one that was given");
@@ -3941,6 +5266,31 @@ void LogSettings() {
         Log(EE_LEVEL_INFO, "display: multisample: leave the game's own value alone");
     }
 
+    Log(EE_LEVEL_INFO, "display: water reflection cadence: %s",
+        g_settings.waterReflectionUnlock
+            ? "every frame (WaterReflectionUnlock=1)"
+            : "the game's stock 40 Hz capture cadence (WaterReflectionUnlock=0)");
+    Log(EE_LEVEL_INFO, "display: water reflection target: %ux%u%s",
+        g_settings.waterReflectionResolution,
+        g_settings.waterReflectionResolution,
+        g_settings.waterReflectionResolution == 256 ? " (stock)" : "");
+    Log(EE_LEVEL_INFO, "display: 10-bit SDR output: %s",
+        g_settings.tenBitOutput ? "enabled (TenBitOutput=1)"
+                                : "disabled (TenBitOutput=0)");
+    Log(EE_LEVEL_INFO, "display: foliage distance culling: %s",
+        g_settings.foliageUncull
+            ? "off - foliage stays visible at any distance (FoliageUncull=1)"
+            : "stock per-mesh draw distances (FoliageUncull=0)");
+    Log(EE_LEVEL_INFO, "display: Massive LOD buildings: %s",
+        g_settings.massiveLodHighDetail
+            ? "always high-detail at any distance (MassiveLodHighDetail=1)"
+            : "stock distance swaps between placeholder and high-detail pieces "
+              "(MassiveLodHighDetail=0)");
+    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: %s",
+        g_settings.d3d10HudFix
+            ? "enabled (LDR overlay keeps the HUD out of the HDR tonemap; D3D10HudFix=1)"
+            : "disabled (stock D3D10 HUD path; D3D10HudFix=0)");
+
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");
     }
@@ -3976,6 +5326,12 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
     LogSettings();
+    if (g_settings.enabled) {
+        ApplyUserEngineIniOverrides();
+        if (g_settings.d3d10HudFix && WantsD3D10Renderer()) {
+            InstallD3D10HudFix();
+        }
+    }
 
     g_visualsIniPath =
         directory.empty() ? std::string() : directory + "\\visuals.ini";
@@ -4002,8 +5358,6 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "BloomStrength", "1.0",
                                    g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionBlurQuality", "1",
-                                   g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurDepth", "60",
@@ -4014,11 +5368,15 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionShutterAngle", "180",
                                    g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionHighQuality", "1",
-                                   g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "MipBias", "0.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ModelLodBias", "0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "Sharpen", "0.0",
                                    g_visualsIniPath.c_str());
     }
     ReadVisualsIni();
@@ -4068,6 +5426,21 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
        on the first Present and whenever the size changes. */
     InstallFovHook(mainModule);
     UpdateFovState();
+
+    /* Hooked before any world or capture component exists. The detour raises
+       the component's FrameRate whenever the engine builds its reflection
+       probe (level load / capture refresh). */
+    InstallWaterReflectionHook(mainModule);
+
+    /* The static-mesh proxy constructor runs when a component's render state
+       is created; adjusting the foliage and Massive-LOD distances before it
+       copies them keeps every visibility entry in the wanted state from the
+       first level onward. */
+    InstallStaticMeshProxyHooks();
+
+    /* Model LOD bias: static-mesh draw hook for live LOD distance scaling;
+       the skeletal half of the slider writes FSystemSettings live. */
+    InstallModelLodBiasHook();
 
     /* Both resize entries are patched here, at plugin start, while the process
        still has one thread and no device: nothing can be inside them yet. */

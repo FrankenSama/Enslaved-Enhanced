@@ -94,7 +94,7 @@ const char kDefaultIni[] =
     "; Add module/section dumps and the pattern-scanner self-test to the log; 0 keeps the log small.\r\n"
     "Diagnostics=0\r\n"
     "\r\n"
-    "; Unlock the retail debug menu (Backspace+Escape, Back+Start, Select+Start); 0 keeps it locked.\r\n"
+    "; Unlock the retail debug menu (Backspace+Escape, Back+Start, Select+Start) and console (~); 0 keeps them locked.\r\n"
     "DebugMenu=0\r\n"
     "\r\n"
     "; 1 = 16:9 frontend capture; 0 keeps the retail stretched look (hudscale owns the tuned capture here).\r\n"
@@ -308,14 +308,16 @@ void ApplySubtitleFont(const std::string& dataDir) {
    automatic resolution
 
    AutoResolution=1 in display.ini means "use the monitor's current mode at
-   startup". The desktop mode tells us the family (16:9 or 21:9); the nearest
-   preset by height is written back to display.ini before display.asi reads it.
-   The same family mapping sets the measured command-icon scale in hudscale.ini.
+   startup". The desktop mode tells us the family (16:9, 16:10 or 21:9); the
+   nearest preset by height is written back to display.ini before display.asi
+   reads it. The same family mapping sets the measured command-icon scale in
+   hudscale.ini (300% for 16:9 and 16:10, 138% for 16:10 800p; 21:9 uses the
+   measured table).
    --------------------------------------------------------------------------- */
 struct AutoResolution {
     unsigned width;
     unsigned height;
-    bool wide;
+    const char* family;
 };
 
 bool PickAutoResolution(unsigned desktopWidth, unsigned desktopHeight,
@@ -323,14 +325,25 @@ bool PickAutoResolution(unsigned desktopWidth, unsigned desktopHeight,
     static const unsigned k169[][2] = {
         { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 }
     };
+    static const unsigned k1610[][2] = {
+        { 1280, 800 }, { 1920, 1200 }, { 2560, 1600 }, { 3840, 2400 }
+    };
     static const unsigned k219[][2] = {
         { 1680, 720 }, { 2560, 1080 }, { 3440, 1440 }, { 3840, 1600 }
     };
     if (!out || desktopWidth == 0 || desktopHeight == 0) {
         return false;
     }
-    const bool wide = (double)desktopWidth / (double)desktopHeight >= 2.1;
-    const unsigned (*table)[2] = wide ? k219 : k169;
+    const double aspect = (double)desktopWidth / (double)desktopHeight;
+    const unsigned (*table)[2] = k169;
+    const char* family = "16:9";
+    if (aspect >= 2.1) {
+        table = k219;
+        family = "21:9";
+    } else if (aspect >= 1.5 && aspect < 1.7) {
+        table = k1610;
+        family = "16:10";
+    }
     int best = 0;
     unsigned bestHeightDiff = 0xFFFFFFFFu;
     unsigned bestWidthDiff = 0xFFFFFFFFu;
@@ -350,7 +363,7 @@ bool PickAutoResolution(unsigned desktopWidth, unsigned desktopHeight,
     }
     out->width = table[best][0];
     out->height = table[best][1];
-    out->wide = wide;
+    out->family = family;
     return true;
 }
 
@@ -405,7 +418,7 @@ void ApplyAutoResolution(const std::string& dataDir) {
     }
     EE_LOG_INFO("display: auto resolution: desktop %ux%u -> %ux%u (%s)",
                 mode.dmPelsWidth, mode.dmPelsHeight, chosen.width,
-                chosen.height, chosen.wide ? "21:9" : "16:9");
+                chosen.height, chosen.family);
 }
 
 void ApplyAutoIconScale(const std::string& dataDir) {
@@ -429,7 +442,9 @@ void ApplyAutoIconScale(const std::string& dataDir) {
     }
 
     unsigned scale = 300;
-    if (width == 1680 && height == 720) {
+    if (width == 1280 && height == 800) {
+        scale = 138;   /* Steam Deck 16:10 800p */
+    } else if (width == 1680 && height == 720) {
         scale = 136;
     } else if (width == 2560 && height == 1080) {
         scale = 215;
@@ -748,13 +763,27 @@ bool ApplyDebugMenuPatch(uintptr_t base) {
 
     unsigned char* first = (unsigned char*)(base + 0x00A71423u);
     unsigned char* second = (unsigned char*)(base + 0x00A71430u);
+    /* UGameViewportClient::IsNTGoldMaster() (the console gate in
+       UGameViewportClient::Init) is a separate native thunk at RVA 0x003F02F0
+       whose call to the shared `return true` helper (RVA 0x00A663C0) is at
+       RVA 0x003F0314: E8 A7 60 67 00 (`call 0x00A663C0`). The two gold-master
+       build-flag writes above only belong to NTWorldInfo::IsNTGoldMaster(),
+       which is why DebugMenu=1 opens the debug UI but the ViewportConsole is
+       still never created. Replace only this call with `xor eax, eax` + nops
+       so GameViewportClient::IsNTGoldMaster returns false while the shared
+       helper (also called from four unrelated sites) is left untouched. */
+    unsigned char* consoleCall = (unsigned char*)(base + 0x003F0314u);
     __try {
         /* `mov dword ptr [eax], 1` and `mov dword ptr [ecx], 1`; only the
            second byte of each immediate becomes 0. */
         if (first[0] != 0xC7 || first[1] != 0x00 || first[2] != 0x01 ||
-            second[0] != 0xC7 || second[1] != 0x01 || second[2] != 0x01) {
-            EE_LOG_WARN("debug menu: unexpected code at %08X/%08X - not patching",
-                        (unsigned)(uintptr_t)first, (unsigned)(uintptr_t)second);
+            second[0] != 0xC7 || second[1] != 0x01 || second[2] != 0x01 ||
+            consoleCall[0] != 0xE8 || consoleCall[1] != 0xA7 ||
+            consoleCall[2] != 0x60 || consoleCall[3] != 0x67 ||
+            consoleCall[4] != 0x00) {
+            EE_LOG_WARN("debug menu: unexpected code at %08X/%08X/%08X - not patching",
+                        (unsigned)(uintptr_t)first, (unsigned)(uintptr_t)second,
+                        (unsigned)(uintptr_t)consoleCall);
             return false;
         }
 
@@ -774,8 +803,29 @@ bool ApplyDebugMenuPatch(uintptr_t base) {
         VirtualProtect((void*)page, info.dwPageSize, oldProtect, &oldProtect);
         FlushInstructionCache(GetCurrentProcess(), (void*)page, info.dwPageSize);
 
+        const uintptr_t callPage =
+            (uintptr_t)consoleCall & ~((uintptr_t)info.dwPageSize - 1);
+        DWORD oldCallProtect = 0;
+        if (!VirtualProtect((void*)callPage, info.dwPageSize,
+                            PAGE_EXECUTE_READWRITE, &oldCallProtect)) {
+            EE_LOG_WARN("debug menu: VirtualProtect (console gate) failed (error %lu)",
+                        (unsigned long)GetLastError());
+            return false;
+        }
+        /* xor eax, eax; nop; nop; nop -> the thunk's result is 0 (false). */
+        consoleCall[0] = 0x31;
+        consoleCall[1] = 0xC0;
+        consoleCall[2] = 0x90;
+        consoleCall[3] = 0x90;
+        consoleCall[4] = 0x90;
+        VirtualProtect((void*)callPage, info.dwPageSize, oldCallProtect,
+                       &oldCallProtect);
+        FlushInstructionCache(GetCurrentProcess(), (void*)callPage,
+                              info.dwPageSize);
+
         EE_LOG_INFO("debug menu: retail gold-master flags forced off "
-                    "(PC build %08X); Backspace+Escape / Back+Start now opens it",
+                    "(PC build %08X); Backspace+Escape / Back+Start opens the "
+                    "debug menu, ~ opens the console",
                     (unsigned)nt->OptionalHeader.SizeOfImage);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
