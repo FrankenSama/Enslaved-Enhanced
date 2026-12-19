@@ -5694,7 +5694,21 @@ bool ScaleFrontendOverlay(unsigned node, unsigned item, unsigned arg1) {
             }
             if (!lit) {
                 /* 0.7 node labels and 1.3 category headers: left-aligned at a
-                   layout position that already scales with the canvas. */
+                   layout position that already scales with the canvas.
+                   The selected category label in the middle of the Level Up
+                   wheel (SHIELD, ATTACK, ...) is also raw 1.3, but the scene
+                   centred its box on the screen centre using the unscaled
+                   advance width. Scaling the glyphs from the top-left corner
+                   leaves that left edge fixed, so the label drifts right (and
+                   down) with k. Re-anchor centred labels to the screen centre
+                   with the same k-scaled offset and half-height lift used for
+                   centred frontend lines. */
+                const float w = *(const float*)(uintptr_t)(node + 0x18);
+                if (w > 1.0f &&
+                    fabsf((oldX + 0.5f * w) - centre) < 2.0f) {
+                    *x = centre + k * (oldX - centre);
+                    *y = oldY - (k - 1.0f) * itemH * 0.5f;
+                }
                 *(float*)(uintptr_t)(item + 0x10) *= k;
                 *(float*)(uintptr_t)(item + 0x14) *= k;
                 return false;
