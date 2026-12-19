@@ -55,6 +55,8 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <d3d9.h>
+#include <d3d10.h>
+#include <dxgi.h>
 
 #include <math.h>
 #include <stdarg.h>
@@ -156,6 +158,7 @@ struct Settings {
     bool     tenBitOutput;           /* request a 10-bit SDR backbuffer (A2R10G10B10) */
     bool     foliageUncull;          /* keep foliage-family static meshes at all distances */
     bool     massiveLodHighDetail;   /* keep Massive-LOD buildings in high detail at all distances */
+    bool     d3d10HudFix;            /* redirect the D3D10 HDR canvas pass to an LDR overlay */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
@@ -166,7 +169,7 @@ struct Settings {
    MassiveLodHighDetail=0 turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
                         1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true, true,
-                        true };
+                        true, true };
 bool g_tenBitActive = false; /* true only when the live backbuffer really is 10-bit */
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
@@ -2586,11 +2589,9 @@ bool WriteUserIniMotionBlur(bool enabled) {
      patch owns the cap (framecap.ini, panel Display page), so disable the
      engine smoothing; a fresh install seeds the user config from the game's
      shipped MonkeyEngine.ini so the first session is already unlocked.
-   - [SystemSettings] AllowD3D10=False: the game's native D3D10 renderer draws
-     the HUD into the HDR target before tonemap (F-179..F-182), which blows out
-     every HUD bar/menu, and the patch's D3D9 hooks do not work on that path.
-     This DX9 edition therefore keeps the game on native D3D9. If the user
-     config has not been created yet, the seeded config gets the same value. */
+   - AllowD3D10 is left to the player. When D3D10 is enabled, the D3D10 HUD
+     fix (d3d10_hud_fix.inc) keeps the HUD on an LDR overlay instead of
+     letting the HDR tonemap blow it out (GitHub issue #1). */
 bool g_engineIniOverridesApplied = false;
 
 bool UserEngineIniPath(char* path, size_t pathSize) {
@@ -2920,55 +2921,6 @@ bool IsD3D10EnabledInText(const std::vector<char>& data) {
     return false;
 }
 
-bool DisableD3D10InText(std::vector<char>& data) {
-    const char* section = "[SystemSettings]";
-    const char* key = "AllowD3D10";
-    const char* desired = "AllowD3D10=False";
-    const size_t sectionLen = strlen(section);
-    const size_t keyLen = strlen(key);
-    const size_t desiredLen = strlen(desired);
-    std::vector<char> out;
-    out.reserve(data.size() + 32);
-    bool inSystemSettings = false;
-    bool changed = false;
-    size_t pos = 0;
-    while (pos < data.size()) {
-        size_t eol = pos;
-        while (eol < data.size() && data[eol] != '\n') {
-            ++eol;
-        }
-        size_t contentEnd = eol;
-        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
-            --contentEnd;
-        }
-        const size_t lineLen = contentEnd - pos;
-        if (lineLen && data[pos] == '[') {
-            inSystemSettings =
-                lineLen == sectionLen &&
-                _strnicmp(data.data() + pos, section, sectionLen) == 0;
-        } else if (inSystemSettings && lineLen > keyLen &&
-                   _strnicmp(data.data() + pos, key, keyLen) == 0 &&
-                   data[pos + keyLen] == '=' &&
-                   !IsIniBoolOff(data.data(), pos + keyLen + 1, contentEnd)) {
-            out.insert(out.end(), desired, desired + desiredLen);
-            if (eol < data.size()) {
-                out.insert(out.end(), data.begin() + contentEnd,
-                           data.begin() + eol + 1);
-            }
-            changed = true;
-            pos = (eol < data.size()) ? eol + 1 : data.size();
-            continue;
-        }
-        out.insert(out.end(), data.begin() + pos,
-                   data.begin() + (eol < data.size() ? eol + 1 : data.size()));
-        pos = (eol < data.size()) ? eol + 1 : data.size();
-    }
-    if (changed) {
-        data.swap(out);
-    }
-    return changed;
-}
-
 void ApplyUserEngineIniOverrides() {
     if (g_engineIniOverridesApplied) {
         return;
@@ -2989,7 +2941,6 @@ void ApplyUserEngineIniOverrides() {
             return;
         }
         DisableEngineSmoothingInText(data);
-        DisableD3D10InText(data);
         if (!EnsureParentDirectories(path) ||
             !WriteWholeFile(path, data, true)) {
             Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not seed "
@@ -3006,43 +2957,27 @@ void ApplyUserEngineIniOverrides() {
         g_engineIniOverridesApplied = true;
         Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini: seeded from the "
             "game default with bSmoothFrameRate=False, "
-            "MaxSmoothedFrameRate=300, AllowD3D10=False (read-only)");
+            "MaxSmoothedFrameRate=300 (read-only)");
         return;
     }
-    const bool needSmoothing = !IsEngineSmoothingDisabled(data);
-    const bool needD3D10 = IsD3D10EnabledInText(data);
-    if (!needSmoothing && !needD3D10) {
+    if (IsEngineSmoothingDisabled(data)) {
         g_engineIniOverridesApplied = true;
         Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini already has "
-            "bSmoothFrameRate=False and AllowD3D10=False");
+            "bSmoothFrameRate=False");
         return;
     }
-    bool changed = false;
-    if (needSmoothing) {
-        changed |= DisableEngineSmoothingInText(data);
-    }
-    if (needD3D10) {
-        changed |= DisableD3D10InText(data);
-    }
-    if (!changed || !WriteWholeFile(path, data, false)) {
-        Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not apply "
-            "the startup overrides");
+    if (!DisableEngineSmoothingInText(data) ||
+        !WriteWholeFile(path, data, false)) {
+        Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not write "
+            "bSmoothFrameRate=False to the user config");
         return;
     }
     g_engineIniOverridesApplied = true;
-    if (needSmoothing && needD3D10) {
-        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
-            "bSmoothFrameRate=False, MaxSmoothedFrameRate=300 and "
-            "AllowD3D10=False (D3D10 renderer disabled)");
-    } else if (needSmoothing) {
-        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
-            "bSmoothFrameRate=False, MaxSmoothedFrameRate=300");
-    } else {
-        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
-            "AllowD3D10=False (D3D10 renderer disabled; the DX9 renderer is "
-            "used to avoid the overbright HUD path)");
-    }
+    Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
+        "bSmoothFrameRate=False, MaxSmoothedFrameRate=300");
 }
+
+#include "d3d10_hud_fix.inc"
 
 void PollInGameMotionBlur() {
     static int lastValue = -1;
@@ -4117,6 +4052,9 @@ const char* kDefaultIni =
     "; 1 = keep Massive LOD buildings in their high-detail form at all distances (default); 0 = stock distance swaps.\r\n"
     "MassiveLodHighDetail=1\r\n"
     "\r\n"
+    "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
+    "D3D10HudFix=1\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -4247,6 +4185,9 @@ void LoadSettings(const std::string& path) {
     g_settings.massiveLodHighDetail =
         GetPrivateProfileIntA("Display", "MassiveLodHighDetail", 1, ini) != 0;
 
+    g_settings.d3d10HudFix =
+        GetPrivateProfileIntA("Display", "D3D10HudFix", 1, ini) != 0;
+
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
             "ignoring the one that was given");
@@ -4311,6 +4252,10 @@ void LogSettings() {
             ? "always high-detail at any distance (MassiveLodHighDetail=1)"
             : "stock distance swaps between placeholder and high-detail pieces "
               "(MassiveLodHighDetail=0)");
+    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: %s",
+        g_settings.d3d10HudFix
+            ? "enabled (LDR overlay keeps the HUD out of the HDR tonemap; D3D10HudFix=1)"
+            : "disabled (stock D3D10 HUD path; D3D10HudFix=0)");
 
     if (!g_settings.enabled) {
         Log(EE_LEVEL_INFO, "display: disabled in display.ini; nothing will be changed");
@@ -4349,6 +4294,9 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     LogSettings();
     if (g_settings.enabled) {
         ApplyUserEngineIniOverrides();
+        if (g_settings.d3d10HudFix && WantsD3D10Renderer()) {
+            InstallD3D10HudFix();
+        }
     }
 
     g_visualsIniPath =

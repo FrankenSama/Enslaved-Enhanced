@@ -69,9 +69,12 @@ relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** butt
 
 - The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display page or
   `display.ini` instead.
-- The patched DX9 edition keeps the game on its native Direct3D 9 renderer: it forces
-  `AllowD3D10=False` in your user `MonkeyEngine.ini` because the game's D3D10 renderer blows out
-  the HUD to white (GitHub issue #1). Do not force D3D10 with `-d3d10`.
+- The native Direct3D 10 renderer (`AllowD3D10=True` in your user `MonkeyEngine.ini`, or
+  `-d3d10`) is allowed and its overbright HUD is fixed by default (GitHub issue #1): the patch
+  composites the HUD/canvas pass in LDR so health/shield bars and menus keep their normal colours.
+  Set `[Display] D3D10HudFix=0` in `display.ini` for the stock D3D10 HUD path. D3D9 runs never
+  load D3D10/DXGI or install the D3D10 hooks. The D3D9-only display, panel and frame-cap features
+  still apply only to the D3D9 renderer.
 - A live resolution change is not supported. Save the setting and restart: this engine build
   crashes inside its own live-resize path with a world loaded.
 - At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay

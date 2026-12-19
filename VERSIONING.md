@@ -37,7 +37,8 @@ loader/plugin API, the ini keys, and the supported game build.
   32-tap PCF shadows, reshaded lighting, SSAA, LOD bias), 16:10/Steam Deck support, redesigned
   F10 panel, front-edge frame limiter and frametime fixes, native DISPLAY OPTIONS motion-blur
   control, Level Up scaling fixes.
-- **0.5.0** - native D3D10 renderer forced off to fix the overbright HUD (GitHub issue #1),
-  every-frame 1024x1024 water reflections, 10-bit SDR output, foliage uncull and Massive-LOD
-  high-detail buildings, Model LOD bias slider, and evaluated LOD/streaming/foliage leads
-  closed with no config changes. MSAA (issue #3) is deferred to the Vulkan/DXVK edition.
+- **0.5.0** - native D3D10 HUD fixed on the game's D3D10 renderer (GitHub issue #1: LDR canvas
+  overlay `D3D10HudFix`, `AllowD3D10` left to the player), every-frame 1024x1024 water
+  reflections, 10-bit SDR output, foliage uncull and Massive-LOD high-detail buildings, Model LOD
+  bias slider, and evaluated LOD/streaming/foliage leads closed with no config changes. MSAA
+  (issue #3) is deferred to the Vulkan/DXVK edition.

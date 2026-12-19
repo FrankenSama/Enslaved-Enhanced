@@ -21,9 +21,11 @@ is that notice, and it ships with this repository and with any build that links
 the panel.
 
 **Release 0.5.0** bundles only Dear ImGui (in `hudgui.asi`), plus this patch's own precompiled
-`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` (original work compiled
-from the patch's shader sources; no third-party code). The player release carries this notice as
-`THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game files are bundled.
+`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` and the two small
+precompiled SM4 overlay shaders embedded in `display.asi` for the D3D10 HUD fix (original work
+compiled offline from the patch's own HLSL sources; no third-party code). The player release
+carries this notice as `THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game
+files are bundled.
 
 ## Not bundled
 

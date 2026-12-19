@@ -51,13 +51,17 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Fixed
 
-- **Overbright HUD with `AllowD3D10=True` fixed (GitHub issue #1).** The game's native D3D10
-  renderer draws the HUD into the HDR target before tonemap, clipping health/shield bars and
-  menus to white, and the patch's D3D9 hooks do not run on that path anyway. `display.asi` now
-  forces `AllowD3D10=False` in `[SystemSettings]` of the user `MonkeyEngine.ini` before the
-  engine reads it (preserving line endings and the ReadOnly attribute, and leaving the file
-  byte-identical when it is already `False`), including when seeding a fresh config, so the
-  DX9 edition always starts on the native D3D9 renderer (F-251).
+- **Overbright HUD with `AllowD3D10=True` fixed on the native D3D10 renderer (GitHub issue #1,
+  F-251).** The engine's D3D10 renderer draws the HUD/canvas pass into the FP16 HDR scene target
+  (no depth bound) before the HDR-to-LDR copy, so tonemap clips health/shield bars and menus to
+  white. `display.asi` now hooks the D3D10 device (only when D3D10 is selected via
+  `AllowD3D10=True` or `-d3d10`), redirects that HDR no-depth canvas pass to an LDR
+  `R8G8B8A8_UNORM` overlay target with coverage-correct blend states, and composites the overlay
+  over the final backbuffer at swap-chain `Present` with a precompiled SM4 full-screen shader,
+  saving and restoring the engine's D3D10 state. HUD bars, pause and Options menus keep their
+  normal D3D9 colours. `AllowD3D10` is left to the player (no longer forced to `False`); the
+  D3D9 path never loads D3D10/DXGI or installs these hooks. Default-on ini off-switch:
+  `[Display] D3D10HudFix=0` in `display.ini` restores the stock D3D10 HUD path.
 - **Foliage distance pop fixed (F-243).** Foliage-family `StaticMeshComponent` meshes
   (`s_gen_foliage*`, `s_largeFoliageCover`, `ch11_thickVines*`, tree/vine sheets, ...) no longer
   disappear with distance. `display.asi` hooks the static-mesh scene-proxy constructor before the
