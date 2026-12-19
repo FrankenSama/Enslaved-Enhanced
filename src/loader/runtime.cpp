@@ -305,6 +305,196 @@ void ApplySubtitleFont(const std::string& dataDir) {
 }
 
 /* ---------------------------------------------------------------------------
+   native D3D10 renderer by default (DXVK edition)
+
+   The DXVK edition runs the game's native D3D10 renderer through DXVK 3.2.
+   The engine picks that renderer from [SystemSettings] AllowD3D10 in the
+   user MonkeyEngine.ini, which a stock or D3D9 config leaves False. Rewrite
+   the saved value to True here, before the engine reads the config, so every
+   launch (Steam included, with no launch options) starts on D3D10. The file
+   is read-only on purpose; the attribute is preserved across the rewrite.
+   --------------------------------------------------------------------------- */
+bool FindUserMonkeyEngineIni(std::string* out) {
+    char documents[MAX_PATH * 2] = { 0 };
+    bool haveDocuments = false;
+    HMODULE shell = GetModuleHandleA("shell32.dll");
+    if (!shell) {
+        shell = LoadLibraryA("shell32.dll");
+    }
+    if (shell) {
+        typedef HRESULT (WINAPI *GetFolderPathAFn)(HWND, int, HANDLE, DWORD,
+                                                   char*);
+        GetFolderPathAFn getFolderPath = (GetFolderPathAFn)GetProcAddress(
+            shell, "SHGetFolderPathA");
+        if (getFolderPath &&
+            getFolderPath(NULL, 0x0005 /* CSIDL_PERSONAL */, NULL, 0,
+                          documents) == S_OK &&
+            documents[0]) {
+            haveDocuments = true;
+        }
+    }
+    if (!haveDocuments) {
+        const DWORD profileLength = GetEnvironmentVariableA(
+            "USERPROFILE", documents, (DWORD)sizeof(documents));
+        if (profileLength != 0 && profileLength < sizeof(documents)) {
+            const std::string joined = std::string(documents) + "\\Documents";
+            if (joined.size() < sizeof(documents)) {
+                memcpy(documents, joined.c_str(), joined.size() + 1);
+                haveDocuments = true;
+            }
+        }
+    }
+    if (!haveDocuments) {
+        return false;
+    }
+    *out = std::string(documents) +
+        "\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini";
+    return true;
+}
+
+void ApplyD3D10Renderer() {
+    std::string config;
+    if (!FindUserMonkeyEngineIni(&config)) {
+        EE_LOG_WARN("d3d10: could not locate the user MonkeyEngine.ini");
+        return;
+    }
+    std::string text;
+    if (!ReadWholeFile(config, text)) {
+        EE_LOG_WARN("d3d10: could not read %s", config.c_str());
+        return;
+    }
+
+    static const char kSection[] = "[SystemSettings]";
+    static const char kKey[] = "AllowD3D10=";
+    const size_t keyLength = sizeof(kKey) - 1;
+    bool inSystemSettings = false;
+    bool found = false;
+    bool enabled = false;
+    bool changed = false;
+    size_t insertAt = std::string::npos;
+    std::string lineEnding = "\r\n";
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) {
+            eol = text.size();
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && text[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        size_t first = pos;
+        while (first < contentEnd &&
+               (text[first] == ' ' || text[first] == '\t')) {
+            ++first;
+        }
+        const size_t trimmedLength = contentEnd - first;
+        if (trimmedLength > 0 && text[first] == '[') {
+            inSystemSettings =
+                trimmedLength == sizeof(kSection) - 1 &&
+                _strnicmp(text.c_str() + first, kSection,
+                          sizeof(kSection) - 1) == 0;
+            if (inSystemSettings && insertAt == std::string::npos) {
+                insertAt = (eol < text.size()) ? eol + 1 : text.size();
+                if (eol > pos && text[eol - 1] == '\r') {
+                    lineEnding = "\r\n";
+                } else if (eol < text.size()) {
+                    lineEnding = "\n";
+                }
+            }
+        } else if (inSystemSettings && trimmedLength >= keyLength &&
+                   _strnicmp(text.c_str() + first, kKey, keyLength) == 0) {
+            found = true;
+            size_t valueStart = first + keyLength;
+            size_t valueEnd = contentEnd;
+            while (valueStart < valueEnd &&
+                   (text[valueStart] == ' ' || text[valueStart] == '\t')) {
+                ++valueStart;
+            }
+            while (valueEnd > valueStart &&
+                   (text[valueEnd - 1] == ' ' || text[valueEnd - 1] == '\t')) {
+                --valueEnd;
+            }
+            const size_t valueLength = valueEnd - valueStart;
+            enabled = (valueLength == 4 &&
+                       _strnicmp(text.c_str() + valueStart, "true", 4) == 0) ||
+                      (valueLength == 1 && text[valueStart] == '1');
+            if (!enabled) {
+                /* Keep any indentation and the line ending: replace only the
+                   value with True. */
+                text.replace(valueStart, valueLength, "True");
+                changed = true;
+            }
+            break;
+        }
+        if (eol == std::string::npos) {
+            break;
+        }
+        pos = eol + 1;
+    }
+
+    if (!found) {
+        if (insertAt == std::string::npos) {
+            /* No [SystemSettings] section: append one. */
+            if (!text.empty() && text.back() != '\n') {
+                text += lineEnding;
+            }
+            text += kSection;
+            text += lineEnding;
+            text += kKey;
+            text += "True";
+            text += lineEnding;
+        } else {
+            const std::string line = std::string(kKey) + "True" + lineEnding;
+            text.insert(insertAt, line);
+        }
+        changed = true;
+        enabled = true;
+    }
+
+    if (found && enabled) {
+        EE_LOG_INFO("d3d10: AllowD3D10=True already set in %s",
+                    config.c_str());
+        return;
+    }
+    if (!changed) {
+        return;
+    }
+
+    const std::string temp = config + ".ee-" +
+        std::to_string((unsigned long)GetCurrentProcessId()) + ".tmp";
+    const DWORD originalAttributes = GetFileAttributesA(config.c_str());
+    const bool wasReadOnly =
+        originalAttributes != INVALID_FILE_ATTRIBUTES &&
+        (originalAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (wasReadOnly) {
+        SetFileAttributesA(config.c_str(),
+                           originalAttributes & ~FILE_ATTRIBUTE_READONLY);
+    }
+    bool replaced = WriteWholeFile(temp, text);
+    if (replaced &&
+        !ReplaceFileA(config.c_str(), temp.c_str(), NULL,
+                      REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
+        replaced = MoveFileExA(temp.c_str(), config.c_str(),
+                               MOVEFILE_REPLACE_EXISTING |
+                               MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!replaced) {
+        DeleteFileA(temp.c_str());
+        if (wasReadOnly) {
+            SetFileAttributesA(config.c_str(), originalAttributes);
+        }
+        EE_LOG_WARN("d3d10: could not write %s", config.c_str());
+        return;
+    }
+    if (wasReadOnly) {
+        SetFileAttributesA(config.c_str(), originalAttributes);
+    }
+    EE_LOG_INFO("d3d10: AllowD3D10=True applied before the engine started "
+                "(native D3D10 renderer)");
+}
+
+/* ---------------------------------------------------------------------------
    automatic resolution
 
    AutoResolution=1 in display.ini means "use the monitor's current mode at
@@ -1294,6 +1484,11 @@ DWORD WINAPI InitThread(LPVOID parameter) {
         EE_LOG_INFO("disabled by EnslavedEnhanced.ini - the game runs untouched");
         return 0;
     }
+
+    /* DXVK edition default: select the game's native D3D10 renderer before
+       the engine reads MonkeyEngine.ini, so a normal Steam launch (no launch
+       options) always starts on D3D10 -> DXVK -> Vulkan. */
+    ApplyD3D10Renderer();
 
     /* Before anything else reads the engine config: make the panel's subtitle
        font choice the value the engine loads on this launch. */
