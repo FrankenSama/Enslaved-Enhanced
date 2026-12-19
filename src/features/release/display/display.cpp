@@ -159,6 +159,7 @@ struct Settings {
     bool     foliageUncull;          /* keep foliage-family static meshes at all distances */
     bool     massiveLodHighDetail;   /* keep Massive-LOD buildings in high detail at all distances */
     bool     d3d10HudFix;            /* redirect the D3D10 HDR canvas pass to an LDR overlay */
+    int      d3d10MaxMsaa;           /* cap D3D10 MSAA samples; 1 = off (default), 0 = engine stock */
 };
 
 /* The display defaults change nothing; the quality defaults are 16x
@@ -169,7 +170,7 @@ struct Settings {
    MassiveLodHighDetail=0 turn them off / restore stock). */
 Settings g_settings = { true, true, 0, 0, 0, -1, false, 0, true, true, true,
                         1, 65.0f, 100, 0.0f, 90.0f, 16, true, 1024, true, true,
-                        true, true };
+                        true, true, 1 };
 bool g_tenBitActive = false; /* true only when the live backbuffer really is 10-bit */
 
 /* ---- live visual settings (written by hudgui's Visuals tab) ---------------- */
@@ -4055,6 +4056,9 @@ const char* kDefaultIni =
     "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
     "D3D10HudFix=1\r\n"
     "\r\n"
+    "; Cap the native D3D10 renderer's MSAA sample count: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock.\r\n"
+    "D3D10MaxMsaa=1\r\n"
+    "\r\n"
     "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
@@ -4187,6 +4191,12 @@ void LoadSettings(const std::string& path) {
 
     g_settings.d3d10HudFix =
         GetPrivateProfileIntA("Display", "D3D10HudFix", 1, ini) != 0;
+
+    g_settings.d3d10MaxMsaa =
+        (int)GetPrivateProfileIntA("Display", "D3D10MaxMsaa", 1, ini);
+    if (g_settings.d3d10MaxMsaa < 0) {
+        g_settings.d3d10MaxMsaa = 1;
+    }
 
     if ((g_settings.width > 0) != (g_settings.height > 0)) {
         Log(EE_LEVEL_WARN, "display: Width and Height must be set together; "
