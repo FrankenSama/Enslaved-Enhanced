@@ -36,6 +36,7 @@
    timeline after the fact.
    --------------------------------------------------------------------------- */
 #include <windows.h>
+#include <shlobj.h>
 #include <d3d9.h>
 #include <dxgi.h>
 
@@ -860,6 +861,32 @@ void LoadSettings(const std::string& path) {
     g_settings.timeoutSeconds = timeout > 0 ? (unsigned)timeout : 0;
 }
 
+bool WantsD3D10RendererForFrameCap() {
+    const char* commandLine = GetCommandLineA();
+    if (commandLine) {
+        for (const char* p = commandLine; *p; ++p) {
+            if (_strnicmp(p, "d3d10", 5) == 0) {
+                return true;
+            }
+        }
+    }
+    char documents[MAX_PATH] = { 0 };
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
+        return false;
+    }
+    char path[MAX_PATH];
+    sprintf_s(path, sizeof(path),
+              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+              documents);
+    char value[32] = { 0 };
+    GetPrivateProfileStringA("SystemSettings", "AllowD3D10", "", value,
+                             sizeof(value), path);
+    if (!value[0]) {
+        return false;
+    }
+    return !(_stricmp(value, "false") == 0 || strcmp(value, "0") == 0);
+}
+
 } // namespace
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
@@ -903,15 +930,20 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
             "table; the cap cannot work");
         return 0;
     }
-    g_realCreateFactory10 = (CreateDXGIFactoryFn)hook::PatchDelayIat(
-        mainModule, "dxgi.dll", "CreateDXGIFactory",
-        (void*)&CreateDXGIFactoryDetour);
-    if (g_realCreateFactory10) {
-        Log(EE_LEVEL_INFO, "framecap: DXGI CreateDXGIFactory hooked for D3D10 "
-            "Present");
+    if (WantsD3D10RendererForFrameCap()) {
+        g_realCreateFactory10 = (CreateDXGIFactoryFn)hook::PatchDelayIat(
+            mainModule, "dxgi.dll", "CreateDXGIFactory",
+            (void*)&CreateDXGIFactoryDetour);
+        if (g_realCreateFactory10) {
+            Log(EE_LEVEL_INFO, "framecap: DXGI CreateDXGIFactory hooked for "
+                "D3D10 Present");
+        } else {
+            Log(EE_LEVEL_WARN, "framecap: CreateDXGIFactory delay import not "
+                "found; the D3D10 Present hook is unavailable");
+        }
     } else {
-        Log(EE_LEVEL_WARN, "framecap: CreateDXGIFactory delay import not found; "
-            "the D3D10 Present hook is unavailable");
+        Log(EE_LEVEL_INFO, "framecap: D3D9 renderer selected; the D3D10/DXGI "
+            "Present hook is not installed");
     }
 
     if (g_settings.softlock) {

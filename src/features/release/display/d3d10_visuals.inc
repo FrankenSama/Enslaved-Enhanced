@@ -62,6 +62,102 @@ bool FindD3D10ShaderReplacement(const char* kind, unsigned hash,
     return ReadD3D10ShaderReplacementFile(path, out);
 }
 
+bool D3D10ShaderContains(const void* bytecode, SIZE_T length,
+                         const char* needle) {
+    if (!bytecode || !length || !needle) {
+        return false;
+    }
+    const size_t needleLen = strlen(needle);
+    if (needleLen == 0 || needleLen > length) {
+        return false;
+    }
+    const char* bytes = (const char*)bytecode;
+    for (SIZE_T i = 0; i + needleLen <= length; ++i) {
+        if (bytes[i] == needle[0] &&
+            memcmp(bytes + i, needle, needleLen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The uber post-process shader only exists in a handful of permutations
+   (USING_DOF x LENS_GHOSTING). If the engine creates a permutation whose
+   original bytecode hash does not match a shipped blob, identify it by its
+   constant-buffer member names and use the matching precompiled variant. */
+bool FindD3D10ShaderFamilyReplacement(const char* kind, const void* bytecode,
+                                      SIZE_T length, std::vector<char>* out,
+                                      const char** familyName) {
+    out->clear();
+    if (!kind || kind[0] != 'p' || !bytecode || !length) {
+        return false;
+    }
+    static char dir[MAX_PATH] = { 0 };
+    static bool dirReady = false;
+    if (!dirReady) {
+        dirReady = true;
+        char modulePath[MAX_PATH] = { 0 };
+        if (GetModuleFileNameA(NULL, modulePath, MAX_PATH)) {
+            char* slash = strrchr(modulePath, '\\');
+            if (slash) {
+                *slash = '\0';
+                sprintf_s(dir, sizeof(dir),
+                          "%s\\EnslavedEnhanced\\shaderinject10\\families",
+                          modulePath);
+            }
+        }
+    }
+    if (!dir[0]) {
+        return false;
+    }
+    if (D3D10ShaderContains(bytecode, length, "SceneInverseHighLights") &&
+        D3D10ShaderContains(bytecode, length, "GammaColorScaleAndInverse")) {
+        const bool ghosts =
+            D3D10ShaderContains(bytecode, length, "LensGhostVignette");
+        const bool dof = D3D10ShaderContains(bytecode, length, "MinZ_MaxZRatio");
+        char path[MAX_PATH];
+        sprintf_s(path, sizeof(path), "%s\\uberpost_dof%d_ghost%d.bin", dir,
+                  dof ? 1 : 0, ghosts ? 1 : 0);
+        if (ReadD3D10ShaderReplacementFile(path, out)) {
+            *familyName = dof ? (ghosts ? "uberpost_dof1_ghost1"
+                                        : "uberpost_dof1_ghost0")
+                              : (ghosts ? "uberpost_dof0_ghost1"
+                                        : "uberpost_dof0_ghost0");
+            return true;
+        }
+    }
+    return false;
+}
+
+void LogD3D10UnreplacedShaderFamily(const char* kind, unsigned hash,
+                                    const void* bytecode, SIZE_T length) {
+    if (!kind || kind[0] != 'p' || !bytecode || !length) {
+        return;
+    }
+    if (D3D10ShaderContains(bytecode, length, "SceneInverseHighLights") &&
+        D3D10ShaderContains(bytecode, length, "GammaColorScaleAndInverse")) {
+        Log(EE_LEVEL_WARN, "display: D3D10 unreplaced uber-post variant %08X "
+            "(no hash blob or family variant)", hash);
+    } else if (D3D10ShaderContains(bytecode, length, "BloomScale") &&
+               D3D10ShaderContains(bytecode, length, "MinMaxBlurClamp") &&
+               D3D10ShaderContains(bytecode, length, "SceneColorTexture") &&
+               !D3D10ShaderContains(bytecode, length,
+                                    "InvViewProjectionMatrix")) {
+        Log(EE_LEVEL_WARN, "display: D3D10 unreplaced bloom-gather variant "
+            "%08X (engine's stock gather is used)", hash);
+    } else if (D3D10ShaderContains(bytecode, length, "ScreenToShadowMatrix") &&
+               D3D10ShaderContains(bytecode, length, "ShadowBufferSize") &&
+               D3D10ShaderContains(bytecode, length, "SceneColorTexture")) {
+        Log(EE_LEVEL_WARN, "display: D3D10 unreplaced shadow-projection "
+            "variant %08X (engine's stock PCF is used)", hash);
+    } else if (D3D10ShaderContains(bytecode, length, "PrevViewProjMatrix") &&
+               D3D10ShaderContains(bytecode, length, "VelocityBuffer") &&
+               D3D10ShaderContains(bytecode, length, "SceneColorTexture")) {
+        Log(EE_LEVEL_WARN, "display: D3D10 unreplaced motion-blur variant "
+            "%08X (engine's stock blur is used)", hash);
+    }
+}
+
 struct D3D10LoggedShader {
     unsigned hash;
     char kind;
@@ -336,13 +432,24 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
     }
     const unsigned hash = HashD3D10Shader(bytecode, length);
     std::vector<char> replacement;
-    const bool hasReplacement =
+    bool hasReplacement =
         bytecode && length && FindD3D10ShaderReplacement("ps", hash,
                                                          &replacement);
+    const char* familyName = NULL;
+    if (!hasReplacement && bytecode && length) {
+        hasReplacement = FindD3D10ShaderFamilyReplacement(
+            "ps", bytecode, length, &replacement, &familyName);
+    }
     const HRESULT hr = hasReplacement
         ? real(device, replacement.data(), replacement.size(), shader)
         : real(device, bytecode, length, shader);
     if (SUCCEEDED(hr)) {
+        if (hasReplacement && familyName) {
+            Log(EE_LEVEL_INFO, "display: D3D10 shader family %s matches %08X "
+                "(%u bytes)", familyName, hash, (unsigned)length);
+        } else if (!hasReplacement) {
+            LogD3D10UnreplacedShaderFamily("ps", hash, bytecode, length);
+        }
         LogD3D10ShaderCreated("ps", hash, bytecode, length,
                               shader ? (void*)*shader : NULL, hasReplacement);
         if (hasReplacement && shader && *shader) {
