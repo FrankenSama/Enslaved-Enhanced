@@ -71,10 +71,13 @@ relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** butt
   `display.ini` instead.
 - The native Direct3D 10 renderer (`AllowD3D10=True` in your user `MonkeyEngine.ini`, or
   `-d3d10`) is allowed and its overbright HUD is fixed by default (GitHub issue #1): the patch
-  composites the HUD/canvas pass in LDR so health/shield bars and menus keep their normal colours.
-  Set `[Display] D3D10HudFix=0` in `display.ini` for the stock D3D10 HUD path. D3D9 runs never
-  load D3D10/DXGI or install the D3D10 hooks. The D3D9-only display, panel and frame-cap features
-  still apply only to the D3D9 renderer.
+  composites the HUD/canvas pass and the depth-tested UI/hologram passes (Locator/command ring,
+  Trip Shop / Level Up wheel, menu holo overlays) in LDR so they keep their normal colours and
+  scene occlusion, while Chapter 3/5 scene smoke stays in the HDR target. Set
+  `[Display] D3D10HudFix=0` in `display.ini` for the stock D3D10 HUD path. Native D3D10 MSAA is
+  capped to 1x by default for smooth 4K performance (`[Display] D3D10MaxMsaa=1`; `2`/`4`/`8` =
+  cap, `0` = engine stock MSAA). D3D9 runs never load D3D10/DXGI or install the D3D10 hooks. The
+  D3D9-only display, panel and frame-cap features still apply only to the D3D9 renderer.
 - A live resolution change is not supported. Save the setting and restart: this engine build
   crashes inside its own live-resize path with a world loaded.
 - At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay

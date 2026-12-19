@@ -3,34 +3,6 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
-## [Unreleased]
-
-### Fixed
-
-- **Level Up wheel label centring.** The selected category label inside the Level Up / Trip Shop
-  wheel (`SHIELD`, `ATTACK`, ...) is raw 1.3 text that the scene centres using its unscaled
-  advance width. `hudscale.asi` scaled the glyphs by the canvas factor `k` from the top-left
-  origin without moving the layout box, so at 4K the label drifted right (and slightly down)
-  inside the circle. Centred raw labels are now re-anchored around the screen centre with the
-  same `k`-scaled offset and half-height lift used for other centred frontend lines; left-aligned
-  0.7 node labels are unchanged.
-- **D3D10 hologram UI follow-up (issue #1, F-252).** The native D3D10 HUD fix now also redirects
-  the depth-tested 3D/hologram UI passes into the LDR overlay, so the Locator/command ring, the
-  Trip Shop / Level Up wheel and the menu holo overlays no longer go through the HDR tonemap.
-  `display.asi` tracks the engine's render target and depth/blend state (`OMSetDepthStencilState`
-  is hooked in addition to `OMSetRenderTargets`/`OMSetBlendState`) and keeps the engine's scene
-  depth-stencil view bound so water/oil layers and holo geometry stay correctly occluded.
-  The mixed gameplay UI pass also draws the engine's 96-index smoke mesh under the same
-  alpha-over state; `DrawIndexed`/`Draw` hooks keep that scene smoke draw in the HDR target in
-  both Chapter 5 and Chapter 3, while the holo UI pair still redirects. The overlays are split
-  into a 1x LDR overlay for the depthless HUD/canvas pass (no MSAA or resolve) and a sample-matched
-  depth-tested holo overlay (8x only while the engine target is 8x). A new
-  `[Display] D3D10MaxMsaa` setting (default `1` = no MSAA; `2`/`4`/`8` = cap; `0` = engine stock)
-  caps the native D3D10 renderer's MSAA by reporting no quality levels above the cap, removing
-  the stock 4K 8x MSAA bandwidth cost; at the default cap the scene, DSV and both overlays are
-  1x. Still controlled by the existing `[Display] D3D10HudFix` switch (default 1) and armed only
-  for D3D10 runs.
-
 ## [0.5.0] - 2026-12-19
 
 ### Added
@@ -79,6 +51,29 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Fixed
 
+- **Level Up wheel label centring.** The selected category label inside the Level Up / Trip Shop
+  wheel (`SHIELD`, `ATTACK`, ...) is raw 1.3 text that the scene centres using its unscaled
+  advance width. `hudscale.asi` scaled the glyphs by the canvas factor `k` from the top-left
+  origin without moving the layout box, so at 4K the label drifted right (and slightly down)
+  inside the circle. Centred raw labels are now re-anchored around the screen centre with the
+  same `k`-scaled offset and half-height lift used for other centred frontend lines; left-aligned
+  0.7 node labels are unchanged.
+- **D3D10 hologram UI follow-up (issue #1, F-252).** The native D3D10 HUD fix now also redirects
+  the depth-tested 3D/hologram UI passes into the LDR overlay, so the Locator/command ring, the
+  Trip Shop / Level Up wheel and the menu holo overlays no longer go through the HDR tonemap.
+  `display.asi` tracks the engine's render target and depth/blend state (`OMSetDepthStencilState`
+  is hooked in addition to `OMSetRenderTargets`/`OMSetBlendState`) and keeps the engine's scene
+  depth-stencil view bound so water/oil layers and holo geometry stay correctly occluded.
+  The mixed gameplay UI pass also draws the engine's 96-index smoke mesh under the same
+  alpha-over state; `DrawIndexed`/`Draw` hooks keep that scene smoke draw in the HDR target in
+  both Chapter 5 and Chapter 3, while the holo UI pair still redirects. The overlays are split
+  into a 1x LDR overlay for the depthless HUD/canvas pass (no MSAA or resolve) and a sample-matched
+  depth-tested holo overlay (8x only while the engine target is 8x). A new
+  `[Display] D3D10MaxMsaa` setting (default `1` = no MSAA; `2`/`4`/`8` = cap; `0` = engine stock)
+  caps the native D3D10 renderer's MSAA by reporting no quality levels above the cap, removing
+  the stock 4K 8x MSAA bandwidth cost; at the default cap the scene, DSV and both overlays are
+  1x. Still controlled by the existing `[Display] D3D10HudFix` switch (default 1) and armed only
+  for D3D10 runs.
 - **Overbright HUD with `AllowD3D10=True` fixed on the native D3D10 renderer (GitHub issue #1,
   F-251).** The engine's D3D10 renderer draws the HUD/canvas pass into the FP16 HDR scene target
   (no depth bound) before the HDR-to-LDR copy, so tonemap clips health/shield bars and menus to
