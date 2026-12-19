@@ -178,6 +178,14 @@ typedef HRESULT (STDMETHODCALLTYPE *CreateSamplerState10Fn)(
 typedef HRESULT (STDMETHODCALLTYPE *CreateRenderTargetView10Fn)(
     ID3D10Device*, ID3D10Resource*, const D3D10_RENDER_TARGET_VIEW_DESC*,
     ID3D10RenderTargetView**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateVertexShader10Fn)(
+    ID3D10Device*, const void*, SIZE_T, ID3D10VertexShader**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateGeometryShader10Fn)(
+    ID3D10Device*, const void*, SIZE_T, ID3D10GeometryShader**);
+typedef HRESULT (STDMETHODCALLTYPE *CreatePixelShader10Fn)(
+    ID3D10Device*, const void*, SIZE_T, ID3D10PixelShader**);
+typedef void (STDMETHODCALLTYPE *PSSetShader10Fn)(ID3D10Device*,
+                                                  ID3D10PixelShader*);
 typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
 
 const int kVtable10DrawIndexed            = 8;
@@ -190,6 +198,10 @@ const int kVtable10OMSetDepthStencilState = 26;
 const int kVtable10CheckMultisampleQualityLevels = 91;
 const int kVtable10CreateSamplerState        = 86;
 const int kVtable10CreateRenderTargetView    = 76;
+const int kVtable10CreateVertexShader        = 79;
+const int kVtable10CreateGeometryShader      = 80;
+const int kVtable10CreatePixelShader         = 82;
+const int kVtable10PSSetShader              = 5;
 
 D3D10CreateDeviceFn g_realD3D10CreateDevice = NULL;
 CreateDXGIFactoryFn g_realD3D10CreateFactory = NULL;
@@ -203,6 +215,10 @@ Draw10Fn g_realD3D10Draw = NULL;
 CheckMultisampleQualityLevels10Fn g_realD3D10CheckMsaa = NULL;
 CreateSamplerState10Fn g_realD3D10CreateSamplerState = NULL;
 CreateRenderTargetView10Fn g_realD3D10CreateRenderTargetView = NULL;
+CreateVertexShader10Fn g_realD3D10CreateVertexShader = NULL;
+CreateGeometryShader10Fn g_realD3D10CreateGeometryShader = NULL;
+CreatePixelShader10Fn g_realD3D10CreatePixelShader = NULL;
+PSSetShader10Fn g_realD3D10PSSetShader = NULL;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 HWND g_d3d10SwapWindow = NULL;
@@ -244,6 +260,12 @@ struct D3D10DeviceEntry {
     CheckMultisampleQualityLevels10Fn checkMsaa;
     CreateSamplerState10Fn createSamplerState;
     CreateRenderTargetView10Fn createRenderTargetView;
+    CreateVertexShader10Fn createVertexShader;
+    CreateGeometryShader10Fn createGeometryShader;
+    CreatePixelShader10Fn createPixelShader;
+    PSSetShader10Fn psSetShader;
+    ID3D10PixelShader* currentPixelShader;
+    void* eeParamsBuffer;         /* ID3D10Buffer* for EEParams (b3) */
     D3D10Overlay overlay;         /* depth-tested holo/UI overlay (engine MSAA) */
     D3D10Overlay canvasOverlay;   /* depthless HUD/canvas overlay (1x) */
     bool loggedRedirect;
@@ -290,6 +312,10 @@ int g_d3d10BlendLogs = 0;
 void EndD3D10HudBlendRedirect(D3D10DeviceEntry* entry);
 void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry);
 void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry);
+void D3D10BindEEParamsIfNeeded(ID3D10Device* device, D3D10DeviceEntry* entry);
+void UpdateD3D10EEParamsAll();
+void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
+                                              ID3D10PixelShader* shader);
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -1260,6 +1286,7 @@ void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
         }
         return;
     }
+    D3D10BindEEParamsIfNeeded(device, entry);
     const bool sceneSmoke = indexCount == kD3D10SceneSmokeIndexCount;
     if (entry->pendingC7b4Redirect && !sceneSmoke) {
         D3D10StartHoloRedirectFromPending(entry);
@@ -1285,6 +1312,7 @@ void STDMETHODCALLTYPE D3D10DrawDetour(ID3D10Device* device,
         }
         return;
     }
+    D3D10BindEEParamsIfNeeded(device, entry);
     if (entry->pendingC7b4Redirect) {
         D3D10StartHoloRedirectFromPending(entry);
     }
@@ -1651,6 +1679,7 @@ void D3D10PerFrameWork() {
         fovHeight = g_activeHeight;
         UpdateFovState();
     }
+    UpdateD3D10EEParamsAll();
 }
 
 /* hudgui.asi exports EEHudGuiRender10 when its D3D10 panel backend is armed.
@@ -1891,6 +1920,8 @@ HRESULT STDMETHODCALLTYPE D3D10CreateRenderTargetViewDetour(
     return real(device, resource, use, view);
 }
 
+#include "d3d10_visuals.inc"
+
 /* The D3D10 device vtable is hooked instead of the method code: under DXVK
    + ReShade the device object is ReShade's wrapper, whose vtable entries are
    ReShade's thunks in ReShade32.dll. The slots are written directly so the
@@ -1905,6 +1936,10 @@ void* g_d3d10PrevDraw = NULL;
 void* g_d3d10PrevCheckMsaa = NULL;
 void* g_d3d10PrevCreateSamplerState = NULL;
 void* g_d3d10PrevCreateRenderTargetView = NULL;
+void* g_d3d10PrevCreateVertexShader = NULL;
+void* g_d3d10PrevCreateGeometryShader = NULL;
+void* g_d3d10PrevCreatePixelShader = NULL;
+void* g_d3d10PrevPSSetShader = NULL;
 
 void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     if (!entry || !entry->device) {
@@ -1946,6 +1981,22 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10CreateRenderTargetViewDetour,
           &g_d3d10PrevCreateRenderTargetView,
           (void**)&entry->createRenderTargetView },
+        { kVtable10CreateVertexShader,
+          (void*)&D3D10CreateVertexShaderDetour,
+          &g_d3d10PrevCreateVertexShader,
+          (void**)&entry->createVertexShader },
+        { kVtable10CreateGeometryShader,
+          (void*)&D3D10CreateGeometryShaderDetour,
+          &g_d3d10PrevCreateGeometryShader,
+          (void**)&entry->createGeometryShader },
+        { kVtable10CreatePixelShader,
+          (void*)&D3D10CreatePixelShaderDetour,
+          &g_d3d10PrevCreatePixelShader,
+          (void**)&entry->createPixelShader },
+        { kVtable10PSSetShader,
+          (void*)&D3D10PSSetShaderDetour,
+          &g_d3d10PrevPSSetShader,
+          (void**)&entry->psSetShader },
     };
     for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
         void* current = vtable[hooks[i].slot];
@@ -1979,6 +2030,18 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevCreateRenderTargetView) {
         g_realD3D10CreateRenderTargetView = entry->createRenderTargetView;
+    }
+    if (g_d3d10PrevCreateVertexShader) {
+        g_realD3D10CreateVertexShader = entry->createVertexShader;
+    }
+    if (g_d3d10PrevCreateGeometryShader) {
+        g_realD3D10CreateGeometryShader = entry->createGeometryShader;
+    }
+    if (g_d3d10PrevCreatePixelShader) {
+        g_realD3D10CreatePixelShader = entry->createPixelShader;
+    }
+    if (g_d3d10PrevPSSetShader) {
+        g_realD3D10PSSetShader = entry->psSetShader;
     }
 }
 
