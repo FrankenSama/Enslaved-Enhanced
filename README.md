@@ -7,7 +7,7 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 - **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolutions
 - **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
 - **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original hor FOV and gains vert+ view; 21:9 uses a Hor+ field of view mapped from the game's original value.
-- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider, 10-bit SDR output, every-frame 1024x1024 water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
 - **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
@@ -69,6 +69,9 @@ relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** butt
 
 - The game's own RESOLUTION row is inert while the patch is installed; use the F10 Display page or
   `display.ini` instead.
+- The patched DX9 edition keeps the game on its native Direct3D 9 renderer: it forces
+  `AllowD3D10=False` in your user `MonkeyEngine.ini` because the game's D3D10 renderer blows out
+  the HUD to white (GitHub issue #1). Do not force D3D10 with `-d3d10`.
 - A live resolution change is not supported. Save the setting and restart: this engine build
   crashes inside its own live-resize path with a world loaded.
 - At 21:9, Bink cutscenes remain pillarboxed (the game's own media) and full-screen menus stay

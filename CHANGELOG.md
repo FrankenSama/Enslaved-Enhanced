@@ -3,7 +3,7 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-19
 
 ### Added
 
@@ -46,11 +46,18 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   keeps the 8-bit backbuffer for now. Note: Steam overlay F12 screenshots fail on the 10-bit
   backbuffer (`unknown texture format`); set `TenBitOutput=0` and restart if you need Steam
   screenshots.
-- **Engine console unlocked by `DebugMenu=1`** (loader change, F-239; next-release docs).
-- **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph; next release).
+- **Engine console unlocked by `DebugMenu=1`** (loader change, F-239).
+- **800p fixes** (F-237 Difficulty Select label, F-238 tutorial prompt LB glyph).
 
 ### Fixed
 
+- **Overbright HUD with `AllowD3D10=True` fixed (GitHub issue #1).** The game's native D3D10
+  renderer draws the HUD into the HDR target before tonemap, clipping health/shield bars and
+  menus to white, and the patch's D3D9 hooks do not run on that path anyway. `display.asi` now
+  forces `AllowD3D10=False` in `[SystemSettings]` of the user `MonkeyEngine.ini` before the
+  engine reads it (preserving line endings and the ReadOnly attribute, and leaving the file
+  byte-identical when it is already `False`), including when seeding a fresh config, so the
+  DX9 edition always starts on the native D3D9 renderer (F-251).
 - **Foliage distance pop fixed (F-243).** Foliage-family `StaticMeshComponent` meshes
   (`s_gen_foliage*`, `s_largeFoliageCover`, `ch11_thickVines*`, tree/vine sheets, ...) no longer
   disappear with distance. `display.asi` hooks the static-mesh scene-proxy constructor before the

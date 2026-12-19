@@ -2579,15 +2579,19 @@ bool WriteUserIniMotionBlur(bool enabled) {
     return wrote;
 }
 
-/* ---- engine frame-rate smoothing unlock ----------------------------------
-   A stock user MonkeyEngine.ini has [Engine.Engine] bSmoothFrameRate=TRUE and
-   MaxSmoothedFrameRate=62. UE3 smooths/sleeps frames toward that ceiling, so a
-   fresh install stayed at 62 FPS even with the panel's manual lock off and
-   VSync=0. The patch owns the cap (framecap.ini, panel Display page), so
-   disable the engine smoothing before the game reads its config. If the user
-   config has not been created yet (first launch), seed it from the game's
-   shipped MonkeyEngine.ini so the very first session is already unlocked. */
-bool g_engineUnlockApplied = false;
+/* ---- user MonkeyEngine.ini overrides -------------------------------------
+   Applied before the game reads its config:
+   - [Engine.Engine] bSmoothFrameRate=False / MaxSmoothedFrameRate=300: a stock
+     user config has TRUE/62 and UE3 sleeps frames toward that ceiling. The
+     patch owns the cap (framecap.ini, panel Display page), so disable the
+     engine smoothing; a fresh install seeds the user config from the game's
+     shipped MonkeyEngine.ini so the first session is already unlocked.
+   - [SystemSettings] AllowD3D10=False: the game's native D3D10 renderer draws
+     the HUD into the HDR target before tonemap (F-179..F-182), which blows out
+     every HUD bar/menu, and the patch's D3D9 hooks do not work on that path.
+     This DX9 edition therefore keeps the game on native D3D9. If the user
+     config has not been created yet, the seeded config gets the same value. */
+bool g_engineIniOverridesApplied = false;
 
 bool UserEngineIniPath(char* path, size_t pathSize) {
     char documents[MAX_PATH] = {0};
@@ -2866,13 +2870,112 @@ bool DisableEngineSmoothingInText(std::vector<char>& data) {
     return changed;
 }
 
-void ApplyEngineFrameRateUnlock() {
-    if (g_engineUnlockApplied) {
+bool IsIniBoolOff(const char* data, size_t valueStart, size_t valueEnd) {
+    while (valueStart < valueEnd &&
+           (data[valueStart] == ' ' || data[valueStart] == '\t')) {
+        ++valueStart;
+    }
+    while (valueEnd > valueStart &&
+           (data[valueEnd - 1] == ' ' || data[valueEnd - 1] == '\t')) {
+        --valueEnd;
+    }
+    const size_t len = valueEnd - valueStart;
+    if (len == 5 && _strnicmp(data + valueStart, "false", 5) == 0) {
+        return true;
+    }
+    return len == 1 && data[valueStart] == '0';
+}
+
+/* True when [SystemSettings] has an AllowD3D10 line whose value would enable
+   the native D3D10 renderer (True/1 or anything other than False/0). A missing
+   key leaves the game default (False). */
+bool IsD3D10EnabledInText(const std::vector<char>& data) {
+    const char* section = "[SystemSettings]";
+    const char* key = "AllowD3D10";
+    const size_t sectionLen = strlen(section);
+    const size_t keyLen = strlen(key);
+    bool inSystemSettings = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen && data[pos] == '[') {
+            inSystemSettings =
+                lineLen == sectionLen &&
+                _strnicmp(data.data() + pos, section, sectionLen) == 0;
+        } else if (inSystemSettings && lineLen > keyLen &&
+                   _strnicmp(data.data() + pos, key, keyLen) == 0 &&
+                   data[pos + keyLen] == '=') {
+            return !IsIniBoolOff(data.data(), pos + keyLen + 1, contentEnd);
+        }
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    return false;
+}
+
+bool DisableD3D10InText(std::vector<char>& data) {
+    const char* section = "[SystemSettings]";
+    const char* key = "AllowD3D10";
+    const char* desired = "AllowD3D10=False";
+    const size_t sectionLen = strlen(section);
+    const size_t keyLen = strlen(key);
+    const size_t desiredLen = strlen(desired);
+    std::vector<char> out;
+    out.reserve(data.size() + 32);
+    bool inSystemSettings = false;
+    bool changed = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = pos;
+        while (eol < data.size() && data[eol] != '\n') {
+            ++eol;
+        }
+        size_t contentEnd = eol;
+        if (contentEnd > pos && data[contentEnd - 1] == '\r') {
+            --contentEnd;
+        }
+        const size_t lineLen = contentEnd - pos;
+        if (lineLen && data[pos] == '[') {
+            inSystemSettings =
+                lineLen == sectionLen &&
+                _strnicmp(data.data() + pos, section, sectionLen) == 0;
+        } else if (inSystemSettings && lineLen > keyLen &&
+                   _strnicmp(data.data() + pos, key, keyLen) == 0 &&
+                   data[pos + keyLen] == '=' &&
+                   !IsIniBoolOff(data.data(), pos + keyLen + 1, contentEnd)) {
+            out.insert(out.end(), desired, desired + desiredLen);
+            if (eol < data.size()) {
+                out.insert(out.end(), data.begin() + contentEnd,
+                           data.begin() + eol + 1);
+            }
+            changed = true;
+            pos = (eol < data.size()) ? eol + 1 : data.size();
+            continue;
+        }
+        out.insert(out.end(), data.begin() + pos,
+                   data.begin() + (eol < data.size() ? eol + 1 : data.size()));
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+    }
+    if (changed) {
+        data.swap(out);
+    }
+    return changed;
+}
+
+void ApplyUserEngineIniOverrides() {
+    if (g_engineIniOverridesApplied) {
         return;
     }
     char path[MAX_PATH];
     if (!UserEngineIniPath(path, sizeof(path))) {
-        Log(EE_LEVEL_WARN, "display: engine framerate unlock: could not resolve "
+        Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not resolve "
             "the user Documents folder");
         return;
     }
@@ -2881,47 +2984,64 @@ void ApplyEngineFrameRateUnlock() {
         char gamePath[MAX_PATH];
         if (!GameEngineIniPath(gamePath, sizeof(gamePath)) ||
             !ReadWholeFile(gamePath, data)) {
-            Log(EE_LEVEL_WARN, "display: engine framerate unlock: user "
-                "MonkeyEngine.ini is not present yet and the game config could "
-                "not be read; will retry");
+            Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: not present yet "
+                "and the game config could not be read; will retry");
             return;
         }
         DisableEngineSmoothingInText(data);
+        DisableD3D10InText(data);
         if (!EnsureParentDirectories(path) ||
             !WriteWholeFile(path, data, true)) {
-            Log(EE_LEVEL_WARN, "display: engine framerate unlock: could not seed "
-                "the user MonkeyEngine.ini");
+            Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not seed "
+                "the user config");
             return;
         }
         /* Freeze the seeded file like the tuned user configs: on a fresh
            first run the engine recreates a writable user config from its
-           shipped defaults and would throw the unlock away. */
+           shipped defaults and would throw the overrides away. */
         const DWORD seededAttrs = GetFileAttributesA(path);
         if (seededAttrs != INVALID_FILE_ATTRIBUTES) {
             SetFileAttributesA(path, seededAttrs | FILE_ATTRIBUTE_READONLY);
         }
-        g_engineUnlockApplied = true;
-        Log(EE_LEVEL_INFO, "display: engine framerate unlock: seeded the user "
-            "MonkeyEngine.ini from the game default with "
-            "bSmoothFrameRate=False, MaxSmoothedFrameRate=300 (read-only)");
+        g_engineIniOverridesApplied = true;
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini: seeded from the "
+            "game default with bSmoothFrameRate=False, "
+            "MaxSmoothedFrameRate=300, AllowD3D10=False (read-only)");
         return;
     }
-    if (IsEngineSmoothingDisabled(data)) {
-        g_engineUnlockApplied = true;
-        Log(EE_LEVEL_INFO, "display: engine framerate unlock: user "
-            "MonkeyEngine.ini already has bSmoothFrameRate=False");
+    const bool needSmoothing = !IsEngineSmoothingDisabled(data);
+    const bool needD3D10 = IsD3D10EnabledInText(data);
+    if (!needSmoothing && !needD3D10) {
+        g_engineIniOverridesApplied = true;
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini already has "
+            "bSmoothFrameRate=False and AllowD3D10=False");
         return;
     }
-    if (!DisableEngineSmoothingInText(data) ||
-        !WriteWholeFile(path, data, false)) {
-        Log(EE_LEVEL_WARN, "display: engine framerate unlock: could not write "
-            "bSmoothFrameRate=False to the user MonkeyEngine.ini");
+    bool changed = false;
+    if (needSmoothing) {
+        changed |= DisableEngineSmoothingInText(data);
+    }
+    if (needD3D10) {
+        changed |= DisableD3D10InText(data);
+    }
+    if (!changed || !WriteWholeFile(path, data, false)) {
+        Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not apply "
+            "the startup overrides");
         return;
     }
-    g_engineUnlockApplied = true;
-    Log(EE_LEVEL_INFO, "display: engine framerate unlock: disabled the engine "
-        "frame-rate smoothing in the user MonkeyEngine.ini "
-        "(bSmoothFrameRate=False, MaxSmoothedFrameRate=300)");
+    g_engineIniOverridesApplied = true;
+    if (needSmoothing && needD3D10) {
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
+            "bSmoothFrameRate=False, MaxSmoothedFrameRate=300 and "
+            "AllowD3D10=False (D3D10 renderer disabled)");
+    } else if (needSmoothing) {
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
+            "bSmoothFrameRate=False, MaxSmoothedFrameRate=300");
+    } else {
+        Log(EE_LEVEL_INFO, "display: user MonkeyEngine.ini updated: "
+            "AllowD3D10=False (D3D10 renderer disabled; the DX9 renderer is "
+            "used to avoid the overbright HUD path)");
+    }
 }
 
 void PollInGameMotionBlur() {
@@ -2979,7 +3099,7 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self, const RECT* sour
     }
 
     if (g_settings.enabled) {
-        ApplyEngineFrameRateUnlock();
+        ApplyUserEngineIniOverrides();
     }
     PollInGameMotionBlur();
 
@@ -4228,7 +4348,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     LoadSettings(g_iniPath);
     LogSettings();
     if (g_settings.enabled) {
-        ApplyEngineFrameRateUnlock();
+        ApplyUserEngineIniOverrides();
     }
 
     g_visualsIniPath =
