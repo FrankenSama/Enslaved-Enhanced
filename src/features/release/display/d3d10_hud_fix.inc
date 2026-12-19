@@ -196,45 +196,6 @@ CheckMultisampleQualityLevels10Fn g_realD3D10CheckMsaa = NULL;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 
-struct D3D10InlineHookEntry {
-    void* target;
-    void* trampoline;
-};
-D3D10InlineHookEntry g_d3d10InlineHooks[16];
-int g_d3d10InlineHookCount = 0;
-
-void* InstallD3D10InlineHook(void* target, void* detour, const char* name) {
-    if (!target || !detour) {
-        return NULL;
-    }
-    for (int i = 0; i < g_d3d10InlineHookCount; ++i) {
-        if (g_d3d10InlineHooks[i].target == target) {
-            return g_d3d10InlineHooks[i].trampoline;
-        }
-    }
-    if (g_d3d10InlineHookCount >= 16) {
-        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: inline hook table full");
-        return NULL;
-    }
-    const unsigned char* bytes = (const unsigned char*)target;
-    if (!(bytes[0] == 0x8B && bytes[1] == 0xFF && bytes[2] == 0x55 &&
-          bytes[3] == 0x8B && bytes[4] == 0xEC)) {
-        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: %s at %p does not have the "
-            "expected hotpatch prologue - not hooked", name, target);
-        return NULL;
-    }
-    void* trampoline = hook::InstallJmpHook(target, detour, 5);
-    if (!trampoline) {
-        Log(EE_LEVEL_WARN, "display: D3D10 HUD fix: could not hook %s at %p",
-            name, target);
-        return NULL;
-    }
-    g_d3d10InlineHooks[g_d3d10InlineHookCount].target = target;
-    g_d3d10InlineHooks[g_d3d10InlineHookCount].trampoline = trampoline;
-    ++g_d3d10InlineHookCount;
-    return trampoline;
-}
-
 struct D3D10Overlay {
     ID3D10Texture2D* texture;         /* overlay RTV texture (1x or MSAA) */
     ID3D10Texture2D* resolveTexture;  /* 1x resolve target when MSAA */
@@ -312,6 +273,7 @@ int g_d3d10BlendLogs = 0;
 
 void EndD3D10HudBlendRedirect(D3D10DeviceEntry* entry);
 void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry);
+void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry);
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -903,14 +865,18 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     if (!swapChain || g_inD3D10InternalCall) {
         return;
     }
-    ID3D10Device* device = NULL;
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D10Device), (void**)&device)) ||
-        !device) {
-        return;
+    /* ReShade's device wrapper and swap chain return different device
+       pointers from GetDevice(), so find the device entry whose overlay was
+       written this frame instead of matching GetDevice(). */
+    D3D10DeviceEntry* entry = NULL;
+    for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+        if (g_d3d10Devices[i].overlay.usedThisFrame ||
+            g_d3d10Devices[i].canvasOverlay.usedThisFrame) {
+            entry = &g_d3d10Devices[i];
+            break;
+        }
     }
-    D3D10DeviceEntry* entry = FindD3D10Device(device);
-    if (!entry) {
-        device->Release();
+    if (!entry || !entry->device) {
         return;
     }
     const bool holoUsed = entry->overlay.usedThisFrame &&
@@ -918,9 +884,10 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     const bool canvasUsed = entry->canvasOverlay.usedThisFrame &&
                             entry->canvasOverlay.rtv && entry->canvasOverlay.srv;
     if (!holoUsed && !canvasUsed) {
-        device->Release();
         return;
     }
+    ID3D10Device* device = entry->device;
+    device->AddRef();
     D3D10Overlay& overlay = entry->overlay;
     if (holoUsed && overlay.sampleDesc.Count > 1 &&
         overlay.resolveTexture) {
@@ -1527,6 +1494,81 @@ void LogD3D10MsaaCapOnce() {
     }
 }
 
+/* The D3D10 device vtable is hooked instead of the method code: under DXVK
+   + ReShade the device object is ReShade's wrapper, whose vtable entries are
+   ReShade's thunks in ReShade32.dll. The slots are written directly so the
+   hook chains in front of the wrapper (or the native D3D10 runtime) and calls
+   the previous entry as the real method. The game also creates and releases a
+   probe device first, so only the vtable of each valid device is patched. */
+void* g_d3d10PrevOMSetRenderTargets = NULL;
+void* g_d3d10PrevOMSetBlendState = NULL;
+void* g_d3d10PrevOMSetDepthStencilState = NULL;
+void* g_d3d10PrevDrawIndexed = NULL;
+void* g_d3d10PrevDraw = NULL;
+void* g_d3d10PrevCheckMsaa = NULL;
+
+void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
+    if (!entry || !entry->device) {
+        return;
+    }
+    void** vtable = *(void***)entry->device;
+    if (!vtable) {
+        return;
+    }
+    struct SlotHook {
+        int slot;
+        void* detour;
+        void** previous;
+        void** stored;
+    };
+    SlotHook hooks[] = {
+        { kVtable10OMSetRenderTargets, (void*)&D3D10OMSetRenderTargetsDetour,
+          &g_d3d10PrevOMSetRenderTargets,
+          (void**)&entry->omSetRenderTargets },
+        { kVtable10OMSetBlendState, (void*)&D3D10OMSetBlendStateDetour,
+          &g_d3d10PrevOMSetBlendState,
+          (void**)&entry->omSetBlendState },
+        { kVtable10OMSetDepthStencilState,
+          (void*)&D3D10OMSetDepthStencilStateDetour,
+          &g_d3d10PrevOMSetDepthStencilState,
+          (void**)&entry->omSetDepthStencilState },
+        { kVtable10DrawIndexed, (void*)&D3D10DrawIndexedDetour,
+          &g_d3d10PrevDrawIndexed, (void**)&entry->drawIndexed },
+        { kVtable10Draw, (void*)&D3D10DrawDetour,
+          &g_d3d10PrevDraw, (void**)&entry->draw },
+        { kVtable10CheckMultisampleQualityLevels,
+          (void*)&D3D10CheckMultisampleQualityLevelsDetour,
+          &g_d3d10PrevCheckMsaa, (void**)&entry->checkMsaa },
+    };
+    for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
+        void* current = vtable[hooks[i].slot];
+        if (current != hooks[i].detour) {
+            *hooks[i].previous = current;
+            hook::Write<uintptr_t>((uintptr_t)&vtable[hooks[i].slot],
+                                   (uintptr_t)hooks[i].detour);
+        }
+        *hooks[i].stored = *hooks[i].previous;
+    }
+    if (g_d3d10PrevOMSetRenderTargets) {
+        g_realD3D10OMSetRenderTargets = entry->omSetRenderTargets;
+    }
+    if (g_d3d10PrevOMSetBlendState) {
+        g_realD3D10OMSetBlendState = entry->omSetBlendState;
+    }
+    if (g_d3d10PrevOMSetDepthStencilState) {
+        g_realD3D10OMSetDepthStencilState = entry->omSetDepthStencilState;
+    }
+    if (g_d3d10PrevDrawIndexed) {
+        g_realD3D10DrawIndexed = entry->drawIndexed;
+    }
+    if (g_d3d10PrevDraw) {
+        g_realD3D10Draw = entry->draw;
+    }
+    if (g_d3d10PrevCheckMsaa) {
+        g_realD3D10CheckMsaa = entry->checkMsaa;
+    }
+}
+
 void HookD3D10Device(ID3D10Device* device) {
     if (!device) {
         return;
@@ -1535,43 +1577,7 @@ void HookD3D10Device(ID3D10Device* device) {
     if (!entry) {
         return;
     }
-    void** vtable = *(void***)device;
-    entry->omSetRenderTargets = (OMSetRenderTargets10Fn)InstallD3D10InlineHook(
-        vtable[kVtable10OMSetRenderTargets],
-        (void*)&D3D10OMSetRenderTargetsDetour, "OMSetRenderTargets");
-    if (entry->omSetRenderTargets) {
-        g_realD3D10OMSetRenderTargets = entry->omSetRenderTargets;
-    }
-    entry->omSetBlendState = (OMSetBlendState10Fn)InstallD3D10InlineHook(
-        vtable[kVtable10OMSetBlendState],
-        (void*)&D3D10OMSetBlendStateDetour, "OMSetBlendState");
-    if (entry->omSetBlendState) {
-        g_realD3D10OMSetBlendState = entry->omSetBlendState;
-    }
-    entry->omSetDepthStencilState = (OMSetDepthStencilState10Fn)InstallD3D10InlineHook(
-        vtable[kVtable10OMSetDepthStencilState],
-        (void*)&D3D10OMSetDepthStencilStateDetour, "OMSetDepthStencilState");
-    if (entry->omSetDepthStencilState) {
-        g_realD3D10OMSetDepthStencilState = entry->omSetDepthStencilState;
-    }
-    entry->drawIndexed = (DrawIndexed10Fn)InstallD3D10InlineHook(
-        vtable[kVtable10DrawIndexed],
-        (void*)&D3D10DrawIndexedDetour, "DrawIndexed");
-    if (entry->drawIndexed) {
-        g_realD3D10DrawIndexed = entry->drawIndexed;
-    }
-    entry->draw = (Draw10Fn)InstallD3D10InlineHook(
-        vtable[kVtable10Draw], (void*)&D3D10DrawDetour, "Draw");
-    if (entry->draw) {
-        g_realD3D10Draw = entry->draw;
-    }
-    entry->checkMsaa = (CheckMultisampleQualityLevels10Fn)InstallD3D10InlineHook(
-        vtable[kVtable10CheckMultisampleQualityLevels],
-        (void*)&D3D10CheckMultisampleQualityLevelsDetour,
-        "CheckMultisampleQualityLevels");
-    if (entry->checkMsaa) {
-        g_realD3D10CheckMsaa = entry->checkMsaa;
-    }
+    ApplyD3D10DeviceVtableHooks(entry);
 }
 
 HRESULT WINAPI D3D10CreateDeviceDetour(IDXGIAdapter* adapter,
