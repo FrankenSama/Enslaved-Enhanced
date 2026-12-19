@@ -33,7 +33,11 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <float.h>
 #include <d3d9.h>
+#include <d3d10.h>
+#include <dxgi.h>
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 #include <xinput.h>
@@ -573,6 +577,21 @@ bool g_keyWasDown = false;
 WNDPROC g_originalProc = NULL;
 IDirect3DDevice9* g_device = NULL;
 HWND g_window = NULL;
+
+/* Which renderer the panel is drawing through. A D3D9 run only ever installs
+   the Direct3D 9 hooks; the D3D10 path installs the D3D10/DXGI hooks instead
+   and renders from display.asi's D3D10 Present detour. */
+enum PanelBackend {
+    kPanelBackendNone = 0,
+    kPanelBackendDx9 = 1,
+    kPanelBackendDx10 = 2
+};
+int g_backend = kPanelBackendNone;
+ID3D10Device* g_device10 = NULL;
+ID3D10Device* g_lastDevice10 = NULL;
+IDXGISwapChain* g_swapChain10 = NULL;
+HWND g_d3d10PanelWindow = NULL;
+bool g_dx10InitTried = false;
 ImGuiStyle g_baseStyle;
 
 /* The game warps/clips the system cursor for gameplay. While the panel is
@@ -1350,7 +1369,21 @@ void DrawDisplayPage() {
     if (saveNote[0]) {
         Hint(saveNote);
     }
-    if (g_device) {
+    if (g_backend == kPanelBackendDx10 && g_swapChain10) {
+        DXGI_SWAP_CHAIN_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        if (SUCCEEDED(g_swapChain10->GetDesc(&desc))) {
+            char nowText[96];
+            _snprintf_s(nowText, sizeof(nowText), _TRUNCATE,
+                        "Now: %ux%u %s (D3D10)", desc.BufferDesc.Width,
+                        desc.BufferDesc.Height,
+                        desc.Windowed ? "windowed" : "fullscreen");
+            ImGui::TextColored(ImVec4(0.76f, 0.86f, 0.96f, 1.0f), "%s", nowText);
+        }
+        ImGui::TextColored(kDimTextColor, "Desktop: %ux%u",
+                           (unsigned)GetSystemMetrics(SM_CXSCREEN),
+                           (unsigned)GetSystemMetrics(SM_CYSCREEN));
+    } else if (g_device) {
         IDirect3DSwapChain9* chain = NULL;
         D3DPRESENT_PARAMETERS present;
         ZeroMemory(&present, sizeof(present));
@@ -2043,7 +2076,559 @@ void DrawPanelCursor(IDirect3DDevice9* device, const ImVec2& pos, float scale) {
     block->Release();
 }
 
-void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
+/* ---- D3D10 panel backend ---------------------------------------------------
+   The native D3D10 renderer draws through ID3D10Device and a DXGI swap chain,
+   which the D3D9 ImGui backend cannot touch. This backend renders ImGui's draw
+   data with precompiled SM4 shaders (hudgui_d3d10_shaders.inc; nothing is
+   compiled at runtime), a dynamic vertex/index buffer, one linear-clamp
+   sampler and the usual alpha blend. Every device state it changes is saved
+   and restored because the engine's D3D10 RHI caches its own state between
+   passes. display.asi calls EEHudGuiRender10 from its D3D10 Present detour,
+   after the HUD overlay composite and before the real Present, so the panel
+   always draws on top of the frame. */
+#include "hudgui_d3d10_shaders.inc"
+
+struct ImGui10Texture {
+    ID3D10Texture2D* texture;
+    ID3D10ShaderResourceView* srv;
+};
+
+bool g_imgui10Ready = false;
+ID3D10VertexShader* g_imgui10VS = NULL;
+ID3D10PixelShader* g_imgui10PS = NULL;
+ID3D10InputLayout* g_imgui10IL = NULL;
+ID3D10Buffer* g_imgui10VB = NULL;
+UINT g_imgui10VBSize = 0;
+ID3D10Buffer* g_imgui10IB = NULL;
+UINT g_imgui10IBSize = 0;
+ID3D10Buffer* g_imgui10CB = NULL;
+ID3D10BlendState* g_imgui10Blend = NULL;
+ID3D10RasterizerState* g_imgui10Raster = NULL;
+ID3D10DepthStencilState* g_imgui10Depth = NULL;
+ID3D10SamplerState* g_imgui10Sampler = NULL;
+
+bool InitD3D10ImGuiRenderer(ID3D10Device* device) {
+    if (!device) {
+        return false;
+    }
+    if (FAILED(device->CreateVertexShader(kHudGuiD3D10VS,
+                                          sizeof(kHudGuiD3D10VS),
+                                          &g_imgui10VS))) {
+        return false;
+    }
+    if (FAILED(device->CreatePixelShader(kHudGuiD3D10PS,
+                                         sizeof(kHudGuiD3D10PS),
+                                         &g_imgui10PS))) {
+        return false;
+    }
+    const D3D10_INPUT_ELEMENT_DESC layout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0,
+          D3D10_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8,
+          D3D10_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16,
+          D3D10_INPUT_PER_VERTEX_DATA, 0 },
+    };
+    if (FAILED(device->CreateInputLayout(layout, 3, kHudGuiD3D10VS,
+                                         sizeof(kHudGuiD3D10VS),
+                                         &g_imgui10IL))) {
+        return false;
+    }
+    D3D10_BUFFER_DESC cb;
+    ZeroMemory(&cb, sizeof(cb));
+    cb.ByteWidth = 64;
+    cb.Usage = D3D10_USAGE_DEFAULT;
+    cb.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
+    if (FAILED(device->CreateBuffer(&cb, NULL, &g_imgui10CB))) {
+        return false;
+    }
+    D3D10_BLEND_DESC blend;
+    ZeroMemory(&blend, sizeof(blend));
+    blend.BlendEnable[0] = TRUE;
+    blend.SrcBlend = D3D10_BLEND_SRC_ALPHA;
+    blend.DestBlend = D3D10_BLEND_INV_SRC_ALPHA;
+    blend.BlendOp = D3D10_BLEND_OP_ADD;
+    blend.SrcBlendAlpha = D3D10_BLEND_ONE;
+    blend.DestBlendAlpha = D3D10_BLEND_INV_SRC_ALPHA;
+    blend.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+    blend.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device->CreateBlendState(&blend, &g_imgui10Blend))) {
+        return false;
+    }
+    D3D10_RASTERIZER_DESC raster;
+    ZeroMemory(&raster, sizeof(raster));
+    raster.FillMode = D3D10_FILL_SOLID;
+    raster.CullMode = D3D10_CULL_NONE;
+    raster.DepthClipEnable = TRUE;
+    raster.ScissorEnable = TRUE;
+    if (FAILED(device->CreateRasterizerState(&raster, &g_imgui10Raster))) {
+        return false;
+    }
+    D3D10_DEPTH_STENCIL_DESC depth;
+    ZeroMemory(&depth, sizeof(depth));
+    depth.DepthEnable = FALSE;
+    depth.DepthWriteMask = D3D10_DEPTH_WRITE_MASK_ZERO;
+    depth.DepthFunc = D3D10_COMPARISON_ALWAYS;
+    depth.StencilEnable = FALSE;
+    if (FAILED(device->CreateDepthStencilState(&depth, &g_imgui10Depth))) {
+        return false;
+    }
+    D3D10_SAMPLER_DESC sampler;
+    ZeroMemory(&sampler, sizeof(sampler));
+    sampler.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D10_TEXTURE_ADDRESS_CLAMP;
+    sampler.AddressV = D3D10_TEXTURE_ADDRESS_CLAMP;
+    sampler.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP;
+    sampler.ComparisonFunc = D3D10_COMPARISON_NEVER;
+    sampler.MaxAnisotropy = 1;
+    sampler.MinLOD = -FLT_MAX;
+    sampler.MaxLOD = FLT_MAX;
+    if (FAILED(device->CreateSamplerState(&sampler, &g_imgui10Sampler))) {
+        return false;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    io.BackendRendererName = "hudgui_d3d10";
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+    platformIo.Renderer_TextureMaxWidth = 4096;
+    platformIo.Renderer_TextureMaxHeight = 4096;
+    g_imgui10Ready = true;
+    return true;
+}
+
+bool UploadImGui10Texture(ImTextureData* tex) {
+    if (!tex || !tex->BackendUserData) {
+        return false;
+    }
+    ImGui10Texture* wrapper = (ImGui10Texture*)tex->BackendUserData;
+    D3D10_MAPPED_TEXTURE2D mapped;
+    ZeroMemory(&mapped, sizeof(mapped));
+    if (FAILED(wrapper->texture->Map(0, D3D10_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    const unsigned char* src = (const unsigned char*)tex->GetPixels();
+    const unsigned rowBytes = (unsigned)tex->Width * 4u;
+    for (int y = 0; y < tex->Height; ++y) {
+        memcpy((unsigned char*)mapped.pData + (size_t)y * mapped.RowPitch,
+               src + (size_t)y * rowBytes, rowBytes);
+    }
+    wrapper->texture->Unmap(0);
+    return true;
+}
+
+void UpdateImGui10Texture(ImTextureData* tex) {
+    if (!tex || !g_device10) {
+        return;
+    }
+    if (tex->Status == ImTextureStatus_WantCreate) {
+        D3D10_TEXTURE2D_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.Width = (UINT)tex->Width;
+        desc.Height = (UINT)tex->Height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D10_USAGE_DYNAMIC;
+        desc.BindFlags = D3D10_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+        ImGui10Texture* wrapper = new ImGui10Texture();
+        wrapper->texture = NULL;
+        wrapper->srv = NULL;
+        if (FAILED(g_device10->CreateTexture2D(&desc, NULL, &wrapper->texture)) ||
+            !wrapper->texture ||
+            FAILED(g_device10->CreateShaderResourceView(wrapper->texture, NULL,
+                                                        &wrapper->srv)) ||
+            !wrapper->srv) {
+            if (wrapper->texture) {
+                wrapper->texture->Release();
+            }
+            delete wrapper;
+            tex->SetStatus(ImTextureStatus_Destroyed);
+            return;
+        }
+        tex->BackendUserData = wrapper;
+        tex->SetTexID((ImTextureID)(intptr_t)wrapper->srv);
+        UploadImGui10Texture(tex);
+        tex->SetStatus(ImTextureStatus_OK);
+    } else if (tex->Status == ImTextureStatus_WantUpdates) {
+        UploadImGui10Texture(tex);
+        tex->SetStatus(ImTextureStatus_OK);
+    } else if (tex->Status == ImTextureStatus_WantDestroy) {
+        ImGui10Texture* wrapper = (ImGui10Texture*)tex->BackendUserData;
+        if (wrapper) {
+            if (wrapper->srv) {
+                wrapper->srv->Release();
+            }
+            if (wrapper->texture) {
+                wrapper->texture->Release();
+            }
+            delete wrapper;
+            tex->BackendUserData = NULL;
+        }
+        tex->SetTexID(ImTextureID_Invalid);
+        tex->SetStatus(ImTextureStatus_Destroyed);
+    }
+}
+
+bool EnsureImGui10Buffers(ImDrawData* draw_data) {
+    const UINT needVtx = (UINT)(draw_data->TotalVtxCount + 5000);
+    const UINT needIdx = (UINT)(draw_data->TotalIdxCount + 10000);
+    if (!g_imgui10VB || g_imgui10VBSize < (UINT)draw_data->TotalVtxCount) {
+        if (g_imgui10VB) {
+            g_imgui10VB->Release();
+            g_imgui10VB = NULL;
+        }
+        D3D10_BUFFER_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.ByteWidth = needVtx * (UINT)sizeof(ImDrawVert);
+        desc.Usage = D3D10_USAGE_DYNAMIC;
+        desc.BindFlags = D3D10_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+        if (FAILED(g_device10->CreateBuffer(&desc, NULL, &g_imgui10VB))) {
+            g_imgui10VB = NULL;
+            return false;
+        }
+        g_imgui10VBSize = needVtx;
+    }
+    if (!g_imgui10IB || g_imgui10IBSize < (UINT)draw_data->TotalIdxCount) {
+        if (g_imgui10IB) {
+            g_imgui10IB->Release();
+            g_imgui10IB = NULL;
+        }
+        D3D10_BUFFER_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.ByteWidth = needIdx * (UINT)sizeof(ImDrawIdx);
+        desc.Usage = D3D10_USAGE_DYNAMIC;
+        desc.BindFlags = D3D10_BIND_INDEX_BUFFER;
+        desc.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+        if (FAILED(g_device10->CreateBuffer(&desc, NULL, &g_imgui10IB))) {
+            g_imgui10IB = NULL;
+            return false;
+        }
+        g_imgui10IBSize = needIdx;
+    }
+    return true;
+}
+
+void RenderImGui10(IDXGISwapChain* swapChain, ImDrawData* draw_data) {
+    if (!draw_data || !g_device10 || !g_imgui10Ready || !swapChain) {
+        return;
+    }
+    if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f ||
+        draw_data->TotalVtxCount <= 0 || draw_data->TotalIdxCount <= 0) {
+        return;
+    }
+    if (draw_data->Textures) {
+        for (ImTextureData* tex : *draw_data->Textures) {
+            if (tex->Status != ImTextureStatus_OK) {
+                UpdateImGui10Texture(tex);
+            }
+        }
+    }
+    if (!EnsureImGui10Buffers(draw_data)) {
+        return;
+    }
+    ID3D10Texture2D* backBuffer = NULL;
+    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D10Texture2D),
+                                    (void**)&backBuffer)) || !backBuffer) {
+        return;
+    }
+    ID3D10RenderTargetView* rtv = NULL;
+    const HRESULT rtvResult =
+        g_device10->CreateRenderTargetView(backBuffer, NULL, &rtv);
+    backBuffer->Release();
+    if (FAILED(rtvResult) || !rtv) {
+        return;
+    }
+
+    void* vbMapped = NULL;
+    void* ibMapped = NULL;
+    if (FAILED(g_imgui10VB->Map(D3D10_MAP_WRITE_DISCARD, 0, &vbMapped)) ||
+        FAILED(g_imgui10IB->Map(D3D10_MAP_WRITE_DISCARD, 0, &ibMapped))) {
+        if (vbMapped) {
+            g_imgui10VB->Unmap();
+        }
+        rtv->Release();
+        return;
+    }
+    ImDrawIdx* idxDst = (ImDrawIdx*)ibMapped;
+    ImDrawVert* vtxDst = (ImDrawVert*)vbMapped;
+    for (const ImDrawList* drawList : draw_data->CmdLists) {
+        if (drawList->VtxBuffer.Size > 0) {
+            memcpy(vtxDst, drawList->VtxBuffer.Data,
+                   (size_t)drawList->VtxBuffer.Size * sizeof(ImDrawVert));
+            vtxDst += drawList->VtxBuffer.Size;
+        }
+        if (drawList->IdxBuffer.Size > 0) {
+            memcpy(idxDst, drawList->IdxBuffer.Data,
+                   (size_t)drawList->IdxBuffer.Size * sizeof(ImDrawIdx));
+            idxDst += drawList->IdxBuffer.Size;
+        }
+    }
+    g_imgui10VB->Unmap();
+    g_imgui10IB->Unmap();
+
+    {
+        const float L = draw_data->DisplayPos.x;
+        const float R = draw_data->DisplayPos.x + draw_data->DisplaySize.x;
+        const float T = draw_data->DisplayPos.y;
+        const float B = draw_data->DisplayPos.y + draw_data->DisplaySize.y;
+        const float matrix[16] = {
+            2.0f / (R - L), 0.0f, 0.0f, 0.0f,
+            0.0f, 2.0f / (T - B), 0.0f, 0.0f,
+            0.0f, 0.0f, 0.5f, 0.0f,
+            (L + R) / (L - R), (T + B) / (B - T), 0.5f, 1.0f
+        };
+        g_device10->UpdateSubresource(g_imgui10CB, 0, NULL, matrix, 0, 0);
+    }
+
+    /* Save every state touched below so the engine's cached D3D10 RHI state
+       stays valid after the overlay draw. */
+    ID3D10RenderTargetView* savedRtv[8] = { NULL };
+    ID3D10DepthStencilView* savedDsv = NULL;
+    g_device10->OMGetRenderTargets(8, savedRtv, &savedDsv);
+    ID3D10BlendState* savedBlend = NULL;
+    FLOAT savedBlendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    UINT savedSampleMask = 0xFFFFFFFF;
+    g_device10->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
+    ID3D10DepthStencilState* savedDepth = NULL;
+    UINT savedStencilRef = 0;
+    g_device10->OMGetDepthStencilState(&savedDepth, &savedStencilRef);
+    ID3D10RasterizerState* savedRaster = NULL;
+    g_device10->RSGetState(&savedRaster);
+    UINT savedVpCount = 1;
+    D3D10_VIEWPORT savedVp;
+    ZeroMemory(&savedVp, sizeof(savedVp));
+    g_device10->RSGetViewports(&savedVpCount, &savedVp);
+    UINT savedScissorCount = 8;
+    D3D10_RECT savedScissors[8];
+    ZeroMemory(savedScissors, sizeof(savedScissors));
+    g_device10->RSGetScissorRects(&savedScissorCount, savedScissors);
+    ID3D10InputLayout* savedLayout = NULL;
+    g_device10->IAGetInputLayout(&savedLayout);
+    ID3D10Buffer* savedVb = NULL;
+    UINT savedVbStride = 0;
+    UINT savedVbOffset = 0;
+    g_device10->IAGetVertexBuffers(0, 1, &savedVb, &savedVbStride, &savedVbOffset);
+    ID3D10Buffer* savedIb = NULL;
+    DXGI_FORMAT savedIbFormat = DXGI_FORMAT_UNKNOWN;
+    UINT savedIbOffset = 0;
+    g_device10->IAGetIndexBuffer(&savedIb, &savedIbFormat, &savedIbOffset);
+    D3D10_PRIMITIVE_TOPOLOGY savedTopology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    g_device10->IAGetPrimitiveTopology(&savedTopology);
+    ID3D10VertexShader* savedVs = NULL;
+    g_device10->VSGetShader(&savedVs);
+    ID3D10Buffer* savedVsCb = NULL;
+    g_device10->VSGetConstantBuffers(0, 1, &savedVsCb);
+    ID3D10GeometryShader* savedGs = NULL;
+    g_device10->GSGetShader(&savedGs);
+    ID3D10PixelShader* savedPs = NULL;
+    g_device10->PSGetShader(&savedPs);
+    ID3D10ShaderResourceView* savedSrv = NULL;
+    g_device10->PSGetShaderResources(0, 1, &savedSrv);
+    ID3D10SamplerState* savedSampler = NULL;
+    g_device10->PSGetSamplers(0, 1, &savedSampler);
+    ID3D10Buffer* savedPsCb = NULL;
+    g_device10->PSGetConstantBuffers(0, 1, &savedPsCb);
+
+    const UINT viewWidth = (UINT)(draw_data->DisplaySize.x > 1.0f ? draw_data->DisplaySize.x : 1.0f);
+    const UINT viewHeight = (UINT)(draw_data->DisplaySize.y > 1.0f ? draw_data->DisplaySize.y : 1.0f);
+    D3D10_VIEWPORT vp;
+    vp.TopLeftX = 0;
+    vp.TopLeftY = 0;
+    vp.Width = viewWidth;
+    vp.Height = viewHeight;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    g_device10->RSSetViewports(1, &vp);
+    D3D10_RECT full = { 0, 0, (LONG)viewWidth, (LONG)viewHeight };
+    g_device10->RSSetScissorRects(1, &full);
+    g_device10->OMSetRenderTargets(1, &rtv, NULL);
+    const FLOAT blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    g_device10->OMSetBlendState(g_imgui10Blend, blendFactor, 0xFFFFFFFF);
+    g_device10->OMSetDepthStencilState(g_imgui10Depth, 0);
+    g_device10->RSSetState(g_imgui10Raster);
+    g_device10->IASetInputLayout(g_imgui10IL);
+    const UINT stride = (UINT)sizeof(ImDrawVert);
+    const UINT vertexOffset = 0;
+    g_device10->IASetVertexBuffers(0, 1, &g_imgui10VB, &stride, &vertexOffset);
+    g_device10->IASetIndexBuffer(g_imgui10IB,
+                                 sizeof(ImDrawIdx) == 2 ? DXGI_FORMAT_R16_UINT
+                                                        : DXGI_FORMAT_R32_UINT,
+                                 0);
+    g_device10->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_device10->VSSetShader(g_imgui10VS);
+    g_device10->VSSetConstantBuffers(0, 1, &g_imgui10CB);
+    g_device10->GSSetShader(NULL);
+    g_device10->PSSetShader(g_imgui10PS);
+    g_device10->PSSetSamplers(0, 1, &g_imgui10Sampler);
+    g_device10->PSSetConstantBuffers(0, 1, &g_imgui10CB);
+
+    const ImVec2 clipOffset = draw_data->DisplayPos;
+    int globalVtxOffset = 0;
+    int globalIdxOffset = 0;
+    for (const ImDrawList* drawList : draw_data->CmdLists) {
+        for (int i = 0; i < drawList->CmdBuffer.Size; ++i) {
+            const ImDrawCmd* cmd = &drawList->CmdBuffer[i];
+            if (cmd->UserCallback) {
+                cmd->UserCallback(drawList, cmd);
+                continue;
+            }
+            ImVec2 clipMin(cmd->ClipRect.x - clipOffset.x,
+                           cmd->ClipRect.y - clipOffset.y);
+            ImVec2 clipMax(cmd->ClipRect.z - clipOffset.x,
+                           cmd->ClipRect.w - clipOffset.y);
+            if (clipMax.x <= clipMin.x || clipMax.y <= clipMin.y) {
+                continue;
+            }
+            if (clipMin.x < 0.0f) {
+                clipMin.x = 0.0f;
+            }
+            if (clipMin.y < 0.0f) {
+                clipMin.y = 0.0f;
+            }
+            if (clipMax.x > (float)viewWidth) {
+                clipMax.x = (float)viewWidth;
+            }
+            if (clipMax.y > (float)viewHeight) {
+                clipMax.y = (float)viewHeight;
+            }
+            if (clipMax.x <= clipMin.x || clipMax.y <= clipMin.y) {
+                continue;
+            }
+            D3D10_RECT rect;
+            rect.left = (LONG)clipMin.x;
+            rect.top = (LONG)clipMin.y;
+            rect.right = (LONG)clipMax.x;
+            rect.bottom = (LONG)clipMax.y;
+            g_device10->RSSetScissorRects(1, &rect);
+            ID3D10ShaderResourceView* srv =
+                (ID3D10ShaderResourceView*)(intptr_t)cmd->GetTexID();
+            g_device10->PSSetShaderResources(0, 1, &srv);
+            g_device10->DrawIndexed(cmd->ElemCount,
+                                    (UINT)(cmd->IdxOffset + globalIdxOffset),
+                                    (INT)(cmd->VtxOffset + globalVtxOffset));
+        }
+        globalIdxOffset += drawList->IdxBuffer.Size;
+        globalVtxOffset += drawList->VtxBuffer.Size;
+    }
+
+    /* Restore the engine's state. */
+    g_device10->OMSetRenderTargets(8, savedRtv, savedDsv);
+    for (int i = 0; i < 8; ++i) {
+        if (savedRtv[i]) {
+            savedRtv[i]->Release();
+        }
+    }
+    if (savedDsv) {
+        savedDsv->Release();
+    }
+    g_device10->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
+    if (savedBlend) {
+        savedBlend->Release();
+    }
+    g_device10->OMSetDepthStencilState(savedDepth, savedStencilRef);
+    if (savedDepth) {
+        savedDepth->Release();
+    }
+    g_device10->RSSetState(savedRaster);
+    if (savedRaster) {
+        savedRaster->Release();
+    }
+    if (savedVpCount == 0) {
+        savedVpCount = 1;
+    }
+    g_device10->RSSetViewports(savedVpCount, &savedVp);
+    if (savedScissorCount == 0) {
+        savedScissorCount = 1;
+    }
+    if (savedScissorCount > 8) {
+        savedScissorCount = 8;
+    }
+    g_device10->RSSetScissorRects(savedScissorCount, savedScissors);
+    g_device10->IASetInputLayout(savedLayout);
+    if (savedLayout) {
+        savedLayout->Release();
+    }
+    if (savedVb) {
+        g_device10->IASetVertexBuffers(0, 1, &savedVb, &savedVbStride,
+                                       &savedVbOffset);
+        savedVb->Release();
+    } else {
+        ID3D10Buffer* nullVb = NULL;
+        g_device10->IASetVertexBuffers(0, 1, &nullVb, &savedVbStride,
+                                       &savedVbOffset);
+    }
+    g_device10->IASetIndexBuffer(savedIb, savedIbFormat, savedIbOffset);
+    if (savedIb) {
+        savedIb->Release();
+    }
+    g_device10->IASetPrimitiveTopology(savedTopology);
+    g_device10->VSSetShader(savedVs);
+    if (savedVs) {
+        savedVs->Release();
+    }
+    g_device10->VSSetConstantBuffers(0, 1, &savedVsCb);
+    if (savedVsCb) {
+        savedVsCb->Release();
+    }
+    g_device10->GSSetShader(savedGs);
+    if (savedGs) {
+        savedGs->Release();
+    }
+    g_device10->PSSetShader(savedPs);
+    if (savedPs) {
+        savedPs->Release();
+    }
+    g_device10->PSSetShaderResources(0, 1, &savedSrv);
+    if (savedSrv) {
+        savedSrv->Release();
+    }
+    g_device10->PSSetSamplers(0, 1, &savedSampler);
+    if (savedSampler) {
+        savedSampler->Release();
+    }
+    g_device10->PSSetConstantBuffers(0, 1, &savedPsCb);
+    if (savedPsCb) {
+        savedPsCb->Release();
+    }
+    rtv->Release();
+}
+
+void AddPanelCursor10(const ImVec2& pos, float scale) {
+    ImDrawList* drawList = ImGui::GetForegroundDrawList();
+    if (!drawList) {
+        return;
+    }
+    static const float head[3][2] = {
+        { 0.0f, 0.0f }, { 0.0f, 16.0f }, { 10.5f, 10.8f }
+    };
+    static const float tail[4][2] = {
+        { 3.8f, 11.4f }, { 6.9f, 17.8f }, { 9.8f, 16.6f }, { 6.7f, 10.3f }
+    };
+    auto emit = [&](float ox, float oy, ImU32 color) {
+        const float baseX = pos.x - 0.5f + ox;
+        const float baseY = pos.y - 0.5f + oy;
+        ImVec2 h[3];
+        for (int i = 0; i < 3; ++i) {
+            h[i] = ImVec2(baseX + head[i][0] * scale,
+                          baseY + head[i][1] * scale);
+        }
+        drawList->AddTriangleFilled(h[0], h[1], h[2], color);
+        ImVec2 q[4];
+        for (int i = 0; i < 4; ++i) {
+            q[i] = ImVec2(baseX + tail[i][0] * scale,
+                          baseY + tail[i][1] * scale);
+        }
+        drawList->AddQuadFilled(q[0], q[1], q[2], q[3], color);
+    };
+    emit(1.5f * scale, 1.5f * scale, IM_COL32(0, 0, 0, 150));
+    emit(0.0f, 0.0f, IM_COL32(248, 250, 252, 255));
+}
+
+void CreateImGuiContext(HWND window) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -2072,6 +2657,11 @@ void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
     ImGui::GetIO().Fonts->AddFontDefaultVector();
 
     ImGui_ImplWin32_Init(window);
+}
+
+void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
+    CreateImGuiContext(window);
+    g_backend = kPanelBackendDx9;
     ImGui_ImplDX9_Init(device);
     g_window = window;
 
@@ -2085,6 +2675,29 @@ void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
     LoadHudValues();
     Log(EE_LEVEL_INFO, "hudgui: panel ready on window %08X (toggle key %02X, "
         "scale %u%%), editing %s", (unsigned)(uintptr_t)window,
+        g_settings.toggleKey, g_settings.uiScale, g_hudIniPath.c_str());
+}
+
+void InitialiseImGui10(HWND window, ID3D10Device* device) {
+    CreateImGuiContext(window);
+    g_backend = kPanelBackendDx10;
+    const bool rendererReady = InitD3D10ImGuiRenderer(device);
+    g_window = window;
+    g_originalProc = (WNDPROC)SetWindowLongPtrW(window, GWLP_WNDPROC,
+                                                (LONG_PTR)&PanelWndProc);
+    if (!g_originalProc) {
+        Log(EE_LEVEL_WARN, "hudgui: could not subclass the game window; "
+                           "the panel may not receive mouse input");
+    }
+    g_imguiReady = rendererReady;
+    if (!rendererReady) {
+        Log(EE_LEVEL_WARN, "hudgui: D3D10 panel renderer could not be created; "
+                           "the F10 panel is unavailable on the D3D10 path");
+        return;
+    }
+    LoadHudValues();
+    Log(EE_LEVEL_INFO, "hudgui: D3D10 panel ready on window %08X (toggle key "
+        "%02X, scale %u%%), editing %s", (unsigned)(uintptr_t)window,
         g_settings.toggleKey, g_settings.uiScale, g_hudIniPath.c_str());
 }
 
@@ -2301,148 +2914,342 @@ IDirect3D9* WINAPI Direct3DCreate9Detour(UINT sdkVersion) {
     return d3d;
 }
 
+void RunPanelFrame(HWND window, IDXGISwapChain* swapChain10) {
+    if (!g_settings.enabled) {
+        return;
+    }
+    const bool dx10 = (g_backend == kPanelBackendDx10);
+    if (!g_imguiReady) {
+        if (dx10) {
+            if (!g_dx10InitTried && g_device10 && window) {
+                g_dx10InitTried = true;
+                InitialiseImGui10(window, g_device10);
+            }
+        } else if (g_device) {
+            D3DDEVICE_CREATION_PARAMETERS params;
+            if (SUCCEEDED(g_device->GetCreationParameters(&params)) &&
+                params.hFocusWindow) {
+                InitialiseImGui(params.hFocusWindow, g_device);
+            }
+        }
+    }
+
+    const bool down = (GetAsyncKeyState(g_settings.toggleKey) & 0x8000) != 0;
+    if (down && !g_keyWasDown) {
+        ApplyPanelOpen(!g_open);
+    }
+    g_keyWasDown = down;
+
+    if (!g_imguiReady) {
+        return;
+    }
+
+    /* The game hides the system cursor and keeps it hidden, so a single
+       ShowCursor on open is cancelled a frame later - which is why the
+       pointer was invisible over the panel. A solid pointer is drawn into the
+       back buffer after the panel, and the system one is pushed back down
+       every frame while the panel is open so the two never appear together. */
+    ImGui::GetIO().MouseDrawCursor = false;
+    if (g_open) {
+        while (ShowCursor(FALSE) >= 0) { }
+    }
+
+    if (!dx10) {
+        ImGui_ImplDX9_NewFrame();
+    }
+    ImGui_ImplWin32_NewFrame();
+
+    /* In borderless mode the window client is the monitor (for example
+       2560x1440) while the backbuffer is the render resolution (for example
+       3840x2160, or larger with supersampling). The Win32 backend sizes ImGui
+       from the window, so size the overlay from the actual backbuffer. The
+       mouse is scaled in PanelWndProc, before the backend queues it: writing
+       io.MousePos here is overwritten when ImGui::NewFrame processes the
+       event queue. */
+    unsigned backbufferWidth = 0;
+    unsigned backbufferHeight = 0;
+    if (dx10) {
+        if (swapChain10) {
+            DXGI_SWAP_CHAIN_DESC desc;
+            ZeroMemory(&desc, sizeof(desc));
+            if (SUCCEEDED(swapChain10->GetDesc(&desc)) &&
+                desc.BufferDesc.Width > 0 && desc.BufferDesc.Height > 0) {
+                backbufferWidth = desc.BufferDesc.Width;
+                backbufferHeight = desc.BufferDesc.Height;
+            }
+        }
+    } else if (g_device) {
+        IDirect3DSwapChain9* chain = NULL;
+        D3DPRESENT_PARAMETERS present;
+        ZeroMemory(&present, sizeof(present));
+        if (SUCCEEDED(g_device->GetSwapChain(0, &chain)) && chain) {
+            if (SUCCEEDED(chain->GetPresentParameters(&present)) &&
+                present.BackBufferWidth > 0 && present.BackBufferHeight > 0) {
+                backbufferWidth = present.BackBufferWidth;
+                backbufferHeight = present.BackBufferHeight;
+            }
+            chain->Release();
+        }
+    }
+    if (backbufferWidth > 0 && backbufferHeight > 0) {
+        g_autoScale = (float)backbufferHeight / 1080.0f;
+        RecomputeUiScale();
+        ImGuiIO& io = ImGui::GetIO();
+        const float windowW = io.DisplaySize.x;
+        const float windowH = io.DisplaySize.y;
+        g_panelWindowWidth = (unsigned)windowW;
+        g_panelWindowHeight = (unsigned)windowH;
+        g_panelBackbufferWidth = backbufferWidth;
+        g_panelBackbufferHeight = backbufferHeight;
+        if (windowW > 0.0f && windowH > 0.0f &&
+            ((unsigned)windowW != backbufferWidth ||
+             (unsigned)windowH != backbufferHeight)) {
+            io.DisplaySize = ImVec2((float)backbufferWidth,
+                                    (float)backbufferHeight);
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                Log(EE_LEVEL_INFO, "hudgui: overlay sized to the "
+                    "%ux%u backbuffer (window %gx%g)",
+                    backbufferWidth, backbufferHeight, windowW, windowH);
+            }
+        }
+    }
+
+    UpdateFrameStats();
+    if (g_open || g_settings.statsAlways) {
+        UpdateSystemStats(dx10 ? NULL : g_device);
+    }
+    /* NewFrame processes the B/Start/Escape cancel request. Remember
+       whether a widget or popup was open beforehand so B closes a
+       combo/slider first and the panel only on the next press. */
+    g_hadActiveOrPopup =
+        ImGui::IsAnyItemActive() ||
+        ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
+                                   ImGuiPopupFlags_AnyPopupLevel);
+    ImGui::NewFrame();
+
+    {
+        ImGuiIO& padIo = ImGui::GetIO();
+        const bool padActive =
+            (padIo.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0 &&
+            (padIo.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+        static int lastPadActive = -1;
+        const int padState = padActive ? 1 : 0;
+        if (padState != lastPadActive) {
+            lastPadActive = padState;
+            Log(EE_LEVEL_INFO, "hudgui: gamepad %s",
+                padActive ? "detected" : "not available");
+        }
+        const bool padCombo = padActive &&
+            ImGui::IsKeyDown(ImGuiKey_GamepadL3) &&
+            ImGui::IsKeyDown(ImGuiKey_GamepadR3);
+        if (padCombo && !g_padToggleHeld) {
+            ApplyPanelOpen(!g_open);
+        }
+        g_padToggleHeld = padCombo;
+    }
+
+    const bool wasOpen = g_open;
+    DrawPanel();
+    if (wasOpen && !g_open) {
+        /* Closed with the title-bar X, not the F10 key: flush and put
+           the system cursor back. */
+        FlushHudValues(true);
+        FlushDisplayValues();
+        FlushVisualValues(true);
+        SetCursorVisible(true);
+    }
+    if (dx10) {
+        if (g_open) {
+            ImGuiIO& io = ImGui::GetIO();
+            const ImVec2 mp = io.MousePos;
+            if (mp.x > -100000.0f && mp.y > -100000.0f &&
+                mp.x < io.DisplaySize.x + 64.0f &&
+                mp.y < io.DisplaySize.y + 64.0f) {
+                AddPanelCursor10(mp, g_uiScale > 1.0f ? g_uiScale : 1.0f);
+            }
+        }
+    }
+    ImGui::Render();
+
+    if (dx10) {
+        RenderImGui10(swapChain10, ImGui::GetDrawData());
+    } else if (g_device) {
+        g_device->SetVertexDeclaration(NULL);
+        g_device->SetPixelShader(NULL);
+        ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+        if (g_open) {
+            ImGuiIO& io = ImGui::GetIO();
+            const ImVec2 mp = io.MousePos;
+            if (mp.x > -100000.0f && mp.y > -100000.0f &&
+                mp.x < io.DisplaySize.x + 64.0f &&
+                mp.y < io.DisplaySize.y + 64.0f) {
+                DrawPanelCursor(g_device, mp,
+                                g_uiScale > 1.0f ? g_uiScale : 1.0f);
+            }
+        }
+    }
+}
+
 HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* device, const RECT* source,
                                         const RECT* dest, HWND window,
                                         const RGNDATA* dirty) {
     if (g_settings.enabled && device) {
-        if (!g_imguiReady) {
-            D3DDEVICE_CREATION_PARAMETERS params;
-            if (SUCCEEDED(device->GetCreationParameters(&params)) && params.hFocusWindow) {
-                InitialiseImGui(params.hFocusWindow, device);
-            }
-        }
-
-        const bool down = (GetAsyncKeyState(g_settings.toggleKey) & 0x8000) != 0;
-        if (down && !g_keyWasDown) {
-            ApplyPanelOpen(!g_open);
-        }
-        g_keyWasDown = down;
-
-        if (g_imguiReady) {
-            /* The game hides the system cursor and keeps it hidden, so a single
-               ShowCursor on open is cancelled a frame later - which is why the
-               pointer was invisible over the panel. A solid pointer is drawn
-               into the back buffer after the panel (DrawPanelCursor), and the
-               system one is pushed back down every frame while the panel is
-               open so the two never appear together. */
-            ImGui::GetIO().MouseDrawCursor = false;
-            if (g_open) {
-                while (ShowCursor(FALSE) >= 0) { }
-            }
-
-            ImGui_ImplDX9_NewFrame();
-            ImGui_ImplWin32_NewFrame();
-
-            /* In borderless mode the window client is the monitor (for example
-               2560x1440) while the backbuffer is the render resolution (for
-               example 3840x2160). The Win32 backend sizes ImGui from the
-               window, so the DX9 renderer set a 2560x1440 viewport and the
-               panel was clipped to the top-left of the 4K image. Size the
-               overlay from the actual backbuffer. The mouse is scaled in
-               PanelWndProc, before the backend queues it: writing io.MousePos
-               here is overwritten when ImGui::NewFrame processes the event
-               queue, which is what left the cursor magnetised at every render
-               size except the one that needed no scaling. */
-            {
-                IDirect3DSwapChain9* chain = NULL;
-                D3DPRESENT_PARAMETERS present;
-                ZeroMemory(&present, sizeof(present));
-                if (SUCCEEDED(device->GetSwapChain(0, &chain)) && chain) {
-                    if (SUCCEEDED(chain->GetPresentParameters(&present)) &&
-                        present.BackBufferWidth > 0 && present.BackBufferHeight > 0) {
-                        g_autoScale = (float)present.BackBufferHeight / 1080.0f;
-                        RecomputeUiScale();
-                        ImGuiIO& io = ImGui::GetIO();
-                        const float windowW = io.DisplaySize.x;
-                        const float windowH = io.DisplaySize.y;
-                        g_panelWindowWidth = (unsigned)windowW;
-                        g_panelWindowHeight = (unsigned)windowH;
-                        g_panelBackbufferWidth = present.BackBufferWidth;
-                        g_panelBackbufferHeight = present.BackBufferHeight;
-                        if (windowW > 0.0f && windowH > 0.0f &&
-                            ((unsigned)windowW != present.BackBufferWidth ||
-                             (unsigned)windowH != present.BackBufferHeight)) {
-                            io.DisplaySize = ImVec2((float)present.BackBufferWidth,
-                                                    (float)present.BackBufferHeight);
-                            static bool logged = false;
-                            if (!logged) {
-                                logged = true;
-                                Log(EE_LEVEL_INFO, "hudgui: overlay sized to the "
-                                    "%ux%u backbuffer (window %gx%g)",
-                                    present.BackBufferWidth, present.BackBufferHeight,
-                                    windowW, windowH);
-                            }
-                        }
-                    }
-                    chain->Release();
-                }
-            }
-
-            UpdateFrameStats();
-            if (g_open || g_settings.statsAlways) {
-                UpdateSystemStats(device);
-            }
-            /* NewFrame processes the B/Start/Escape cancel request. Remember
-               whether a widget or popup was open beforehand so B closes a
-               combo/slider first and the panel only on the next press. */
-            g_hadActiveOrPopup =
-                ImGui::IsAnyItemActive() ||
-                ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
-                                           ImGuiPopupFlags_AnyPopupLevel);
-            ImGui::NewFrame();
-
-            {
-                ImGuiIO& padIo = ImGui::GetIO();
-                const bool padActive =
-                    (padIo.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0 &&
-                    (padIo.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
-                static int lastPadActive = -1;
-                const int padState = padActive ? 1 : 0;
-                if (padState != lastPadActive) {
-                    lastPadActive = padState;
-                    Log(EE_LEVEL_INFO, "hudgui: gamepad %s",
-                        padActive ? "detected" : "not available");
-                }
-                const bool padCombo = padActive &&
-                    ImGui::IsKeyDown(ImGuiKey_GamepadL3) &&
-                    ImGui::IsKeyDown(ImGuiKey_GamepadR3);
-                if (padCombo && !g_padToggleHeld) {
-                    ApplyPanelOpen(!g_open);
-                }
-                g_padToggleHeld = padCombo;
-            }
-
-            const bool wasOpen = g_open;
-            DrawPanel();
-            if (wasOpen && !g_open) {
-                /* Closed with the title-bar X, not the F10 key: flush and put
-                   the system cursor back. */
-                FlushHudValues(true);
-                FlushDisplayValues();
-                FlushVisualValues(true);
-                SetCursorVisible(true);
-            }
-            ImGui::Render();
-
-            device->SetVertexDeclaration(NULL);
-            device->SetPixelShader(NULL);
-            ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
-            if (g_open) {
-                ImGuiIO& io = ImGui::GetIO();
-                const ImVec2 mp = io.MousePos;
-                if (mp.x > -100000.0f && mp.y > -100000.0f &&
-                    mp.x < io.DisplaySize.x + 64.0f &&
-                    mp.y < io.DisplaySize.y + 64.0f) {
-                    DrawPanelCursor(device, mp, g_uiScale > 1.0f ? g_uiScale : 1.0f);
-                }
-            }
-        }
+        g_device = device;
+        RunPanelFrame(window, NULL);
     }
-
     if (!g_realPresent) {
         return D3DERR_INVALIDCALL;
     }
     return g_realPresent(device, source, dest, window, dirty);
+}
+
+/* ---- Direct3D 10 path ------------------------------------------------------
+   Only installed when the game is actually going to run its D3D10 renderer
+   (-d3d10 or AllowD3D10=True), so a D3D9 run never loads d3d10.dll or dxgi.dll
+   or installs these hooks. display.asi composites its HUD overlay and then
+   calls EEHudGuiRender10 from its own D3D10 Present detour. */
+typedef HRESULT (WINAPI *D3D10CreateDevicePanelFn)(
+    IDXGIAdapter*, D3D10_DRIVER_TYPE, HMODULE, UINT, UINT, ID3D10Device**);
+typedef HRESULT (WINAPI *CreateDXGIFactoryPanelFn)(REFIID, void**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateSwapChainPanelFn)(
+    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+
+D3D10CreateDevicePanelFn g_realD3D10CreateDevice = NULL;
+CreateDXGIFactoryPanelFn g_realCreateDXGIFactory10 = NULL;
+CreateSwapChainPanelFn g_realCreateSwapChain10 = NULL;
+
+HRESULT WINAPI D3D10CreateDevicePanelDetour(IDXGIAdapter* adapter,
+                                            D3D10_DRIVER_TYPE driverType,
+                                            HMODULE software, UINT flags,
+                                            UINT sdkVersion,
+                                            ID3D10Device** device) {
+    if (!g_realD3D10CreateDevice) {
+        return E_FAIL;
+    }
+    const HRESULT result = g_realD3D10CreateDevice(adapter, driverType,
+                                                   software, flags, sdkVersion,
+                                                   device);
+    if (SUCCEEDED(result) && device && *device) {
+        /* The game creates and releases a probe device first; remember the
+           latest one, and prefer the device passed to CreateSwapChain below
+           when the real swap chain is created. */
+        if (g_lastDevice10 != *device) {
+            if (g_lastDevice10) {
+                g_lastDevice10->Release();
+            }
+            g_lastDevice10 = *device;
+            g_lastDevice10->AddRef();
+        }
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE CreateSwapChainPanelDetour(
+    IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** swapChain) {
+    if (!g_realCreateSwapChain10) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    const HRESULT result = g_realCreateSwapChain10(factory, device, desc,
+                                                    swapChain);
+    if (SUCCEEDED(result) && swapChain && *swapChain) {
+        if (g_swapChain10 != *swapChain) {
+            if (g_swapChain10) {
+                g_swapChain10->Release();
+            }
+            g_swapChain10 = *swapChain;
+            g_swapChain10->AddRef();
+        }
+        /* The IUnknown* DXGI receives in CreateSwapChain is not the
+           ID3D10Device pointer the game calls (under ReShade it is the inner
+           device pointer, 0x10 before the wrapper). Draw through the device
+           returned by D3D10CreateDevice, which is the one the engine and
+           display.asi use. */
+        ID3D10Device* activeDevice = g_lastDevice10;
+        if (!activeDevice) {
+            activeDevice = (ID3D10Device*)device;
+        }
+        if (activeDevice && g_device10 != activeDevice) {
+            if (g_device10) {
+                g_device10->Release();
+            }
+            g_device10 = activeDevice;
+            g_device10->AddRef();
+        }
+        g_backend = kPanelBackendDx10;
+        if (desc && desc->OutputWindow) {
+            g_d3d10PanelWindow = desc->OutputWindow;
+        }
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            Log(EE_LEVEL_INFO, "hudgui: D3D10 swap chain %08X %ux%u %s "
+                "(device %08X, window %08X); the panel renders from display's "
+                "D3D10 Present", (unsigned)(uintptr_t)*swapChain,
+                desc ? desc->BufferDesc.Width : 0u,
+                desc ? desc->BufferDesc.Height : 0u,
+                (desc && desc->Windowed) ? "windowed" : "fullscreen",
+                (unsigned)(uintptr_t)activeDevice,
+                (unsigned)(uintptr_t)g_d3d10PanelWindow);
+        }
+    }
+    return result;
+}
+
+HRESULT WINAPI CreateDXGIFactoryPanelDetour(REFIID riid, void** factory) {
+    if (!g_realCreateDXGIFactory10) {
+        return E_FAIL;
+    }
+    const HRESULT result = g_realCreateDXGIFactory10(riid, factory);
+    if (SUCCEEDED(result) && factory && *factory) {
+        void** vtable = *(void***)*factory;
+        if (vtable && vtable[10] != (void*)&CreateSwapChainPanelDetour) {
+            void* previous = hook::PatchVtable(
+                vtable, 10, (void*)&CreateSwapChainPanelDetour);
+            if (previous) {
+                g_realCreateSwapChain10 = (CreateSwapChainPanelFn)previous;
+                Log(EE_LEVEL_INFO, "hudgui: DXGI CreateSwapChain hooked for the "
+                    "D3D10 panel");
+            }
+        }
+    }
+    return result;
+}
+
+bool CommandLineMentionsD3D10Panel() {
+    const char* commandLine = GetCommandLineA();
+    if (!commandLine) {
+        return false;
+    }
+    for (const char* p = commandLine; *p; ++p) {
+        if (_strnicmp(p, "d3d10", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WantsD3D10Panel() {
+    if (CommandLineMentionsD3D10Panel()) {
+        return true;
+    }
+    char documents[MAX_PATH] = { 0 };
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
+        return false;
+    }
+    char path[MAX_PATH];
+    sprintf_s(path, sizeof(path),
+              "%s\\My Games\\UnrealEngine3\\MonkeyGame\\Config\\MonkeyEngine.ini",
+              documents);
+    char value[32] = { 0 };
+    GetPrivateProfileStringA("SystemSettings", "AllowD3D10", "", value,
+                             sizeof(value), path);
+    if (!value[0]) {
+        return false;
+    }
+    return !(_stricmp(value, "false") == 0 || strcmp(value, "0") == 0);
 }
 
 } // namespace
@@ -2504,6 +3311,42 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
             "- the game will keep reading the gamepad while the panel is open");
     }
 
+    if (WantsD3D10Panel()) {
+        void* previousFactory = hook::PatchDelayIat(
+            mainModule, "dxgi.dll", "CreateDXGIFactory",
+            (void*)&CreateDXGIFactoryPanelDetour);
+        void* previousDevice = hook::PatchDelayIat(
+            mainModule, "d3d10.dll", "D3D10CreateDevice",
+            (void*)&D3D10CreateDevicePanelDetour);
+        g_realCreateDXGIFactory10 = (CreateDXGIFactoryPanelFn)previousFactory;
+        g_realD3D10CreateDevice = (D3D10CreateDevicePanelFn)previousDevice;
+        if (!g_realCreateDXGIFactory10) {
+            HMODULE dxgi = GetModuleHandleA("dxgi.dll");
+            if (!dxgi) {
+                dxgi = LoadLibraryA("dxgi.dll");
+            }
+            g_realCreateDXGIFactory10 = (CreateDXGIFactoryPanelFn)(dxgi
+                ? GetProcAddress(dxgi, "CreateDXGIFactory") : NULL);
+        }
+        if (!g_realD3D10CreateDevice) {
+            HMODULE d3d10 = GetModuleHandleA("d3d10.dll");
+            if (!d3d10) {
+                d3d10 = LoadLibraryA("d3d10.dll");
+            }
+            g_realD3D10CreateDevice = (D3D10CreateDevicePanelFn)(d3d10
+                ? GetProcAddress(d3d10, "D3D10CreateDevice") : NULL);
+        }
+        if (!g_realCreateDXGIFactory10 || !g_realD3D10CreateDevice) {
+            Log(EE_LEVEL_ERROR, "hudgui: D3D10 or DXGI entry points not found "
+                "- no panel on the D3D10 path");
+            return 0;
+        }
+        Log(EE_LEVEL_INFO, "hudgui: D3D10 panel armed (AllowD3D10 / -d3d10); "
+            "panel enabled, toggle key %02X, scale %u%%, editing %s",
+            g_settings.toggleKey, g_settings.uiScale, g_hudIniPath.c_str());
+        return 1;
+    }
+
     g_realDirect3DCreate9 = (Direct3DCreate9Fn)hook::PatchIat(
         mainModule, "d3d9.dll", "Direct3DCreate9", (void*)&Direct3DCreate9Detour);
     if (!g_realDirect3DCreate9) {
@@ -2516,4 +3359,13 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         "editing %s", g_settings.toggleKey, g_settings.uiScale,
         g_hudIniPath.c_str());
     return 1;
+}
+
+/* Called by display.asi from its D3D10 swap-chain Present detour, after the
+   HUD overlay composite and before the real Present. */
+extern "C" __declspec(dllexport) void __cdecl EEHudGuiRender10(
+    IDXGISwapChain* swapChain) {
+    if (g_settings.enabled && g_backend == kPanelBackendDx10 && swapChain) {
+        RunPanelFrame(g_d3d10PanelWindow, swapChain);
+    }
 }

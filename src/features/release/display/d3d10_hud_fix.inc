@@ -178,6 +178,7 @@ typedef HRESULT (STDMETHODCALLTYPE *CreateSamplerState10Fn)(
 typedef HRESULT (STDMETHODCALLTYPE *CreateRenderTargetView10Fn)(
     ID3D10Device*, ID3D10Resource*, const D3D10_RENDER_TARGET_VIEW_DESC*,
     ID3D10RenderTargetView**);
+typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
 
 const int kVtable10DrawIndexed            = 8;
 const int kVtable10Draw                   = 9;
@@ -1652,10 +1653,31 @@ void D3D10PerFrameWork() {
     }
 }
 
+/* hudgui.asi exports EEHudGuiRender10 when its D3D10 panel backend is armed.
+   It is called here, after the HUD overlay composite and before the real
+   Present, so the F10 panel always draws over the finished frame. */
+HudGuiRender10Fn ResolveHudGuiRender10() {
+    static HudGuiRender10Fn cached = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        HMODULE hudgui = GetModuleHandleA("hudgui.asi");
+        if (hudgui) {
+            cached = (HudGuiRender10Fn)GetProcAddress(hudgui,
+                                                      "EEHudGuiRender10");
+        }
+    }
+    return cached;
+}
+
 HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
                                               UINT syncInterval, UINT flags) {
     if (!g_inD3D10InternalCall) {
         CompositeD3D10Overlay(swapChain);
+        HudGuiRender10Fn hudGuiRender = ResolveHudGuiRender10();
+        if (hudGuiRender) {
+            hudGuiRender(swapChain);
+        }
         MaintainD3D10WindowStyle();
         D3D10PerFrameWork();
     }
