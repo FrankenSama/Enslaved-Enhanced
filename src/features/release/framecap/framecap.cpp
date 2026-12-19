@@ -37,6 +37,7 @@
    --------------------------------------------------------------------------- */
 #include <windows.h>
 #include <d3d9.h>
+#include <dxgi.h>
 
 #include <float.h>
 #include <math.h>
@@ -55,6 +56,8 @@ const EELoaderApi* g_api = NULL;
 
 const int kVtableCreateDevice = 16;
 const int kVtablePresent = 17;
+const int kVtable10CreateSwapChain = 10;
+const int kVtable10Present = 8;
 
 typedef IDirect3D9* (WINAPI *Direct3DCreate9Fn)(UINT);
 typedef HRESULT (STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9*, UINT,
@@ -64,12 +67,19 @@ typedef HRESULT (STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9*, UINT,
 typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9*, const RECT*,
                                                const RECT*, HWND,
                                                const RGNDATA*);
+typedef HRESULT (WINAPI *CreateDXGIFactoryFn)(REFIID, void**);
+typedef HRESULT (STDMETHODCALLTYPE *CreateSwapChain10Fn)(
+    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+typedef HRESULT (STDMETHODCALLTYPE *Present10Fn)(IDXGISwapChain*, UINT, UINT);
 typedef void* (__stdcall *BinkOpenFn)(const char*, unsigned);
 typedef void (__fastcall *CameraFn)(void*, void*);
 
 Direct3DCreate9Fn g_realDirect3DCreate9 = NULL;
 CreateDeviceFn    g_realCreateDevice = NULL;
 PresentFn         g_realPresent = NULL;
+CreateDXGIFactoryFn  g_realCreateFactory10 = NULL;
+CreateSwapChain10Fn  g_realCreateSwapChain10 = NULL;
+Present10Fn          g_realPresent10 = NULL;
 BinkOpenFn        g_realBinkOpen = NULL;
 CameraFn          g_realCamera = NULL;
 
@@ -509,10 +519,7 @@ void PollManualSettings() {
     }
 }
 
-HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
-                                        const RECT* source,
-                                        const RECT* destination, HWND window,
-                                        const RGNDATA* dirty) {
+void PresentBefore() {
     if (g_settings.enabled) {
         if (g_capOn && g_lastBackEdge.QuadPart) {
             LARGE_INTEGER workNow;
@@ -605,10 +612,9 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
         lastCap = g_capOn;
     }
 
-    const HRESULT presentResult =
-        g_realPresent ? g_realPresent(self, source, destination, window, dirty)
-                      : D3DERR_INVALIDCALL;
+}
 
+void PresentAfter() {
     if (g_settings.enabled && g_capOn) {
         LARGE_INTEGER back;
         QueryPerformanceCounter(&back);
@@ -625,7 +631,75 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
         }
         g_lastBackEdge = back;
     }
+}
+
+HRESULT STDMETHODCALLTYPE PresentDetour(IDirect3DDevice9* self,
+                                        const RECT* source,
+                                        const RECT* destination, HWND window,
+                                        const RGNDATA* dirty) {
+    PresentBefore();
+    const HRESULT presentResult =
+        g_realPresent ? g_realPresent(self, source, destination, window, dirty)
+                      : D3DERR_INVALIDCALL;
+    PresentAfter();
     return presentResult;
+}
+
+HRESULT STDMETHODCALLTYPE Present10Detour(IDXGISwapChain* swapChain,
+                                          UINT syncInterval, UINT flags) {
+    PresentBefore();
+    const HRESULT presentResult =
+        g_realPresent10 ? g_realPresent10(swapChain, syncInterval, flags)
+                        : DXGI_ERROR_INVALID_CALL;
+    PresentAfter();
+    return presentResult;
+}
+
+HRESULT STDMETHODCALLTYPE CreateSwapChain10Detour(
+    IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** swapChain) {
+    if (!g_realCreateSwapChain10) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    const HRESULT result =
+        g_realCreateSwapChain10(factory, device, desc, swapChain);
+    if (SUCCEEDED(result) && swapChain && *swapChain) {
+        void** vtable = *(void***)*swapChain;
+        if (vtable && vtable[kVtable10Present] != (void*)&Present10Detour) {
+            void* previous = hook::PatchVtable(vtable, kVtable10Present,
+                                               (void*)&Present10Detour);
+            if (previous) {
+                g_realPresent10 = (Present10Fn)previous;
+                Log(EE_LEVEL_INFO, "framecap: D3D10 Present hooked (real %p)",
+                    previous);
+            }
+        }
+    }
+    return result;
+}
+
+HRESULT WINAPI CreateDXGIFactoryDetour(REFIID riid, void** factory) {
+    if (!g_realCreateFactory10) {
+        return E_FAIL;
+    }
+    const HRESULT result = g_realCreateFactory10(riid, factory);
+    if (SUCCEEDED(result) && factory && *factory) {
+        void** vtable = *(void***)*factory;
+        if (vtable &&
+            vtable[kVtable10CreateSwapChain] !=
+                (void*)&CreateSwapChain10Detour) {
+            void* previous = hook::PatchVtable(
+                vtable, kVtable10CreateSwapChain,
+                (void*)&CreateSwapChain10Detour);
+            if (previous) {
+                g_realCreateSwapChain10 = (CreateSwapChain10Fn)previous;
+                Log(EE_LEVEL_INFO,
+                    "framecap: DXGI CreateSwapChain hooked for D3D10 (real %p)",
+                    previous);
+            }
+        }
+    }
+    return result;
 }
 
 HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D9* self, UINT adapter,
@@ -828,6 +902,16 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(
         Log(EE_LEVEL_ERROR, "framecap: Direct3DCreate9 is not in the import "
             "table; the cap cannot work");
         return 0;
+    }
+    g_realCreateFactory10 = (CreateDXGIFactoryFn)hook::PatchDelayIat(
+        mainModule, "dxgi.dll", "CreateDXGIFactory",
+        (void*)&CreateDXGIFactoryDetour);
+    if (g_realCreateFactory10) {
+        Log(EE_LEVEL_INFO, "framecap: DXGI CreateDXGIFactory hooked for D3D10 "
+            "Present");
+    } else {
+        Log(EE_LEVEL_WARN, "framecap: CreateDXGIFactory delay import not found; "
+            "the D3D10 Present hook is unavailable");
     }
 
     if (g_settings.softlock) {
