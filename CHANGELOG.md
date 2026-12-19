@@ -3,6 +3,21 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
+## [Unreleased]
+
+### Fixed
+
+- **D3D10 hologram UI follow-up (issue #1, F-252).** The native D3D10 HUD fix now also redirects
+  the depth-tested 3D/hologram UI passes into the LDR overlay, so the Locator/command ring, the
+  Trip Shop / Level Up wheel and the menu holo overlays no longer go through the HDR tonemap.
+  `display.asi` tracks the engine's render target and depth/blend state (`OMSetDepthStencilState`
+  is hooked in addition to `OMSetRenderTargets`/`OMSetBlendState`) and starts the overlay redirect
+  on the engine's `SRC_ALPHA` UI blend states with depth test on / depth write off / no stencil,
+  plus the RGB-only fullscreen UI overlay quad. The early `ONE/ONE`-only additive hologram pass
+  before the main scene pass is left in the HDR target, so its normally overwritten helper meshes
+  do not appear over the world. Still controlled by the existing `[Display] D3D10HudFix` switch
+  (default 1) and armed only for D3D10 runs.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
