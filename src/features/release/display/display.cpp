@@ -1463,9 +1463,11 @@ bool InstallResizeViewportHook() {
      0x0202B984) and validated against the FStaticMeshSceneProxy vtable (RVA
      0x01947CA4) and the element's back-pointer at `+0xdc`.
 
-   - Skeletal meshes: `USkeletalMeshComponent::UpdateLODStatus` (RVA 0x00A33BC0)
+   - Skeletal meshes: `USkeletalMeshComponent::UpdateLODStatus` (RVA 0x00633BC0,
+     absolute VA 0x00A33BC0)
      adds the global `FSystemSettings::SkeletalMeshLODBias` at RVA 0x02034448
-     + 0x60 to the distance-derived LOD index. Its boot value (owner's
+     + 0x60 to the distance-derived LOD index (xref RVA 0x00633C23, absolute VA
+     0x00A33C23). Its boot value (owner's
      MonkeyEngine.ini profile: -1) is captured once on the first Present and the
      slider adds its bias (clamped to -4..+4) live to that base. */
 
