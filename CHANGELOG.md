@@ -7,6 +7,13 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Fixed
 
+- **Level Up wheel label centring.** The selected category label inside the Level Up / Trip Shop
+  wheel (`SHIELD`, `ATTACK`, ...) is raw 1.3 text that the scene centres using its unscaled
+  advance width. `hudscale.asi` scaled the glyphs by the canvas factor `k` from the top-left
+  origin without moving the layout box, so at 4K the label drifted right (and slightly down)
+  inside the circle. Centred raw labels are now re-anchored around the screen centre with the
+  same `k`-scaled offset and half-height lift used for other centred frontend lines; left-aligned
+  0.7 node labels are unchanged.
 - **D3D10 hologram UI follow-up (issue #1, F-252).** The native D3D10 HUD fix now also redirects
   the depth-tested 3D/hologram UI passes into the LDR overlay, so the Locator/command ring, the
   Trip Shop / Level Up wheel and the menu holo overlays no longer go through the HDR tonemap.
