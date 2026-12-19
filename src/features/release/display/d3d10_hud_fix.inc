@@ -5,14 +5,22 @@
    tonemap then clips and blooms the HUD bars/menus, which is the overbright
    HUD from issue #1 (F-179..F-182).
 
-   This layer hooks the native D3D10 device's OMSetRenderTargets. When the
-   engine binds a full-size HDR target with no depth (the HUD pass), the draw
-   goes into a transparent LDR (R8G8B8A8_UNORM) overlay target with the
-   engine's own shaders/blend states. The finished overlay is alpha-composited
-   over the swap-chain backbuffer at Present, after the engine's tonemap and
-   final copy, so the HUD is displayed in LDR with the same colours as the
-   D3D9 path. The overlay shaders are precompiled SM4 bytecode below (no
-   runtime shader compilation).
+   The same renderer also draws the depth-tested 3D/hologram UI layers (the
+   locator/command ring, the Trip Shop / Level Up wheel and the menu holo
+   decorations) into the HDR scene target with the scene depth bound, using
+   the same UI blend states. Those passes are caught by their render state
+   (depth test on, depth write off, UI alpha/additive blends) and redirected
+   into the same LDR overlay so they also bypass the HDR tonemap.
+
+   This layer hooks the native D3D10 device's OMSetRenderTargets,
+   OMSetBlendState and OMSetDepthStencilState. When the engine binds a
+   full-size HDR target with no depth (the HUD/canvas pass), or draws the
+   depth-tested UI/hologram states, the draw goes into a transparent LDR
+   (R8G8B8A8_UNORM) overlay target with the engine's own shaders/blend states.
+   The finished overlay is alpha-composited over the swap-chain backbuffer at
+   Present, after the engine's tonemap and final copy, so the HUD/UI is
+   displayed in LDR with the same colours as the D3D9 path. The overlay
+   shaders are precompiled SM4 bytecode below (no runtime shader compilation).
 
    D3D10 is only hooked when the game is actually going to use it (the
    -d3d10 command-line flag or AllowD3D10=True in the user MonkeyEngine.ini),
@@ -141,11 +149,14 @@ typedef void (STDMETHODCALLTYPE *OMSetRenderTargets10Fn)(
     ID3D10DepthStencilView*);
 typedef void (STDMETHODCALLTYPE *OMSetBlendState10Fn)(
     ID3D10Device*, ID3D10BlendState*, const FLOAT[4], UINT);
+typedef void (STDMETHODCALLTYPE *OMSetDepthStencilState10Fn)(
+    ID3D10Device*, ID3D10DepthStencilState*, UINT);
 
-const int kVtable10CreateSwapChain    = 10;
-const int kVtable10Present            = 8;
-const int kVtable10OMSetRenderTargets = 24;
-const int kVtable10OMSetBlendState    = 25;
+const int kVtable10CreateSwapChain        = 10;
+const int kVtable10Present                = 8;
+const int kVtable10OMSetRenderTargets     = 24;
+const int kVtable10OMSetBlendState        = 25;
+const int kVtable10OMSetDepthStencilState = 26;
 
 D3D10CreateDeviceFn g_realD3D10CreateDevice = NULL;
 CreateDXGIFactoryFn g_realD3D10CreateFactory = NULL;
@@ -153,6 +164,7 @@ CreateSwapChain10Fn g_realD3D10CreateSwapChain = NULL;
 Present10Fn g_realD3D10Present = NULL;
 OMSetRenderTargets10Fn g_realD3D10OMSetRenderTargets = NULL;
 OMSetBlendState10Fn g_realD3D10OMSetBlendState = NULL;
+OMSetDepthStencilState10Fn g_realD3D10OMSetDepthStencilState = NULL;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 
@@ -217,6 +229,7 @@ struct D3D10DeviceEntry {
     ID3D10Device* device;
     OMSetRenderTargets10Fn omSetRenderTargets;
     OMSetBlendState10Fn omSetBlendState;
+    OMSetDepthStencilState10Fn omSetDepthStencilState;
     D3D10Overlay overlay;
     bool loggedRedirect;
     /* Original blend state saved while the HUD pass is redirected, so the
@@ -227,11 +240,29 @@ struct D3D10DeviceEntry {
     UINT hudSavedSampleMask;
     bool inHudBlendRedirect;
     bool hudBlendSubstituted;
+    /* Engine render target / state tracking used to recognise the
+       depth-tested 3D/hologram UI passes (locator ring, command ring, Trip
+       Shop / Level Up wheel and menu holo decorations). The engine's target
+       is remembered so the real target can be restored as soon as the state
+       stops matching a UI/hologram draw. */
+    ID3D10RenderTargetView* engineRtv;
+    ID3D10DepthStencilView* engineDsv;
+    bool engineTargetValid;
+    bool engineTargetIsHdrFull;
+    UINT engineTargetWidth;
+    UINT engineTargetHeight;
+    bool trackedBlendValid;
+    D3D10_BLEND_DESC trackedBlendDesc;
+    bool trackedDepthValid;
+    D3D10_DEPTH_STENCIL_DESC trackedDepthDesc;
+    int redirectMode; /* 0 = none, 1 = canvas (no depth), 2 = holo/UI (depth) */
+    bool loggedHoloRedirect;
 };
 bool g_d3d10InHudRedirect = false;
 int g_d3d10BlendLogs = 0;
 
 void EndD3D10HudBlendRedirect(D3D10DeviceEntry* entry);
+void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry);
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -286,6 +317,215 @@ bool DescribeD3D10RTV(ID3D10RenderTargetView* view, UINT* width, UINT* height,
     }
     resource->Release();
     return *width != 0 && *height != 0;
+}
+
+bool DescribeD3D10DSV(ID3D10DepthStencilView* view, UINT* width, UINT* height,
+                      UINT* sampleCount) {
+    *width = 0;
+    *height = 0;
+    *sampleCount = 0;
+    if (!view) {
+        return false;
+    }
+    ID3D10Resource* resource = NULL;
+    view->GetResource(&resource);
+    if (!resource) {
+        return false;
+    }
+    ID3D10Texture2D* texture = NULL;
+    if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D10Texture2D),
+                                           (void**)&texture)) && texture) {
+        D3D10_TEXTURE2D_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        texture->GetDesc(&desc);
+        *width = desc.Width;
+        *height = desc.Height;
+        *sampleCount = desc.SampleDesc.Count;
+        texture->Release();
+    }
+    resource->Release();
+    return *width != 0 && *height != 0;
+}
+
+void FillDefaultD3D10BlendDesc(D3D10_BLEND_DESC* desc) {
+    ZeroMemory(desc, sizeof(*desc));
+    desc->SrcBlend = D3D10_BLEND_ONE;
+    desc->DestBlend = D3D10_BLEND_ZERO;
+    desc->BlendOp = D3D10_BLEND_OP_ADD;
+    desc->SrcBlendAlpha = D3D10_BLEND_ONE;
+    desc->DestBlendAlpha = D3D10_BLEND_ZERO;
+    desc->BlendOpAlpha = D3D10_BLEND_OP_ADD;
+    for (int i = 0; i < 8; ++i) {
+        desc->RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
+    }
+}
+
+void FillDefaultD3D10DepthDesc(D3D10_DEPTH_STENCIL_DESC* desc) {
+    ZeroMemory(desc, sizeof(*desc));
+    desc->DepthEnable = TRUE;
+    desc->DepthWriteMask = D3D10_DEPTH_WRITE_MASK_ALL;
+    desc->DepthFunc = D3D10_COMPARISON_LESS;
+    desc->StencilEnable = FALSE;
+    desc->StencilReadMask = 0xFF;
+    desc->StencilWriteMask = 0xFF;
+    desc->FrontFace.StencilFailOp = D3D10_STENCIL_OP_KEEP;
+    desc->FrontFace.StencilDepthFailOp = D3D10_STENCIL_OP_KEEP;
+    desc->FrontFace.StencilPassOp = D3D10_STENCIL_OP_KEEP;
+    desc->FrontFace.StencilFunc = D3D10_COMPARISON_ALWAYS;
+    desc->BackFace = desc->FrontFace;
+}
+
+/* The engine's 3D/hologram UI passes draw with depth test on, depth write
+   off, LESS_EQUAL depth and no stencil, using the HUD's alpha/additive blend
+   styles (alpha is ignored by the engine: ZERO / ONE). Scene passes use
+   depth writes or stencil and are never matched. ONE/ONE additive states
+   only count once the redirect is already running for the pass (see
+   D3D10TrackedStatesLookLikeUi). */
+bool D3D10BlendLooksLikeUiGeometry(const D3D10_BLEND_DESC& desc,
+                                   bool allowOneOneAdditive) {
+    if (!desc.BlendEnable[0] ||
+        desc.RenderTargetWriteMask[0] != D3D10_COLOR_WRITE_ENABLE_ALL ||
+        desc.BlendOp != D3D10_BLEND_OP_ADD ||
+        desc.BlendOpAlpha != D3D10_BLEND_OP_ADD ||
+        desc.SrcBlendAlpha != D3D10_BLEND_ZERO ||
+        desc.DestBlendAlpha != D3D10_BLEND_ONE) {
+        return false;
+    }
+    const bool alphaOver = desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
+                           desc.DestBlend == D3D10_BLEND_INV_SRC_ALPHA;
+    const bool additiveAlpha = desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
+                               desc.DestBlend == D3D10_BLEND_ONE;
+    if (alphaOver || additiveAlpha) {
+        return true;
+    }
+    return allowOneOneAdditive &&
+           desc.SrcBlend == D3D10_BLEND_ONE &&
+           desc.DestBlend == D3D10_BLEND_ONE;
+}
+
+/* Full-screen UI/menu overlay quads (for example the Trip Shop backdrop tint)
+   use SRC_ALPHA / INV_SRC_ALPHA with ZERO / ONE alpha and an RGB-only write
+   mask, with depth testing off. The overlay twin accumulates coverage in the
+   alpha channel so the quad composites correctly over the backbuffer. */
+bool D3D10BlendLooksLikeUiFullscreenOverlay(const D3D10_BLEND_DESC& desc) {
+    const UINT rgbMask = D3D10_COLOR_WRITE_ENABLE_RED |
+                         D3D10_COLOR_WRITE_ENABLE_GREEN |
+                         D3D10_COLOR_WRITE_ENABLE_BLUE;
+    if (!desc.BlendEnable[0] || desc.RenderTargetWriteMask[0] != rgbMask) {
+        return false;
+    }
+    if (desc.BlendOp != D3D10_BLEND_OP_ADD ||
+        desc.BlendOpAlpha != D3D10_BLEND_OP_ADD) {
+        return false;
+    }
+    if (desc.SrcBlendAlpha != D3D10_BLEND_ZERO ||
+        desc.DestBlendAlpha != D3D10_BLEND_ONE) {
+        return false;
+    }
+    return desc.SrcBlend == D3D10_BLEND_SRC_ALPHA &&
+           desc.DestBlend == D3D10_BLEND_INV_SRC_ALPHA;
+}
+
+bool D3D10DepthLooksLikeUiGeometry(const D3D10_DEPTH_STENCIL_DESC& desc) {
+    return desc.DepthEnable &&
+           desc.DepthWriteMask == D3D10_DEPTH_WRITE_MASK_ZERO &&
+           desc.DepthFunc == D3D10_COMPARISON_LESS_EQUAL &&
+           !desc.StencilEnable;
+}
+
+/* True when the tracked state belongs to a depth-tested UI/hologram pass
+   that is safe to redirect. Passes that only use ONE/ONE additive blending
+   (C7B4) are not started on that state alone: the game draws some early
+   scene hologram/water helper meshes with the same additive state before
+   the main scene pass, and those are normally overwritten by the scene.
+   The real UI passes switch to a SRC_ALPHA blend (alpha over or
+   SRC_ALPHA/ONE additive), which starts the redirect; once active the
+   whole pass (including ONE/ONE additive layers) stays on the overlay. */
+bool D3D10TrackedStatesLookLikeUi(const D3D10DeviceEntry* entry,
+                                  bool alreadyRedirected) {
+    if (!entry->trackedBlendValid || !entry->trackedDepthValid) {
+        return false;
+    }
+    if (D3D10DepthLooksLikeUiGeometry(entry->trackedDepthDesc)) {
+        return D3D10BlendLooksLikeUiGeometry(entry->trackedBlendDesc,
+                                             alreadyRedirected);
+    }
+    if (!entry->trackedDepthDesc.DepthEnable &&
+        !entry->trackedDepthDesc.StencilEnable &&
+        D3D10BlendLooksLikeUiFullscreenOverlay(entry->trackedBlendDesc)) {
+        return true;
+    }
+    return false;
+}
+
+void ReleaseD3D10EngineTarget(D3D10DeviceEntry* entry) {
+    if (entry->engineRtv) {
+        entry->engineRtv->Release();
+        entry->engineRtv = NULL;
+    }
+    if (entry->engineDsv) {
+        entry->engineDsv->Release();
+        entry->engineDsv = NULL;
+    }
+    entry->engineTargetValid = false;
+    entry->engineTargetIsHdrFull = false;
+    entry->engineTargetWidth = 0;
+    entry->engineTargetHeight = 0;
+}
+
+void RecordD3D10EngineTarget(D3D10DeviceEntry* entry, UINT numViews,
+                             ID3D10RenderTargetView* const* renderTargets,
+                             ID3D10DepthStencilView* depthStencil) {
+    ReleaseD3D10EngineTarget(entry);
+    entry->engineTargetValid = true;
+    if (numViews >= 1 && renderTargets && renderTargets[0]) {
+        entry->engineRtv = renderTargets[0];
+        entry->engineRtv->AddRef();
+    }
+    if (depthStencil) {
+        entry->engineDsv = depthStencil;
+        entry->engineDsv->AddRef();
+    }
+    if (numViews == 1 && entry->engineRtv) {
+        UINT width = 0;
+        UINT height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        if (DescribeD3D10RTV(entry->engineRtv, &width, &height, &format) &&
+            format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+            width >= 640 && height >= 360) {
+            entry->engineTargetIsHdrFull = true;
+            entry->engineTargetWidth = width;
+            entry->engineTargetHeight = height;
+        }
+    }
+}
+
+ID3D10DepthStencilView* D3D10CompatibleOverlayDsv(D3D10DeviceEntry* entry) {
+    if (!entry->engineDsv) {
+        return NULL;
+    }
+    UINT width = 0;
+    UINT height = 0;
+    UINT samples = 0;
+    if (DescribeD3D10DSV(entry->engineDsv, &width, &height, &samples) &&
+        width == entry->overlay.width && height == entry->overlay.height &&
+        samples <= 1) {
+        return entry->engineDsv;
+    }
+    return NULL;
+}
+
+bool PrepareD3D10OverlayForFrame(D3D10DeviceEntry* entry) {
+    D3D10Overlay& overlay = entry->overlay;
+    if (overlay.usedThisFrame) {
+        return true;
+    }
+    const FLOAT clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    g_inD3D10InternalCall = true;
+    entry->device->ClearRenderTargetView(overlay.rtv, clear);
+    g_inD3D10InternalCall = false;
+    overlay.usedThisFrame = true;
+    return true;
 }
 
 void ReleaseD3D10OverlayTargets(D3D10Overlay& overlay) {
@@ -619,6 +859,8 @@ void CompositeD3D10Overlay(IDXGISwapChain* swapChain) {
     if (entry->inHudBlendRedirect) {
         EndD3D10HudBlendRedirect(entry);
     }
+    entry->redirectMode = 0;
+    ReleaseD3D10EngineTarget(entry);
     g_d3d10InHudRedirect = false;
 
     if (!g_loggedD3D10OverlayComposite) {
@@ -752,6 +994,49 @@ void EndD3D10HudBlendRedirect(D3D10DeviceEntry* entry) {
     entry->hudBlendSubstituted = false;
 }
 
+void BeginD3D10HoloRedirect(D3D10DeviceEntry* entry) {
+    D3D10Overlay& overlay = entry->overlay;
+    ID3D10DepthStencilView* dsv = D3D10CompatibleOverlayDsv(entry);
+    if (!entry->loggedHoloRedirect) {
+        entry->loggedHoloRedirect = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: redirected the HDR "
+            "depth-tested UI/hologram passes (%ux%u) to the LDR overlay",
+            overlay.width, overlay.height);
+    }
+    if (!entry->inHudBlendRedirect) {
+        BeginD3D10HudBlendRedirect(entry);
+    }
+    entry->redirectMode = 2;
+    entry->omSetRenderTargets(entry->device, 1, &overlay.rtv, dsv);
+}
+
+void EndD3D10HoloRedirect(D3D10DeviceEntry* entry) {
+    if (entry->inHudBlendRedirect) {
+        EndD3D10HudBlendRedirect(entry);
+    }
+    entry->redirectMode = 0;
+    entry->omSetRenderTargets(entry->device, 1, &entry->engineRtv,
+                              entry->engineDsv);
+}
+
+void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry) {
+    if (g_inD3D10InternalCall || entry->redirectMode == 1) {
+        return;
+    }
+    const bool eligible = entry->engineTargetValid &&
+        entry->engineTargetIsHdrFull && entry->engineDsv != NULL &&
+        D3D10TrackedStatesLookLikeUi(entry, entry->redirectMode == 2);
+    if (eligible && entry->redirectMode == 0) {
+        if (EnsureD3D10Overlay(entry, entry->engineTargetWidth,
+                               entry->engineTargetHeight)) {
+            PrepareD3D10OverlayForFrame(entry);
+            BeginD3D10HoloRedirect(entry);
+        }
+    } else if (!eligible && entry->redirectMode == 2) {
+        EndD3D10HoloRedirect(entry);
+    }
+}
+
 void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
     ID3D10Device* device, UINT numViews,
     ID3D10RenderTargetView* const* renderTargets,
@@ -764,43 +1049,58 @@ void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
         }
         return;
     }
-    if (!g_inD3D10InternalCall) {
-        if (numViews == 1 && renderTargets && renderTargets[0] && !depthStencil) {
-            UINT width = 0;
-            UINT height = 0;
-            DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-            if (DescribeD3D10RTV(renderTargets[0], &width, &height, &format) &&
-                format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-                width >= 640 && height >= 360 &&
-                EnsureD3D10Overlay(entry, width, height)) {
-                if (!entry->inHudBlendRedirect) {
-                    BeginD3D10HudBlendRedirect(entry);
+    if (g_inD3D10InternalCall) {
+        entry->omSetRenderTargets(device, numViews, renderTargets, depthStencil);
+        return;
+    }
+    if (numViews == 1 && renderTargets && renderTargets[0] && !depthStencil) {
+        UINT width = 0;
+        UINT height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        if (DescribeD3D10RTV(renderTargets[0], &width, &height, &format) &&
+            format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+            width >= 640 && height >= 360 &&
+            EnsureD3D10Overlay(entry, width, height)) {
+            if (entry->redirectMode == 2) {
+                if (entry->inHudBlendRedirect) {
+                    EndD3D10HudBlendRedirect(entry);
                 }
-                g_d3d10InHudRedirect = true;
-                D3D10Overlay& overlay = entry->overlay;
-                if (!overlay.usedThisFrame) {
-                    const FLOAT clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                    g_inD3D10InternalCall = true;
-                    device->ClearRenderTargetView(overlay.rtv, clear);
-                    g_inD3D10InternalCall = false;
-                    overlay.usedThisFrame = true;
-                    if (!entry->loggedRedirect) {
-                        entry->loggedRedirect = true;
-                        Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: redirected the "
-                            "HDR no-depth canvas pass (%ux%u) to the LDR overlay",
-                            width, height);
-                    }
-                }
-                g_inD3D10InternalCall = true;
-                entry->omSetRenderTargets(device, 1, &overlay.rtv, NULL);
-                g_inD3D10InternalCall = false;
-                return;
+                entry->redirectMode = 0;
             }
+            if (!entry->inHudBlendRedirect) {
+                BeginD3D10HudBlendRedirect(entry);
+            }
+            g_d3d10InHudRedirect = true;
+            entry->redirectMode = 1;
+            ReleaseD3D10EngineTarget(entry);
+            D3D10Overlay& overlay = entry->overlay;
+            if (!overlay.usedThisFrame) {
+                PrepareD3D10OverlayForFrame(entry);
+                if (!entry->loggedRedirect) {
+                    entry->loggedRedirect = true;
+                    Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: redirected the "
+                        "HDR no-depth canvas pass (%ux%u) to the LDR overlay",
+                        width, height);
+                }
+            }
+            entry->omSetRenderTargets(device, 1, &overlay.rtv, NULL);
+            return;
         }
-        if (entry->inHudBlendRedirect) {
-            EndD3D10HudBlendRedirect(entry);
-        }
-        g_d3d10InHudRedirect = false;
+    }
+    if (entry->inHudBlendRedirect) {
+        EndD3D10HudBlendRedirect(entry);
+    }
+    entry->redirectMode = 0;
+    g_d3d10InHudRedirect = false;
+    RecordD3D10EngineTarget(entry, numViews, renderTargets, depthStencil);
+    if (entry->engineTargetValid && entry->engineTargetIsHdrFull &&
+        entry->engineDsv != NULL &&
+        D3D10TrackedStatesLookLikeUi(entry, false) &&
+        EnsureD3D10Overlay(entry, entry->engineTargetWidth,
+                           entry->engineTargetHeight)) {
+        PrepareD3D10OverlayForFrame(entry);
+        BeginD3D10HoloRedirect(entry);
+        return;
     }
     entry->omSetRenderTargets(device, numViews, renderTargets, depthStencil);
 }
@@ -814,6 +1114,15 @@ void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
             g_realD3D10OMSetBlendState(device, blendState, blendFactor, sampleMask);
         }
         return;
+    }
+    if (!g_inD3D10InternalCall) {
+        if (blendState) {
+            ZeroMemory(&entry->trackedBlendDesc, sizeof(entry->trackedBlendDesc));
+            blendState->GetDesc(&entry->trackedBlendDesc);
+        } else {
+            FillDefaultD3D10BlendDesc(&entry->trackedBlendDesc);
+        }
+        entry->trackedBlendValid = true;
     }
     if (entry->inHudBlendRedirect && !g_inD3D10InternalCall) {
         if (entry->hudSavedBlend) {
@@ -837,9 +1146,37 @@ void STDMETHODCALLTYPE D3D10OMSetBlendStateDetour(
             entry->hudBlendSubstituted = false;
             entry->omSetBlendState(device, blendState, blendFactor, sampleMask);
         }
+        UpdateD3D10HoloRedirect(entry);
         return;
     }
     entry->omSetBlendState(device, blendState, blendFactor, sampleMask);
+    if (!g_inD3D10InternalCall) {
+        UpdateD3D10HoloRedirect(entry);
+    }
+}
+
+void STDMETHODCALLTYPE D3D10OMSetDepthStencilStateDetour(
+    ID3D10Device* device, ID3D10DepthStencilState* depthState, UINT stencilRef) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (!entry || !entry->omSetDepthStencilState) {
+        if (g_realD3D10OMSetDepthStencilState) {
+            g_realD3D10OMSetDepthStencilState(device, depthState, stencilRef);
+        }
+        return;
+    }
+    if (!g_inD3D10InternalCall) {
+        if (depthState) {
+            ZeroMemory(&entry->trackedDepthDesc, sizeof(entry->trackedDepthDesc));
+            depthState->GetDesc(&entry->trackedDepthDesc);
+        } else {
+            FillDefaultD3D10DepthDesc(&entry->trackedDepthDesc);
+        }
+        entry->trackedDepthValid = true;
+    }
+    entry->omSetDepthStencilState(device, depthState, stencilRef);
+    if (!g_inD3D10InternalCall) {
+        UpdateD3D10HoloRedirect(entry);
+    }
 }
 
 HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
@@ -892,6 +1229,12 @@ void HookD3D10Device(ID3D10Device* device) {
         (void*)&D3D10OMSetBlendStateDetour, "OMSetBlendState");
     if (entry->omSetBlendState) {
         g_realD3D10OMSetBlendState = entry->omSetBlendState;
+    }
+    entry->omSetDepthStencilState = (OMSetDepthStencilState10Fn)InstallD3D10InlineHook(
+        vtable[kVtable10OMSetDepthStencilState],
+        (void*)&D3D10OMSetDepthStencilStateDetour, "OMSetDepthStencilState");
+    if (entry->omSetDepthStencilState) {
+        g_realD3D10OMSetDepthStencilState = entry->omSetDepthStencilState;
     }
 }
 
@@ -975,5 +1318,6 @@ void InstallD3D10HudFix() {
         return;
     }
     Log(EE_LEVEL_INFO, "display: D3D10 HUD fix armed (AllowD3D10 / -d3d10): "
-        "HDR canvas pass redirected to an LDR overlay and composited after tonemap");
+        "HDR canvas and depth-tested UI/hologram passes redirected to an LDR "
+        "overlay and composited after tonemap");
 }
