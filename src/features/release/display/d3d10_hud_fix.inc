@@ -195,6 +195,10 @@ Draw10Fn g_realD3D10Draw = NULL;
 CheckMultisampleQualityLevels10Fn g_realD3D10CheckMsaa = NULL;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
+HWND g_d3d10SwapWindow = NULL;
+unsigned g_d3d10SwapWidth = 0;
+unsigned g_d3d10SwapHeight = 0;
+unsigned g_d3d10SwapCount = 0;
 
 struct D3D10Overlay {
     ID3D10Texture2D* texture;         /* overlay RTV texture (1x or MSAA) */
@@ -1428,20 +1432,142 @@ void STDMETHODCALLTYPE D3D10OMSetDepthStencilStateDetour(
     }
 }
 
+void MaintainD3D10WindowStyle() {
+    HWND window = g_d3d10SwapWindow;
+    if (!g_settings.enabled || !window || !g_activeWidth || !g_activeHeight ||
+        IsIconic(window)) {
+        return;
+    }
+    if (WantsBorderless() && g_activeWindowed) {
+        RECT target;
+        RECT current;
+        const LONG style = GetWindowLongA(window, GWL_STYLE);
+        const bool styleWrong = (style & WS_POPUP) == 0 ||
+                                (style & WS_CAPTION) != 0 ||
+                                (style & WS_THICKFRAME) != 0;
+        const bool rectWrong = !MonitorRect(window, &target) ||
+            !GetWindowRect(window, &current) ||
+            current.left != target.left || current.top != target.top ||
+            (current.right - current.left) != (target.right - target.left) ||
+            (current.bottom - current.top) != (target.bottom - target.top);
+        if (styleWrong || rectWrong) {
+            ApplyBorderlessStyle(window, WindowOutputWidth(), WindowOutputHeight());
+        }
+    } else if (g_settings.fullscreen == 0 && g_activeWindowed) {
+        static DWORD lastWindowCheck = 0;
+        const DWORD now = GetTickCount();
+        if (now - lastWindowCheck > 1000) {
+            lastWindowCheck = now;
+            RECT client;
+            const LONG style = GetWindowLongA(window, GWL_STYLE);
+            const bool frameWrong = (style & WS_POPUP) != 0 ||
+                                    (style & WS_CAPTION) == 0;
+            const bool sizeWrong = !GetClientRect(window, &client) ||
+                (unsigned)(client.right - client.left) != WindowOutputWidth() ||
+                (unsigned)(client.bottom - client.top) != WindowOutputHeight();
+            if (frameWrong || sizeWrong) {
+                ApplyWindowedStyle(window, WindowOutputWidth(), WindowOutputHeight());
+            }
+        }
+    }
+}
+
+bool AdjustD3D10SwapChainDesc(DXGI_SWAP_CHAIN_DESC* desc, const char* where) {
+    if (!desc || !g_settings.enabled) {
+        return false;
+    }
+    const DXGI_SWAP_CHAIN_DESC original = *desc;
+    bool changed = false;
+    if (g_autoBorderless) {
+        if (!desc->Windowed) {
+            desc->Windowed = TRUE;
+            changed = true;
+        }
+    } else if (g_settings.fullscreen >= 0) {
+        const BOOL want = g_settings.fullscreen ? FALSE : TRUE;
+        if (desc->Windowed != want) {
+            desc->Windowed = want;
+            changed = true;
+        }
+    }
+    const bool fullscreen = desc->Windowed == FALSE;
+    const unsigned wantWidth = fullscreen ? g_effectiveWidth : g_settings.width;
+    const unsigned wantHeight = fullscreen ? g_effectiveHeight : g_settings.height;
+    if (wantWidth > 0 && wantHeight > 0) {
+        if (desc->BufferDesc.Width != wantWidth ||
+            desc->BufferDesc.Height != wantHeight) {
+            desc->BufferDesc.Width = wantWidth;
+            desc->BufferDesc.Height = wantHeight;
+            changed = true;
+        }
+    }
+    if (!fullscreen) {
+        if (desc->BufferDesc.RefreshRate.Numerator != 0 ||
+            desc->BufferDesc.RefreshRate.Denominator != 0) {
+            desc->BufferDesc.RefreshRate.Numerator = 0;
+            desc->BufferDesc.RefreshRate.Denominator = 0;
+            changed = true;
+        }
+    } else if (g_settings.refreshHz > 0 &&
+               desc->BufferDesc.RefreshRate.Numerator != g_settings.refreshHz) {
+        desc->BufferDesc.RefreshRate.Numerator = g_settings.refreshHz;
+        desc->BufferDesc.RefreshRate.Denominator = 1;
+        changed = true;
+    }
+    g_activeWindowed = desc->Windowed != FALSE;
+    g_activeWidth = desc->BufferDesc.Width;
+    g_activeHeight = desc->BufferDesc.Height;
+    g_outputWidth = desc->BufferDesc.Width;
+    g_outputHeight = desc->BufferDesc.Height;
+    g_d3d10SwapWindow = desc->OutputWindow;
+    g_d3d10SwapWidth = desc->BufferDesc.Width;
+    g_d3d10SwapHeight = desc->BufferDesc.Height;
+    g_d3d10SwapCount = desc->BufferCount;
+    Log(EE_LEVEL_INFO,
+        "display: D3D10 %s: %ux%u fmt=%u %s refresh=%u/%u count=%u "
+        "sample=%ux%u swap=%u flags=%08X window=%04X -> %ux%u %s "
+        "refresh=%u/%u",
+        where, original.BufferDesc.Width, original.BufferDesc.Height,
+        (unsigned)original.BufferDesc.Format,
+        original.Windowed ? "windowed" : "fullscreen",
+        original.BufferDesc.RefreshRate.Numerator,
+        original.BufferDesc.RefreshRate.Denominator, original.BufferCount,
+        original.SampleDesc.Count, original.SampleDesc.Quality,
+        (unsigned)original.SwapEffect, (unsigned)original.Flags,
+        (unsigned)(uintptr_t)original.OutputWindow,
+        desc->BufferDesc.Width, desc->BufferDesc.Height,
+        desc->Windowed ? "windowed" : "fullscreen",
+        desc->BufferDesc.RefreshRate.Numerator,
+        desc->BufferDesc.RefreshRate.Denominator);
+    return changed;
+}
+
 HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
                                               UINT syncInterval, UINT flags) {
     if (!g_inD3D10InternalCall) {
         CompositeD3D10Overlay(swapChain);
+        MaintainD3D10WindowStyle();
     }
     if (!g_realD3D10Present) {
         return DXGI_ERROR_INVALID_CALL;
     }
-    return g_realD3D10Present(swapChain, syncInterval, flags);
+    UINT interval = syncInterval;
+    if (g_settings.enabled && g_settings.vsync >= 0) {
+        interval = g_settings.vsync ? 1u : 0u;
+    }
+    static bool loggedInterval = false;
+    if (!loggedInterval) {
+        loggedInterval = true;
+        Log(EE_LEVEL_INFO, "display: D3D10 Present: sync interval %u -> %u "
+            "(VSync=%d)", syncInterval, interval, g_settings.vsync);
+    }
+    return g_realD3D10Present(swapChain, interval, flags);
 }
 
 HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
     IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
     IDXGISwapChain** swapChain) {
+    AdjustD3D10SwapChainDesc(desc, "swap chain creation");
     const HRESULT result = g_realD3D10CreateSwapChain(factory, device, desc,
                                                        swapChain);
     if (SUCCEEDED(result) && swapChain && *swapChain) {
@@ -1452,6 +1578,15 @@ HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
             if (previous) {
                 g_realD3D10Present = (Present10Fn)previous;
                 Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: swap-chain Present hooked");
+            }
+        }
+        if (g_d3d10SwapWindow && g_activeWindowed) {
+            if (WantsBorderless()) {
+                ApplyBorderlessStyle(g_d3d10SwapWindow, WindowOutputWidth(),
+                                     WindowOutputHeight());
+            } else {
+                ApplyWindowedStyle(g_d3d10SwapWindow, WindowOutputWidth(),
+                                   WindowOutputHeight());
             }
         }
     }
