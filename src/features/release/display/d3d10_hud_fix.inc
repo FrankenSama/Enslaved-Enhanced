@@ -311,6 +311,9 @@ struct D3D10DeviceEntry {
     VSSetSamplers10Fn vsSetSamplers;
     GSSetSamplers10Fn gsSetSamplers;
     ID3D10PixelShader* currentPixelShader;
+    ID3D10SamplerState* shadowCmpSampler; /* comparison sampler for SM4 PCF (s1) */
+    ID3D10SamplerState* psEngineSamplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    bool psShadowSamplerBound;    /* s1 currently overridden with shadowCmpSampler */
     void* eeParamsBuffer;         /* ID3D10Buffer* for EEParams (b3) */
     D3D10Overlay overlay;         /* depth-tested holo/UI overlay (engine MSAA) */
     D3D10Overlay canvasOverlay;   /* depthless HUD/canvas overlay (1x) */
@@ -2456,6 +2459,108 @@ void LogD3D10MsaaCapOnce() {
     }
 }
 
+/* SM4 comparison-sampler PCF. Replacement shadow-projection pixel shaders
+   declare Texture2D ShadowDepthTexture + SamplerComparisonState at s1 and use
+   SampleCmpLevelZero (hardware 2x2 bilinear comparison per tap). The engine
+   binds an ordinary sampler at s1, so while one of those pixel shaders is
+   current we substitute a comparison sampler at s1 and restore the engine
+   sampler when the shader changes. */
+ID3D10PixelShader* g_d3d10ShadowCmpShaders[64];
+unsigned g_d3d10ShadowCmpShaderCount = 0;
+
+bool IsD3D10ShadowCmpShader(ID3D10PixelShader* shader) {
+    if (!shader) {
+        return false;
+    }
+    for (unsigned i = 0; i < g_d3d10ShadowCmpShaderCount; ++i) {
+        if (g_d3d10ShadowCmpShaders[i] == shader) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RegisterD3D10ShadowCmpShader(ID3D10PixelShader* shader) {
+    if (!shader || IsD3D10ShadowCmpShader(shader)) {
+        return;
+    }
+    if (g_d3d10ShadowCmpShaderCount <
+        sizeof(g_d3d10ShadowCmpShaders) / sizeof(g_d3d10ShadowCmpShaders[0])) {
+        g_d3d10ShadowCmpShaders[g_d3d10ShadowCmpShaderCount++] = shader;
+    }
+}
+
+ID3D10SamplerState* ResolveD3D10Sampler(ID3D10Device* device,
+                                        D3D10DeviceEntry* devEntry,
+                                        ID3D10SamplerState* sampler,
+                                        bool* rebuilt);
+
+ID3D10SamplerState* EnsureD3D10ShadowCmpSampler(D3D10DeviceEntry* entry) {
+    if (!entry || !entry->device) {
+        return NULL;
+    }
+    if (entry->shadowCmpSampler) {
+        return entry->shadowCmpSampler;
+    }
+    CreateSamplerState10Fn real = entry->createSamplerState
+        ? entry->createSamplerState : g_realD3D10CreateSamplerState;
+    if (!real) {
+        return NULL;
+    }
+    D3D10_SAMPLER_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    desc.Filter = D3D10_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    desc.AddressU = D3D10_TEXTURE_ADDRESS_CLAMP;
+    desc.AddressV = D3D10_TEXTURE_ADDRESS_CLAMP;
+    desc.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP;
+    desc.MipLODBias = 0.0f;
+    desc.MaxAnisotropy = 1;
+    /* Manual PCF treats texel > reference as lit; D3D compares
+       reference <ComparisonFunc> texel, so LESS matches it exactly. */
+    desc.ComparisonFunc = D3D10_COMPARISON_LESS;
+    desc.BorderColor[0] = 1.0f;
+    desc.BorderColor[1] = 1.0f;
+    desc.BorderColor[2] = 1.0f;
+    desc.BorderColor[3] = 1.0f;
+    desc.MinLOD = 0.0f;
+    desc.MaxLOD = D3D10_FLOAT32_MAX;
+    ID3D10SamplerState* sampler = NULL;
+    if (FAILED(real(entry->device, &desc, &sampler)) || !sampler) {
+        Log(EE_LEVEL_WARN, "display: D3D10 shadow PCF comparison sampler "
+            "creation failed; shadow blobs expect SampleCmpLevelZero");
+        return NULL;
+    }
+    entry->shadowCmpSampler = sampler;
+    Log(EE_LEVEL_INFO, "display: D3D10 shadow PCF comparison sampler active "
+        "(SM4 SampleCmpLevelZero at s1)");
+    return sampler;
+}
+
+void D3D10UpdateShadowCmpSamplerBinding(D3D10DeviceEntry* entry,
+                                        bool useShadowCmp) {
+    if (!entry || !entry->device) {
+        return;
+    }
+    PSSetSamplers10Fn real = entry->psSetSamplers
+        ? entry->psSetSamplers : g_realD3D10PSSetSamplers;
+    if (!real) {
+        return;
+    }
+    if (useShadowCmp) {
+        ID3D10SamplerState* cmp = EnsureD3D10ShadowCmpSampler(entry);
+        if (cmp) {
+            real(entry->device, 1, 1, &cmp);
+            entry->psShadowSamplerBound = true;
+        }
+    } else if (entry->psShadowSamplerBound) {
+        ID3D10SamplerState* engine = ResolveD3D10Sampler(
+            entry->device, entry, entry->psEngineSamplers[1], NULL);
+        entry->psEngineSamplers[1] = engine;
+        real(entry->device, 1, 1, &engine);
+        entry->psShadowSamplerBound = false;
+    }
+}
+
 /* Live sampler state tracking. D3D10 sampler objects are immutable, so a live
    Visuals-tab MipBias change cannot edit an existing sampler. We remember each
    sampler's original descriptor and, when the bias changes, create a replacement
@@ -2618,7 +2723,9 @@ void STDMETHODCALLTYPE D3D10PSSetSamplersDetour(
         return;
     }
     if (!samplers || numSamplers == 0 ||
-        numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT ||
+        startSlot >= D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT ||
+        startSlot + numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
         real(device, startSlot, numSamplers, samplers);
         return;
     }
@@ -2628,6 +2735,20 @@ void STDMETHODCALLTYPE D3D10PSSetSamplersDetour(
         local[i] = ResolveD3D10Sampler(device, entry, samplers[i], NULL);
         if (local[i] != samplers[i]) {
             changed = true;
+        }
+    }
+    if (entry) {
+        for (UINT i = 0; i < numSamplers; ++i) {
+            entry->psEngineSamplers[startSlot + i] = local[i];
+        }
+        if (IsD3D10ShadowCmpShader(entry->currentPixelShader) &&
+            startSlot <= 1 && startSlot + numSamplers > 1) {
+            ID3D10SamplerState* cmp = EnsureD3D10ShadowCmpSampler(entry);
+            if (cmp) {
+                local[1 - startSlot] = cmp;
+                changed = true;
+                entry->psShadowSamplerBound = true;
+            }
         }
     }
     real(device, startSlot, numSamplers, changed ? local : samplers);

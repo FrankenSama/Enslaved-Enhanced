@@ -404,6 +404,10 @@ void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
         return;
     }
     entry->currentPixelShader = shader;
+    /* SM4 comparison-sampler PCF: shadow replacement blobs read the depth
+       texture through SampleCmpLevelZero at s1; substitute our comparison
+       sampler while they are current and restore the engine sampler after. */
+    D3D10UpdateShadowCmpSamplerBinding(entry, IsD3D10ShadowCmpShader(shader));
     if (IsEED3D10ReplacementShader(shader)) {
         ID3D10Buffer* buffer = EnsureD3D10EEParamsBuffer(device, entry);
         if (buffer) {
@@ -501,6 +505,10 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
             if (D3D10ShaderContains(replacement.data(), replacement.size(),
                                     "EE_VisualParams0")) {
                 RegisterD3D10EEPixelShader(*shader, hash);
+            }
+            if (D3D10ShaderContains(replacement.data(), replacement.size(),
+                                    "ShadowDepthSampler")) {
+                RegisterD3D10ShadowCmpShader(*shader);
             }
             if (D3D10ShaderContains(bytecode, length, "ScreenToShadowMatrix") &&
                 D3D10ShaderContains(bytecode, length, "ShadowBufferSize") &&
