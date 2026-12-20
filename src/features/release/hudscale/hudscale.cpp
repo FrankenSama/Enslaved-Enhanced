@@ -6452,13 +6452,44 @@ const char* kMenuProjectionPattern =
     "55 8B EC 83 E4 F0 83 EC 58 56 8B F1 F6 86 8C 00 00 00 01";
 
 typedef void (__fastcall* MenuProjFn)(void*, void*);
+typedef float (__fastcall* MenuViewportDimFn)(void*, void*);
 MenuProjFn g_menuProjOriginal = NULL;
 unsigned   g_menuHFovCalls = 0;
+/* Last 1024x1024 capture object that built its projection (the main-menu
+   reflection camera). Kept so the panel sliders can rebuild its cached
+   projection matrix in place while the menu is already on screen. */
+void* g_menuCaptureSelf = NULL;
+void* g_menuCaptureVtable = NULL;
+void* g_menuCaptureViewport = NULL;
+void* g_menuCaptureViewportVtable = NULL;
+bool  g_menuCaptureIsSquare1024 = false;
+
+void RefreshMenuCaptureProjection();
 
 void __fastcall MenuProjectionDetour(void* self, void* unused) {
     if (!g_settings.enabled) {
         g_menuProjOriginal(self, unused);   /* master switch off: stock FOV */
         return;
+    }
+    /* Remember the main-menu reflection capture (its viewport getters report
+       1024x1024) so slider changes can rebuild the projection live. */
+    __try {
+        void* vp = *(void**)((unsigned char*)self + 0x7c);
+        if (vp) {
+            void** vpt = *(void***)vp;
+            MenuViewportDimFn getW = (MenuViewportDimFn)vpt[0x128 / 4];
+            MenuViewportDimFn getH = (MenuViewportDimFn)vpt[0x124 / 4];
+            const float w = getW(vp, NULL);
+            const float h = getH(vp, NULL);
+            if (w > 1023.0f && w < 1025.0f && h > 1023.0f && h < 1025.0f) {
+                g_menuCaptureSelf = self;
+                g_menuCaptureVtable = *(void**)self;
+                g_menuCaptureViewport = vp;
+                g_menuCaptureViewportVtable = (void*)vpt;
+                g_menuCaptureIsSquare1024 = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     float* fov = (float*)((unsigned char*)self + 0x80);
     float saved = 0.0f;
@@ -6512,6 +6543,29 @@ bool InstallMenuProjectionHook() {
     return true;
 }
 
+void RefreshMenuCaptureProjection() {
+    if (!g_settings.enabled || !g_menuProjOriginal || !g_menuCaptureSelf ||
+        !g_menuCaptureIsSquare1024) {
+        return;
+    }
+    __try {
+        if (*(void**)g_menuCaptureSelf != g_menuCaptureVtable) {
+            g_menuCaptureSelf = NULL;
+            return;
+        }
+        void* vp = *(void**)((unsigned char*)g_menuCaptureSelf + 0x7c);
+        if (vp != g_menuCaptureViewport || *(void**)vp != g_menuCaptureViewportVtable) {
+            g_menuCaptureSelf = NULL;
+            return;
+        }
+        /* Re-run the projection builder on the cached capture object with the
+           live divider, hFOV and face-Y values. */
+        MenuProjectionDetour(g_menuCaptureSelf, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_menuCaptureSelf = NULL;
+    }
+}
+
 extern "C" __declspec(dllexport) float __cdecl EEMenuCaptureGetHFov(void) {
     return g_menuHFov;
 }
@@ -6527,6 +6581,7 @@ extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetHFov(float degrees
         WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath.c_str());
     }
     Log(EE_LEVEL_INFO, "hudscale: menu capture hFOV set to %.2f deg", g_menuHFov);
+    RefreshMenuCaptureProjection();
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEMenuCapturePerMille(void) {
@@ -6549,6 +6604,7 @@ extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetPerMille(int perMi
         WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath.c_str());
     }
     Log(EE_LEVEL_INFO, "hudscale: menu capture divider set to %.6f", g_menuCaptureDivider);
+    RefreshMenuCaptureProjection();
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEMenuCaptureFaceY(void) {
@@ -6566,6 +6622,7 @@ extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetFaceY(int faceY) {
         WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath.c_str());
     }
     Log(EE_LEVEL_INFO, "hudscale: menu face Y offset set to %d", g_menuFaceY);
+    RefreshMenuCaptureProjection();
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderApi* api) {
