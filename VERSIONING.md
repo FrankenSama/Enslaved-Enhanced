@@ -52,7 +52,8 @@ loader/plugin API, the ini keys, and the supported game build.
   AF/MipBias, DXGI fullscreen validation + `SetFullscreenState`/`ResizeBuffers` handling, frame
   cap, F10 panel (embedded SM4 ImGui backend), and the post/bloom/shadow/motion-blur shader stack
   via `shaderinject10` (32-tap procedural PCF across all 12 non-branching shadow permutations +
-  3x3 shadow-mask denoise, 887-blob Specular AA material map); the loader selects D3D10 on every
-  launch. Branch pushed to `origin/dxvk-edition`; not tagged or released; the parity pass is
-  local/uncommitted. See `docs/project/DXVK_RELEASE_READINESS.md` for the remaining gaps
+  4-tap bilinear 3x3-equivalent shadow-mask denoise, 887-blob Specular AA material map); the
+  loader selects D3D10 on every launch. Branch pushed to `origin/dxvk-edition`; not tagged or
+  released; the parity pass (`07464c7`) and 4K performance/shadow-blur follow-up are local,
+  unpushed commits. See `docs/project/DXVK_RELEASE_READINESS.md` for the remaining gaps
   (optional branching-PCF permutations, packaging/QA).
