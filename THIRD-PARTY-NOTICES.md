@@ -20,12 +20,20 @@ copies or substantial portions of the software. `src/third_party/imgui/LICENSE.t
 is that notice, and it ships with this repository and with any build that links
 the panel.
 
-**Release 0.5.0** bundles only Dear ImGui (in `hudgui.asi`), plus this patch's own precompiled
-`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` and the two small
-precompiled SM4 overlay shaders embedded in `display.asi` for the D3D10 HUD fix (original work
+**Release 0.5.0 (main)** bundles Dear ImGui (in `hudgui.asi`), plus this patch's own precompiled
+`ps_3_0` shader replacement blobs under `EnslavedEnhanced\shaderinject` (including `10bit\`) and
+the precompiled SM4 overlay shaders embedded in `display.asi` for the D3D10 HUD fix (original work
 compiled offline from the patch's own HLSL sources; no third-party code). The player release
 carries this notice as `THIRD-PARTY-NOTICES.txt` and the project licence as `LICENSE.txt`. No game
 files are bundled.
+
+**Unreleased DXVK edition (`dxvk-edition` branch)** additionally bundles the unmodified official
+**DXVK 3.2 x32** DLLs (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`; see the DXVK section below) and
+this patch's own precompiled SM4 shader blobs under `EnslavedEnhanced\shaderinject10` (uber post,
+bloom gather, shadow projection, motion blur) plus the embedded SM4 shaders in `hudgui.asi`
+(`hudgui_d3d10_shaders.inc`) and `display.asi` (all original work compiled offline with fxc; no
+third-party shader code). The custom D3D10 ImGui renderer in `hudgui.cpp` is original work and
+does not modify Dear ImGui. ReShade is not bundled.
 
 ## Intel CMAA2 (research source only - not bundled)
 
@@ -48,13 +56,15 @@ source. It is not referenced by any shipped binary.
 
 ## DXVK 3.2 (DXVK edition only)
 
-- **Used by:** `d3d9.dll` and `dxgi.dll` in the DXVK edition, the optional
-  Vulkan translation layer for the D3D9 renderer.
-- **Location:** package root, next to `dinput8.dll`.
+- **Used by:** `dxgi.dll`, `d3d10core.dll` and `d3d11.dll` in the DXVK edition, the Vulkan
+  translation layer for the game's native **D3D10** renderer (the edition ran on D3D9 through
+  DXVK during early research; it now targets D3D10 -> DXVK 3.2 -> Vulkan).
+- **Location:** package root, next to `dinput8.dll` (x32 DLLs).
 - **Licence:** zlib/libpng. Full text below.
 - **Modifications:** none. The DLLs are the official 3.2 x32 release.
-- **Why this version:** 3.2 is the pinned release validated with the game
-  (F-183); the HUD is drawn after tonemap on this path.
+- **Why this version:** 3.2 is the pinned release validated with the game; the D3D10 path was
+  validated with `dxgi.dll` `A5AB119D...`, `d3d10core.dll` `1EAF57A8...`, `d3d11.dll`
+  `7D2AA2EB...` (DXVK 3.2 x32).
 
 ```
                   Copyright (c) 2017 Philip Rebohle
@@ -88,7 +98,9 @@ The DXVK edition carries this notice as `THIRD-PARTY-NOTICES.txt` and as
 
 ## Not bundled
 
-- **ReShade** - linked, never bundled.
-- **DXVK** - not included in the standard (main) release; the DXVK edition
-  bundles the unmodified official 3.2 x32 DLLs with the notice above.
+- **ReShade** - not bundled; optional external Vulkan implicit layer
+  (`C:\ProgramData\ReShade\ReShade32.json`), brings its own licence.
+- **DXVK** - not included in the standard (main) release; the future DXVK edition package bundles
+  the unmodified official 3.2 x32 `dxgi.dll` / `d3d10core.dll` / `d3d11.dll` DLLs with the notice
+  above.
 - **dgVoodoo2** - not used. Its redistribution terms are restrictive.

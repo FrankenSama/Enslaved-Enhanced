@@ -43,4 +43,13 @@ loader/plugin API, the ini keys, and the supported game build.
   D3D10 MSAA cap `D3D10MaxMsaa=1` default), every-frame 1024x1024 water reflections, 10-bit SDR
   output, foliage uncull and Massive-LOD high-detail buildings, Model LOD bias slider, and
   evaluated LOD/streaming/foliage leads closed with no config changes. MSAA (issue #3) is
-  deferred to the Vulkan/DXVK edition.
+  deferred to the Vulkan/DXVK edition. **This is the latest public release** (`main` at
+  `6cd420f`, tag `v0.5.0`; repackaged zip 1,169,941 B SHA-256 `4FB2AE2D...`).
+- **DXVK edition (unreleased, `dxvk-edition` branch; version number not yet assigned)** - built
+  on 0.5.0's feature set with the native **D3D10** renderer -> **DXVK 3.2 x32** -> Vulkan as the
+  new base (no longer the D3D9 renderer through DXVK). The D3D10 port covers the HUD/hologram
+  overlay, display/swapchain/window/borderless/VSync, 10-bit SDR swap chain, SSAA, sampler
+  AF/MipBias, frame cap, F10 panel (embedded SM4 ImGui backend), and the post/bloom/shadow/
+  motion-blur shader stack via `shaderinject10`; the loader selects D3D10 on every launch. It is
+  not packaged, tagged or pushed; see `docs/project/DXVK_RELEASE_READINESS.md` for the open gaps
+  (Specular AA SM4 material map, shadow-mask denoise pass, fullscreen validation, packaging).
