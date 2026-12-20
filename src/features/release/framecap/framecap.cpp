@@ -102,10 +102,14 @@ Settings g_settings = {
     true, std::string("ReleaseClamp1.bik"), 2.0f, 500, 60, 180
 };
 
-bool g_capOn = false;
-unsigned g_capFps = 0;
-bool g_guardArmed = false;
-void* g_guardCamera = NULL;
+/* Written by the camera / Bink threads (guard) and the Present thread (manual
+   lock), read by the Present thread. volatile keeps each access a real load or
+   store; LimitFrame additionally takes one snapshot so a concurrent SetCap can
+   never change the value between its zero check and its division. */
+volatile bool g_capOn = false;
+volatile unsigned g_capFps = 0;
+volatile bool g_guardArmed = false;
+void* volatile g_guardCamera = NULL;
 float g_guardFov = 0.0f;          /* baseline after the arm movie */
 DWORD g_guardStart = 0;
 std::string g_iniPath;
@@ -225,7 +229,8 @@ void ApplyCapState() {
 }
 
 void LimitFrame() {
-    if (!g_capOn || g_capFps == 0) {
+    const unsigned capFps = g_capFps;   /* one read: see g_capFps above */
+    if (!g_capOn || capFps == 0) {
         return;
     }
     if (InterlockedExchange(&g_resetSchedule, 0)) {
@@ -233,7 +238,7 @@ void LimitFrame() {
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    const LONGLONG interval = g_frequency.QuadPart / g_capFps;
+    const LONGLONG interval = g_frequency.QuadPart / capFps;
     const bool fresh = g_nextFrame.QuadPart == 0;
     if (fresh) {
         /* Anchor the grid on this frame but let it present right away; waiting

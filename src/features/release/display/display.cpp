@@ -2581,6 +2581,9 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice9* self,
    stale ini value and the blur returns behind the menu's back. */
 const uintptr_t kRvaEngineMotionBlur = 0x2034474;
 
+bool WriteWholeFile(const char* path, const std::vector<char>& data,
+                    bool createNew);
+
 bool WriteUserIniMotionBlur(bool enabled) {
     char documents[MAX_PATH] = {0};
     if (FAILED(SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, 0, documents))) {
@@ -2614,9 +2617,15 @@ bool WriteUserIniMotionBlur(bool enabled) {
     const char* desired = enabled ? "MotionBlur=True" : "MotionBlur=False";
     const size_t desiredLen = strlen(desired);
     std::vector<char> out;
-    out.reserve(data.size() + 16);
+    out.reserve(data.size() + 32);
     bool inSystemSettings = false;
+    bool found = false;
     bool changed = false;
+    /* Where to add the key if [SystemSettings] has none, and how. */
+    bool sectionSeen = false;
+    size_t insertAt = 0;
+    bool insertNeedsLeadingNewline = false;
+    const char* insertNewline = "\r\n";
     size_t pos = 0;
     while (pos < data.size()) {
         size_t eol = pos;
@@ -2631,9 +2640,18 @@ bool WriteUserIniMotionBlur(bool enabled) {
         if (lineLen >= 1 && data[pos] == '[') {
             inSystemSettings =
                 lineLen == strlen("[SystemSettings]") &&
-                memcmp(data.data() + pos, "[SystemSettings]", lineLen) == 0;
+                _strnicmp(data.data() + pos, "[SystemSettings]", lineLen) == 0;
+            if (inSystemSettings && !sectionSeen) {
+                sectionSeen = true;
+                const size_t copyEnd = (eol < data.size()) ? eol + 1 : data.size();
+                insertAt = out.size() + (copyEnd - pos);
+                insertNeedsLeadingNewline = eol >= data.size();
+                insertNewline = (contentEnd < eol && data[contentEnd] == '\r')
+                                    ? "\r\n" : "\n";
+            }
         } else if (inSystemSettings && lineLen >= 11 &&
                    _strnicmp(data.data() + pos, "MotionBlur=", 11) == 0) {
+            found = true;
             const bool same = lineLen == desiredLen &&
                               strncmp(data.data() + pos, desired,
                                       desiredLen) == 0;
@@ -2654,30 +2672,28 @@ bool WriteUserIniMotionBlur(bool enabled) {
                    data.begin() + (eol < data.size() ? eol + 1 : data.size()));
         pos = (eol < data.size()) ? eol + 1 : data.size();
     }
+    if (!found) {
+        if (!sectionSeen) {
+            /* Not guessing: without a [SystemSettings] section the file is not
+               a MonkeyEngine.ini we understand. Report failure so the caller
+               does not record the setting as synced. */
+            Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini has no "
+                "[SystemSettings] section; motion blur was not persisted");
+            return false;
+        }
+        std::string line;
+        if (insertNeedsLeadingNewline) {
+            line += insertNewline;
+        }
+        line += desired;
+        line += insertNewline;
+        out.insert(out.begin() + insertAt, line.begin(), line.end());
+        changed = true;
+    }
     if (!changed) {
         return true;
     }
-    const DWORD attrs = GetFileAttributesA(path);
-    const bool wasReadOnly = attrs != INVALID_FILE_ATTRIBUTES &&
-                             (attrs & FILE_ATTRIBUTE_READONLY) != 0;
-    if (wasReadOnly) {
-        SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
-    }
-    bool wrote = false;
-    HANDLE w = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
-    if (w != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        if (SetFilePointer(w, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-            WriteFile(w, out.data(), (DWORD)out.size(), &written, NULL) &&
-            written == (DWORD)out.size() && SetEndOfFile(w)) {
-            wrote = true;
-        }
-        CloseHandle(w);
-    }
-    if (wasReadOnly) {
-        SetFileAttributesA(path, attrs);
-    }
+    const bool wrote = WriteWholeFile(path, out, false);
     if (wrote) {
         Log(EE_LEVEL_INFO,
             "display: in-game motion blur %s; persisted to the user "
@@ -2779,38 +2795,66 @@ bool ReadWholeFile(const char* path, std::vector<char>& data) {
     return ok;
 }
 
+/* Writes `data` to a temporary file beside `path`, flushes it, then swaps it
+   in, so a crash or a full disk cannot leave the user's config truncated: the
+   original stays intact until the complete replacement exists. A ReadOnly
+   attribute (the tuned user MonkeyEngine.ini is ReadOnly on purpose) is
+   cleared for the swap and put back afterwards, including on failure.
+   createNew refuses to touch a file that already exists. */
 bool WriteWholeFile(const char* path, const std::vector<char>& data,
                     bool createNew) {
-    DWORD attrs = GetFileAttributesA(path);
+    const DWORD attrs = GetFileAttributesA(path);
     const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
     if (createNew && existed) {
         return false;
     }
-    const bool wasReadOnly =
-        existed && (attrs & FILE_ATTRIBUTE_READONLY) != 0;
-    if (wasReadOnly) {
-        SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+
+    char temp[MAX_PATH + 32];
+    if (sprintf_s(temp, sizeof(temp), "%s.ee-%lu.tmp", path,
+                  (unsigned long)GetCurrentProcessId()) < 0) {
+        return false;
     }
+
     bool wrote = false;
-    HANDLE w = CreateFileA(path, GENERIC_WRITE, 0, NULL,
-                           existed ? OPEN_EXISTING : CREATE_NEW,
+    HANDLE w = CreateFileA(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (w != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
-        if (SetFilePointer(w, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-            WriteFile(w, data.data(), (DWORD)data.size(), &written, NULL) &&
-            written == (DWORD)data.size() && SetEndOfFile(w)) {
-            wrote = true;
-        }
+        wrote = (data.empty() ||
+                 WriteFile(w, data.data(), (DWORD)data.size(), &written, NULL)) &&
+                written == (DWORD)data.size() && FlushFileBuffers(w);
         CloseHandle(w);
     }
-    if (existed && wasReadOnly) {
-        SetFileAttributesA(path, attrs);
+    if (!wrote) {
+        DeleteFileA(temp);
+        return false;
     }
-    if (!wrote && !existed) {
-        DeleteFileA(path);
+
+    bool replaced = false;
+    if (!existed) {
+        /* No original to protect; the move fails if the file appeared in the
+           meantime, which is what createNew wants. */
+        replaced = MoveFileExA(temp, path, MOVEFILE_WRITE_THROUGH) != FALSE;
+    } else {
+        const bool wasReadOnly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+        if (wasReadOnly) {
+            SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+        replaced = ReplaceFileA(path, temp, NULL,
+                                REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL) != FALSE;
+        if (!replaced) {
+            replaced = MoveFileExA(temp, path,
+                                   MOVEFILE_REPLACE_EXISTING |
+                                       MOVEFILE_WRITE_THROUGH) != FALSE;
+        }
+        if (wasReadOnly) {
+            SetFileAttributesA(path, attrs);
+        }
     }
-    return wrote;
+    if (!replaced) {
+        DeleteFileA(temp);
+    }
+    return replaced;
 }
 
 bool IsEngineSmoothingDisabled(const std::vector<char>& data) {
@@ -3034,6 +3078,28 @@ void ApplyUserEngineIniOverrides() {
     if (g_engineIniOverridesApplied) {
         return;
     }
+    /* Called from every Present until it succeeds. Space failed attempts out
+       and give up after a few, instead of re-reading and re-logging the file
+       every frame when it is missing or locked. */
+    static unsigned attempts = 0;
+    static DWORD lastAttempt = 0;
+    const unsigned kMaxAttempts = 10;
+    if (attempts >= kMaxAttempts) {
+        static bool loggedGaveUp = false;
+        if (!loggedGaveUp) {
+            loggedGaveUp = true;
+            Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: giving up "
+                "after %u attempts; the engine frame-rate unlock was not "
+                "applied", kMaxAttempts);
+        }
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if (attempts > 0 && now - lastAttempt < 5000) {
+        return;
+    }
+    lastAttempt = now;
+    ++attempts;
     char path[MAX_PATH];
     if (!UserEngineIniPath(path, sizeof(path))) {
         Log(EE_LEVEL_WARN, "display: user MonkeyEngine.ini: could not resolve "
@@ -4698,12 +4764,100 @@ bool EnsureShadowBlurSource(IDirect3DDevice9* device,
     }
     if (FAILED(g_shadowBlurSource->GetSurfaceLevel(0, &g_shadowBlurSourceSurface)) ||
         !g_shadowBlurSourceSurface) {
+        ReleaseShadowBlurTextures();   /* do not keep a half-built pair */
         return false;
     }
     g_shadowBlurWidth = target.Width;
     g_shadowBlurHeight = target.Height;
     g_shadowBlurFormat = target.Format;
     return true;
+}
+
+/* Everything the denoise pass changes, saved before and put back after, so the
+   engine continues with exactly the device state it had. A full state block
+   (D3DSBT_ALL) used to do this, but it snapshots every state on every pass and
+   never covered the depth surface, which is not part of a state block. Two
+   side effects are easy to miss and are handled explicitly: SetRenderTarget
+   resets the viewport and scissor rect, and DrawPrimitiveUP clears stream 0. */
+const D3DRENDERSTATETYPE kBlurRenderStates[] = {
+    D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_LIGHTING, D3DRS_CULLMODE,
+    D3DRS_ALPHABLENDENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_COLORWRITEENABLE};
+const unsigned kBlurRenderStateCount =
+    sizeof(kBlurRenderStates) / sizeof(kBlurRenderStates[0]);
+const D3DSAMPLERSTATETYPE kBlurSamplerStates[] = {
+    D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER};
+const unsigned kBlurSamplerStateCount =
+    sizeof(kBlurSamplerStates) / sizeof(kBlurSamplerStates[0]);
+
+struct ShadowBlurSavedState {
+    IDirect3DSurface9* depth;
+    D3DVIEWPORT9 viewport;
+    RECT scissor;
+    IDirect3DVertexShader9* vertexShader;
+    IDirect3DPixelShader9* pixelShader;
+    IDirect3DVertexDeclaration9* declaration;
+    DWORD fvf;
+    IDirect3DBaseTexture9* texture0;
+    IDirect3DVertexBuffer9* stream0;
+    UINT streamOffset;
+    UINT streamStride;
+    float pixelConstant0[4];
+    DWORD renderStates[kBlurRenderStateCount];
+    DWORD samplerStates[kBlurSamplerStateCount];
+};
+
+/* Every Get* below that returns an object adds a reference; RestoreShadowBlurState
+   releases them. A failed Get leaves the field NULL, which is also what "nothing
+   bound" reads as, so restoring it is correct either way. */
+void SaveShadowBlurState(IDirect3DDevice9* device, ShadowBlurSavedState* s) {
+    memset(s, 0, sizeof(*s));
+    device->GetDepthStencilSurface(&s->depth);
+    device->GetViewport(&s->viewport);
+    device->GetScissorRect(&s->scissor);
+    device->GetVertexShader(&s->vertexShader);
+    device->GetPixelShader(&s->pixelShader);
+    device->GetVertexDeclaration(&s->declaration);
+    device->GetFVF(&s->fvf);
+    device->GetTexture(0, &s->texture0);
+    device->GetStreamSource(0, &s->stream0, &s->streamOffset, &s->streamStride);
+    device->GetPixelShaderConstantF(0, s->pixelConstant0, 1);
+    for (unsigned i = 0; i < kBlurRenderStateCount; ++i) {
+        device->GetRenderState(kBlurRenderStates[i], &s->renderStates[i]);
+    }
+    for (unsigned i = 0; i < kBlurSamplerStateCount; ++i) {
+        device->GetSamplerState(0, kBlurSamplerStates[i], &s->samplerStates[i]);
+    }
+}
+
+void RestoreShadowBlurState(IDirect3DDevice9* device, ShadowBlurSavedState* s) {
+    device->SetTexture(0, s->texture0);
+    device->SetPixelShader(s->pixelShader);
+    device->SetPixelShaderConstantF(0, s->pixelConstant0, 1);
+    device->SetVertexShader(s->vertexShader);
+    if (s->declaration) {
+        device->SetVertexDeclaration(s->declaration);
+    } else if (s->fvf) {
+        device->SetFVF(s->fvf);
+    }
+    device->SetStreamSource(0, s->stream0, s->streamOffset, s->streamStride);
+    for (unsigned i = 0; i < kBlurRenderStateCount; ++i) {
+        device->SetRenderState(kBlurRenderStates[i], s->renderStates[i]);
+    }
+    for (unsigned i = 0; i < kBlurSamplerStateCount; ++i) {
+        device->SetSamplerState(0, kBlurSamplerStates[i], s->samplerStates[i]);
+    }
+    /* The depth surface first: binding a depth surface also resets the
+       viewport and scissor, which are put back right after. */
+    device->SetDepthStencilSurface(s->depth);
+    device->SetViewport(&s->viewport);
+    device->SetScissorRect(&s->scissor);
+
+    if (s->depth) s->depth->Release();
+    if (s->vertexShader) s->vertexShader->Release();
+    if (s->pixelShader) s->pixelShader->Release();
+    if (s->declaration) s->declaration->Release();
+    if (s->texture0) s->texture0->Release();
+    if (s->stream0) s->stream0->Release();
 }
 
 void RunShadowBlur(IDirect3DDevice9* device) {
@@ -4727,21 +4881,15 @@ void RunShadowBlur(IDirect3DDevice9* device) {
         return;
     }
 
-    IDirect3DStateBlock9* block = NULL;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &block)) || !block) {
-        target->Release();
-        return;
-    }
-    DWORD writeMask = 0;
-    device->GetRenderState(D3DRS_COLORWRITEENABLE, &writeMask);
-    D3DVIEWPORT9 oldViewport;
-    device->GetViewport(&oldViewport);
-    IDirect3DSurface9* oldDepth = NULL;
-    device->GetDepthStencilSurface(&oldDepth);
-
     g_inShadowBlur = true;
+    /* The copy changes no device state, so a failure here leaves nothing to
+       undo and the engine's mask is simply left un-denoised. */
     if (SUCCEEDED(device->StretchRect(target, NULL, g_shadowBlurSourceSurface,
                                       NULL, D3DTEXF_NONE))) {
+        ShadowBlurSavedState saved;
+        SaveShadowBlurState(device, &saved);
+        const DWORD writeMask = saved.renderStates[kBlurRenderStateCount - 1];
+
         D3DVIEWPORT9 viewport = {0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
         device->SetRenderTarget(0, target);
         device->SetDepthStencilSurface(NULL);
@@ -4765,12 +4913,8 @@ void RunShadowBlur(IDirect3DDevice9* device) {
         device->SetTexture(0, g_shadowBlurSource);
         device->SetPixelShaderConstantF(0, params, 1);
         DrawAOQuad(device, desc.Width, desc.Height);
-        device->SetTexture(0, NULL);
-    }
-    block->Apply();
-    block->Release();
-    if (oldDepth) {
-        oldDepth->Release();
+
+        RestoreShadowBlurState(device, &saved);
     }
     g_inShadowBlur = false;
     target->Release();

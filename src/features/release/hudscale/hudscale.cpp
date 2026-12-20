@@ -156,9 +156,11 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                extern unsigned g_uiTileHits;
                extern unsigned g_uiTileUiHits;
                extern float g_menuCaptureDivider;
+               extern float g_menuCaptureDividerLive;
                extern float g_menuHFov;
                }
 void LoadSettings(const std::string& path);
+void SyncMenuCaptureDivider();
 extern unsigned g_textPairCount;
 
 /* Defined with the radial-ring material code below; the master switch calls
@@ -1757,6 +1759,7 @@ void LoadSettings(const std::string& path) {
         if (hfov > 150) hfov = 150;
         g_menuHFov = (float)hfov;
     }
+    SyncMenuCaptureDivider();
     g_settings.subtitleScale =
         (unsigned)GetPrivateProfileIntA("HUD", "SubtitleScale", 100, ini);
     if (g_settings.subtitleScale < 50) g_settings.subtitleScale = 50;
@@ -2549,14 +2552,18 @@ void ApplyBarMaterialScalars(void* self) {
     if (!self) {
         return;
     }
-    if (g_settings.materialBrightness >= 100 && !g_barScalarApplied) {
+    /* With the master switch off the brightness is the game's (100). If a lower
+       value was already applied, it is written back as 1.0 rather than left. */
+    const unsigned brightness =
+        g_settings.enabled ? g_settings.materialBrightness : 100u;
+    if (brightness >= 100 && !g_barScalarApplied) {
         return;
     }
     const int index = ResolveHudAlphaIndex();
     if (index < 0) {
         return;
     }
-    const float value = (float)g_settings.materialBrightness / 100.0f;
+    const float value = (float)brightness / 100.0f;
 
     const unsigned offsets[4] = { 0x1C4, 0x1CC, 0x1D4, 0x1DC };
     int applied = 0;
@@ -2578,7 +2585,13 @@ void ApplyBarMaterialScalars(void* self) {
         }
     }
 
-    if (!g_barScalarApplied && applied > 0) {
+    if (brightness >= 100) {
+        /* Back to the game's own HUDAlpha: stop writing after a successful
+           restore so the early-return path is used again from now on. */
+        if (applied > 0) {
+            g_barScalarApplied = false;
+        }
+    } else if (!g_barScalarApplied && applied > 0) {
         g_barScalarApplied = true;
         Log(EE_LEVEL_INFO,
             "hudscale: HUDAlpha=%g applied to %d bar/glow materials "
@@ -3905,9 +3918,21 @@ bool InstallTextScale() {
         (unsigned)((uintptr_t)target - mainModule), g_settings.textScale);
 
     /* The clipped path: locate the `push ecx; call` earlier in the same
-       function and record what it passes. */
+       function and record what it passes.
+
+       This hook only feeds the diagnostic log (it has never fired in normal
+       play: subtitles take a different path), so it is installed only when
+       LogTextCallers=1 - normal runs leave the game's code alone. `51 E8` can
+       also occur inside other instructions, so the match must be unambiguous:
+       if the window holds more than one candidate, nothing is patched. */
     unsigned char* clippedSite = NULL;
-    for (int offset = -0x200; offset <= 0x200 && !clippedSite; ++offset) {
+    if (!g_settings.logBlitter) {
+        Log(EE_LEVEL_INFO, "hudscale: clipped text recorder not installed "
+            "(diagnostic only; LogTextCallers=0)");
+        return true;
+    }
+    unsigned clippedMatches = 0;
+    for (int offset = -0x200; offset <= 0x200; ++offset) {
         unsigned char* q = site + offset;
         if (q[0] == 0x51 && q[1] == 0xE8) {
             int32_t rel = 0;
@@ -3915,10 +3940,20 @@ bool InstallTextScale() {
             const uintptr_t tgt = (uintptr_t)(q + 6) + (uintptr_t)rel;
             if (tgt >= mainModule && tgt < mainModule + imageSize &&
                 tgt != (uintptr_t)target) {
-                clippedSite = q + 1;
-                g_realClippedText = (void*)tgt;
+                ++clippedMatches;
+                if (!clippedSite) {
+                    clippedSite = q + 1;
+                    g_realClippedText = (void*)tgt;
+                }
             }
         }
+    }
+    if (clippedMatches > 1) {
+        Log(EE_LEVEL_WARN, "hudscale: %u candidate clipped text calls near %08X "
+            "- ambiguous, not hooking", clippedMatches,
+            (unsigned)(uintptr_t)site);
+        clippedSite = NULL;
+        g_realClippedText = NULL;
     }
     if (clippedSite && g_realClippedText) {
         unsigned char cpatch[5];
@@ -3932,7 +3967,7 @@ bool InstallTextScale() {
         } else {
             g_realClippedText = NULL;
         }
-    } else {
+    } else if (clippedMatches == 0) {
         Log(EE_LEVEL_WARN, "hudscale: no clipped text call found near %08X",
             (unsigned)(uintptr_t)site);
     }
@@ -4184,9 +4219,15 @@ bool InstallUiTextScale() {
    scales those two only, so the position stays anchored. */
 extern "C" {
     float g_uiTileFactor = 1.0f;
-    /* Read by the patched frontend capture projection (see
-       InstallMenuCaptureAspect). 750 = the owner-approved framing. */
+    /* The configured divider (750 = the owner-approved framing). The patched
+       frontend capture projection does not read this directly but
+       g_menuCaptureDividerLive below, which is this value while the master
+       switch is on and 1.0 while it is off. */
     float g_menuCaptureDivider = 0.75f;
+    /* Read by the patched frontend capture projection (see
+       InstallMenuCaptureAspect). The capture surface is square, so the stock
+       code (yScale / width * height) equals a divide by 1.0. */
+    float g_menuCaptureDividerLive = 1.0f;
     /* Horizontal FOV in degrees for the capture camera (see
        InstallMenuProjectionHook). */
     float g_menuHFov = 50.0f;
@@ -4196,6 +4237,14 @@ extern "C" {
     unsigned g_uiTileUiHits = 0;
     unsigned g_uiFontMaterial = 0;
     unsigned g_uiScaleTextTile = 0;
+}
+
+/* The patched projection reads g_menuCaptureDividerLive. With the master
+   switch off that must reproduce the stock projection (a divide by 1.0 on the
+   square capture surface), so the menu character is the game's own. */
+void SyncMenuCaptureDivider() {
+    g_menuCaptureDividerLive =
+        g_settings.enabled ? g_menuCaptureDivider : 1.0f;
 }
 
 const char* kUiTilePattern = "55 8B EC 83 E4 F0 6A FF 68 C8 DD 96 01";
@@ -6364,7 +6413,7 @@ bool InstallMenuCaptureAspect() {
             "(expected 1) - the menu character aspect fix is off", count);
         return false;
     }
-    const uintptr_t divider = (uintptr_t)&g_menuCaptureDivider;
+    const uintptr_t divider = (uintptr_t)&g_menuCaptureDividerLive;
     unsigned char patch[12] = {
         0xF3, 0x0F, 0x5E, 0x0D,
         (unsigned char)(divider & 0xFF),
@@ -6396,6 +6445,10 @@ MenuProjFn g_menuProjOriginal = NULL;
 unsigned   g_menuHFovCalls = 0;
 
 void __fastcall MenuProjectionDetour(void* self, void* unused) {
+    if (!g_settings.enabled) {
+        g_menuProjOriginal(self, unused);   /* master switch off: stock FOV */
+        return;
+    }
     float* fov = (float*)((unsigned char*)self + 0x80);
     float saved = 0.0f;
     __try {
@@ -6464,6 +6517,7 @@ extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetPerMille(int perMi
     if (perMille < 400) perMille = 400;
     if (perMille > 1200) perMille = 1200;
     g_menuCaptureDivider = (float)perMille / 1000.0f;
+    SyncMenuCaptureDivider();
     if (!g_iniPath.empty()) {
         char text[16];
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", perMille);

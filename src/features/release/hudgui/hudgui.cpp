@@ -168,9 +168,31 @@ void WriteDefaultIniIfMissing(const std::string& path) {
 void LoadSettings(const std::string& path) {
     const char* ini = path.empty() ? NULL : path.c_str();
     g_settings.enabled = GetPrivateProfileIntA("Panel", "Enabled", 1, ini) != 0;
-    g_settings.toggleKey = GetPrivateProfileIntA("Panel", "ToggleKey", VK_F10, ini);
-    if (g_settings.toggleKey <= 0 || g_settings.toggleKey > 0xFF) {
-        g_settings.toggleKey = VK_F10;
+    /* GetPrivateProfileInt does not understand "0x79", so a hex value would
+       read as 0 and silently fall back to F10. Parse the text ourselves:
+       hexadecimal only with a 0x/0X prefix, otherwise decimal (so "010" is 10,
+       not octal 8). */
+    char keyText[32] = { 0 };
+    GetPrivateProfileStringA("Panel", "ToggleKey", "", keyText, sizeof(keyText), ini);
+    const char* keyStart = keyText;
+    while (*keyStart == ' ' || *keyStart == '\t') {
+        ++keyStart;
+    }
+    const int keyBase =
+        keyStart[0] == '0' && (keyStart[1] == 'x' || keyStart[1] == 'X') ? 16 : 10;
+    char* keyEnd = NULL;
+    const long keyValue = keyStart[0] ? strtol(keyStart, &keyEnd, keyBase) : 0;
+    while (keyEnd && (*keyEnd == ' ' || *keyEnd == '\t')) {
+        ++keyEnd;
+    }
+    const bool keyValid = keyStart[0] && keyEnd && keyEnd != keyStart &&
+                          *keyEnd == '\0';
+    g_settings.toggleKey = (keyValid && keyValue > 0 && keyValue <= 0xFF)
+                               ? (int)keyValue
+                               : VK_F10;
+    if (keyStart[0] && (!keyValid || g_settings.toggleKey != VK_F10)) {
+        Log(EE_LEVEL_WARN, "hudgui: ToggleKey \"%s\" is not a virtual-key code "
+            "(1-255, decimal or 0x..); using F10", keyText);
     }
     g_settings.uiScale = (unsigned)GetPrivateProfileIntA("Panel", "UiScale", 100, ini);
     if (g_settings.uiScale < 60) g_settings.uiScale = 60;
