@@ -48,8 +48,11 @@ loader/plugin API, the ini keys, and the supported game build.
 - **DXVK edition (unreleased, `dxvk-edition` branch; version number not yet assigned)** - built
   on 0.5.0's feature set with the native **D3D10** renderer -> **DXVK 3.2 x32** -> Vulkan as the
   new base (no longer the D3D9 renderer through DXVK). The D3D10 port covers the HUD/hologram
-  overlay, display/swapchain/window/borderless/VSync, 10-bit SDR swap chain, SSAA, sampler
-  AF/MipBias, frame cap, F10 panel (embedded SM4 ImGui backend), and the post/bloom/shadow/
-  motion-blur shader stack via `shaderinject10`; the loader selects D3D10 on every launch. It is
-  not packaged, tagged or pushed; see `docs/project/DXVK_RELEASE_READINESS.md` for the open gaps
-  (Specular AA SM4 material map, shadow-mask denoise pass, fullscreen validation, packaging).
+  overlay, display/swapchain/window/borderless/VSync, 10-bit SDR swap chain, SSAA, live sampler
+  AF/MipBias, DXGI fullscreen validation + `SetFullscreenState`/`ResizeBuffers` handling, frame
+  cap, F10 panel (embedded SM4 ImGui backend), and the post/bloom/shadow/motion-blur shader stack
+  via `shaderinject10` (32-tap procedural PCF across all 12 non-branching shadow permutations +
+  3x3 shadow-mask denoise, 887-blob Specular AA material map); the loader selects D3D10 on every
+  launch. Branch pushed to `origin/dxvk-edition`; not tagged or released; the parity pass is
+  local/uncommitted. See `docs/project/DXVK_RELEASE_READINESS.md` for the remaining gaps
+  (optional branching-PCF permutations, packaging/QA).

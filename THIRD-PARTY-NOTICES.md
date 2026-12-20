@@ -30,7 +30,7 @@ files are bundled.
 **Unreleased DXVK edition (`dxvk-edition` branch)** additionally bundles the unmodified official
 **DXVK 3.2 x32** DLLs (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`; see the DXVK section below) and
 this patch's own precompiled SM4 shader blobs under `EnslavedEnhanced\shaderinject10` (uber post,
-bloom gather, shadow projection, motion blur) plus the embedded SM4 shaders in `hudgui.asi`
+bloom gather, shadow projection, shadow-mask denoise, motion blur, Specular AA material map) plus the embedded SM4 shaders in `hudgui.asi`
 (`hudgui_d3d10_shaders.inc`) and `display.asi` (all original work compiled offline with fxc; no
 third-party shader code). The custom D3D10 ImGui renderer in `hudgui.cpp` is original work and
 does not modify Dear ImGui. ReShade is not bundled.

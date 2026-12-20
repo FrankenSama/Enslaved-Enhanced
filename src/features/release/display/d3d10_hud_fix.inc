@@ -162,6 +162,10 @@ typedef HRESULT (WINAPI *CreateDXGIFactoryFn)(REFIID, void**);
 typedef HRESULT (STDMETHODCALLTYPE *CreateSwapChain10Fn)(
     IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT (STDMETHODCALLTYPE *Present10Fn)(IDXGISwapChain*, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *ResizeBuffers10Fn)(
+    IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *SetFullscreenState10Fn)(
+    IDXGISwapChain*, BOOL, IDXGIOutput*);
 typedef void (STDMETHODCALLTYPE *OMSetRenderTargets10Fn)(
     ID3D10Device*, UINT, ID3D10RenderTargetView* const*,
     ID3D10DepthStencilView*);
@@ -171,8 +175,18 @@ typedef void (STDMETHODCALLTYPE *OMSetDepthStencilState10Fn)(
     ID3D10Device*, ID3D10DepthStencilState*, UINT);
 typedef void (STDMETHODCALLTYPE *DrawIndexed10Fn)(ID3D10Device*, UINT, UINT, INT);
 typedef void (STDMETHODCALLTYPE *Draw10Fn)(ID3D10Device*, UINT, UINT);
+typedef void (STDMETHODCALLTYPE *DrawIndexedInstanced10Fn)(
+    ID3D10Device*, UINT, UINT, UINT, INT, UINT);
+typedef void (STDMETHODCALLTYPE *DrawInstanced10Fn)(
+    ID3D10Device*, UINT, UINT, UINT, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *CheckMultisampleQualityLevels10Fn)(
     ID3D10Device*, DXGI_FORMAT, UINT, UINT*);
+typedef void (STDMETHODCALLTYPE *PSSetSamplers10Fn)(
+    ID3D10Device*, UINT, UINT, ID3D10SamplerState* const*);
+typedef void (STDMETHODCALLTYPE *VSSetSamplers10Fn)(
+    ID3D10Device*, UINT, UINT, ID3D10SamplerState* const*);
+typedef void (STDMETHODCALLTYPE *GSSetSamplers10Fn)(
+    ID3D10Device*, UINT, UINT, ID3D10SamplerState* const*);
 typedef HRESULT (STDMETHODCALLTYPE *CreateSamplerState10Fn)(
     ID3D10Device*, const D3D10_SAMPLER_DESC*, ID3D10SamplerState**);
 typedef HRESULT (STDMETHODCALLTYPE *CreateRenderTargetView10Fn)(
@@ -190,8 +204,12 @@ typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
 
 const int kVtable10DrawIndexed            = 8;
 const int kVtable10Draw                   = 9;
+const int kVtable10DrawIndexedInstanced   = 14;
+const int kVtable10DrawInstanced          = 15;
 const int kVtable10CreateSwapChain        = 10;
 const int kVtable10Present                = 8;
+const int kVtable10SetFullscreenState     = 10;
+const int kVtable10ResizeBuffers          = 13;
 const int kVtable10OMSetRenderTargets     = 24;
 const int kVtable10OMSetBlendState        = 25;
 const int kVtable10OMSetDepthStencilState = 26;
@@ -202,16 +220,26 @@ const int kVtable10CreateVertexShader        = 79;
 const int kVtable10CreateGeometryShader      = 80;
 const int kVtable10CreatePixelShader         = 82;
 const int kVtable10PSSetShader              = 5;
+const int kVtable10PSSetSamplers             = 6;
+const int kVtable10VSSetSamplers             = 20;
+const int kVtable10GSSetSamplers             = 23;
 
 D3D10CreateDeviceFn g_realD3D10CreateDevice = NULL;
 CreateDXGIFactoryFn g_realD3D10CreateFactory = NULL;
 CreateSwapChain10Fn g_realD3D10CreateSwapChain = NULL;
 Present10Fn g_realD3D10Present = NULL;
+ResizeBuffers10Fn g_realD3D10ResizeBuffers = NULL;
+SetFullscreenState10Fn g_realD3D10SetFullscreenState = NULL;
+bool g_loggedD3D10ResizeHook = false;
+bool g_loggedD3D10FullscreenHook = false;
+bool g_loggedD3D10BlockedFullscreen = false;
 OMSetRenderTargets10Fn g_realD3D10OMSetRenderTargets = NULL;
 OMSetBlendState10Fn g_realD3D10OMSetBlendState = NULL;
 OMSetDepthStencilState10Fn g_realD3D10OMSetDepthStencilState = NULL;
 DrawIndexed10Fn g_realD3D10DrawIndexed = NULL;
 Draw10Fn g_realD3D10Draw = NULL;
+DrawIndexedInstanced10Fn g_realD3D10DrawIndexedInstanced = NULL;
+DrawInstanced10Fn g_realD3D10DrawInstanced = NULL;
 CheckMultisampleQualityLevels10Fn g_realD3D10CheckMsaa = NULL;
 CreateSamplerState10Fn g_realD3D10CreateSamplerState = NULL;
 CreateRenderTargetView10Fn g_realD3D10CreateRenderTargetView = NULL;
@@ -219,6 +247,9 @@ CreateVertexShader10Fn g_realD3D10CreateVertexShader = NULL;
 CreateGeometryShader10Fn g_realD3D10CreateGeometryShader = NULL;
 CreatePixelShader10Fn g_realD3D10CreatePixelShader = NULL;
 PSSetShader10Fn g_realD3D10PSSetShader = NULL;
+PSSetSamplers10Fn g_realD3D10PSSetSamplers = NULL;
+VSSetSamplers10Fn g_realD3D10VSSetSamplers = NULL;
+GSSetSamplers10Fn g_realD3D10GSSetSamplers = NULL;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 HWND g_d3d10SwapWindow = NULL;
@@ -257,6 +288,8 @@ struct D3D10DeviceEntry {
     OMSetDepthStencilState10Fn omSetDepthStencilState;
     DrawIndexed10Fn drawIndexed;
     Draw10Fn draw;
+    DrawIndexedInstanced10Fn drawIndexedInstanced;
+    DrawInstanced10Fn drawInstanced;
     CheckMultisampleQualityLevels10Fn checkMsaa;
     CreateSamplerState10Fn createSamplerState;
     CreateRenderTargetView10Fn createRenderTargetView;
@@ -264,6 +297,9 @@ struct D3D10DeviceEntry {
     CreateGeometryShader10Fn createGeometryShader;
     CreatePixelShader10Fn createPixelShader;
     PSSetShader10Fn psSetShader;
+    PSSetSamplers10Fn psSetSamplers;
+    VSSetSamplers10Fn vsSetSamplers;
+    GSSetSamplers10Fn gsSetSamplers;
     ID3D10PixelShader* currentPixelShader;
     void* eeParamsBuffer;         /* ID3D10Buffer* for EEParams (b3) */
     D3D10Overlay overlay;         /* depth-tested holo/UI overlay (engine MSAA) */
@@ -316,6 +352,9 @@ void D3D10BindEEParamsIfNeeded(ID3D10Device* device, D3D10DeviceEntry* entry);
 void UpdateD3D10EEParamsAll();
 void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
                                               ID3D10PixelShader* shader);
+void UpdateD3D10LiveMipBias();
+void RunD3D10ShadowBlur(D3D10DeviceEntry* entry);
+bool IsD3D10WorldShadowShader(ID3D10PixelShader* shader);
 
 const int kMaxD3D10Devices = 8;
 D3D10DeviceEntry g_d3d10Devices[kMaxD3D10Devices];
@@ -1301,6 +1340,9 @@ void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
         return;
     }
     entry->drawIndexed(device, indexCount, startIndex, baseVertex);
+    if (!g_inD3D10InternalCall && IsD3D10WorldShadowShader(entry->currentPixelShader)) {
+        RunD3D10ShadowBlur(entry);
+    }
 }
 
 void STDMETHODCALLTYPE D3D10DrawDetour(ID3D10Device* device,
@@ -1317,6 +1359,49 @@ void STDMETHODCALLTYPE D3D10DrawDetour(ID3D10Device* device,
         D3D10StartHoloRedirectFromPending(entry);
     }
     entry->draw(device, vertexCount, startVertex);
+    if (!g_inD3D10InternalCall && IsD3D10WorldShadowShader(entry->currentPixelShader)) {
+        RunD3D10ShadowBlur(entry);
+    }
+}
+
+void STDMETHODCALLTYPE D3D10DrawIndexedInstancedDetour(
+    ID3D10Device* device, UINT indexCountPerInstance, UINT instanceCount,
+    UINT startIndex, INT baseVertex, UINT startInstance) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (!entry || !entry->drawIndexedInstanced) {
+        if (g_realD3D10DrawIndexedInstanced) {
+            g_realD3D10DrawIndexedInstanced(device, indexCountPerInstance,
+                instanceCount, startIndex, baseVertex, startInstance);
+        }
+        return;
+    }
+    D3D10BindEEParamsIfNeeded(device, entry);
+    entry->drawIndexedInstanced(device, indexCountPerInstance, instanceCount,
+                                startIndex, baseVertex, startInstance);
+    if (!g_inD3D10InternalCall &&
+        IsD3D10WorldShadowShader(entry->currentPixelShader)) {
+        RunD3D10ShadowBlur(entry);
+    }
+}
+
+void STDMETHODCALLTYPE D3D10DrawInstancedDetour(
+    ID3D10Device* device, UINT vertexCountPerInstance, UINT instanceCount,
+    UINT startVertex, UINT startInstance) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    if (!entry || !entry->drawInstanced) {
+        if (g_realD3D10DrawInstanced) {
+            g_realD3D10DrawInstanced(device, vertexCountPerInstance,
+                instanceCount, startVertex, startInstance);
+        }
+        return;
+    }
+    D3D10BindEEParamsIfNeeded(device, entry);
+    entry->drawInstanced(device, vertexCountPerInstance, instanceCount,
+                         startVertex, startInstance);
+    if (!g_inD3D10InternalCall &&
+        IsD3D10WorldShadowShader(entry->currentPixelShader)) {
+        RunD3D10ShadowBlur(entry);
+    }
 }
 
 void STDMETHODCALLTYPE D3D10OMSetRenderTargetsDetour(
@@ -1512,7 +1597,181 @@ void MaintainD3D10WindowStyle() {
     }
 }
 
-bool AdjustD3D10SwapChainDesc(DXGI_SWAP_CHAIN_DESC* desc, const char* where) {
+UINT D3D10ModeRefreshHz(const DXGI_MODE_DESC& mode) {
+    if (mode.RefreshRate.Denominator == 0) {
+        return 0;
+    }
+    return (mode.RefreshRate.Numerator +
+            mode.RefreshRate.Denominator / 2) / mode.RefreshRate.Denominator;
+}
+
+bool D3D10GetOutputModes(IDXGIFactory* factory,
+                         std::vector<DXGI_MODE_DESC>* modes) {
+    modes->clear();
+    if (!factory) {
+        return false;
+    }
+    IDXGIAdapter* adapter = NULL;
+    if (FAILED(factory->EnumAdapters(0, &adapter)) || !adapter) {
+        return false;
+    }
+    IDXGIOutput* output = NULL;
+    const HRESULT outputResult = adapter->EnumOutputs(0, &output);
+    adapter->Release();
+    if (FAILED(outputResult) || !output) {
+        return false;
+    }
+    UINT count = 0;
+    HRESULT hr = output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0,
+                                            &count, NULL);
+    if (FAILED(hr) || count == 0) {
+        output->Release();
+        return false;
+    }
+    modes->resize(count);
+    hr = output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &count,
+                                    modes->data());
+    output->Release();
+    if (FAILED(hr) || count == 0) {
+        modes->clear();
+        return false;
+    }
+    modes->resize(count);
+    return true;
+}
+
+bool D3D10ModeExists(const std::vector<DXGI_MODE_DESC>& modes, UINT width,
+                     UINT height, UINT refreshHz) {
+    for (size_t i = 0; i < modes.size(); ++i) {
+        if (modes[i].Width != width || modes[i].Height != height) {
+            continue;
+        }
+        if (refreshHz == 0 || D3D10ModeRefreshHz(modes[i]) == refreshHz) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool D3D10PickFallbackMode(const std::vector<DXGI_MODE_DESC>& modes,
+                           UINT width, UINT height, UINT* outWidth,
+                           UINT* outHeight) {
+    if (!outWidth || !outHeight || modes.empty()) {
+        return false;
+    }
+    DEVMODEA desktop;
+    ZeroMemory(&desktop, sizeof(desktop));
+    desktop.dmSize = sizeof(desktop);
+    if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &desktop) &&
+        desktop.dmPelsWidth > 0 && desktop.dmPelsHeight > 0 &&
+        D3D10ModeExists(modes, desktop.dmPelsWidth, desktop.dmPelsHeight, 0)) {
+        *outWidth = desktop.dmPelsWidth;
+        *outHeight = desktop.dmPelsHeight;
+        return true;
+    }
+    const unsigned long long requestedArea =
+        (unsigned long long)width * (unsigned long long)height;
+    UINT bestWidth = 0, bestHeight = 0, largestWidth = 0, largestHeight = 0;
+    unsigned long long bestArea = 0, largestArea = 0;
+    for (size_t i = 0; i < modes.size(); ++i) {
+        if (modes[i].Width == 0 || modes[i].Height == 0) {
+            continue;
+        }
+        const unsigned long long area =
+            (unsigned long long)modes[i].Width * (unsigned long long)modes[i].Height;
+        if (area > largestArea) {
+            largestArea = area;
+            largestWidth = modes[i].Width;
+            largestHeight = modes[i].Height;
+        }
+        if (area <= requestedArea && area > bestArea) {
+            bestArea = area;
+            bestWidth = modes[i].Width;
+            bestHeight = modes[i].Height;
+        }
+    }
+    if (bestArea) {
+        *outWidth = bestWidth;
+        *outHeight = bestHeight;
+        return true;
+    }
+    if (largestArea) {
+        *outWidth = largestWidth;
+        *outHeight = largestHeight;
+        return true;
+    }
+    return false;
+}
+
+/* D3D10 counterpart of ValidateConfiguredFullscreenMode(): run as soon as the
+   game creates its DXGI factory, before the engine's first viewport resize. */
+void ValidateD3D10FullscreenMode(IDXGIFactory* factory) {
+    if (g_fullscreenSizeChecked || !factory) {
+        return;
+    }
+    if (!g_settings.enabled || g_settings.fullscreen != 1 ||
+        g_settings.width == 0 || g_settings.height == 0) {
+        return;
+    }
+    std::vector<DXGI_MODE_DESC> modes;
+    if (!D3D10GetOutputModes(factory, &modes)) {
+        static bool loggedNoModes = false;
+        if (!loggedNoModes) {
+            loggedNoModes = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 could not read the output mode "
+                "list; keeping the configured fullscreen mode %ux%u",
+                g_settings.width, g_settings.height);
+        }
+        return; /* fail open; another factory may expose the modes */
+    }
+    g_fullscreenSizeChecked = true;
+    g_effectiveWidth = g_settings.width;
+    g_effectiveHeight = g_settings.height;
+    if (!D3D10ModeExists(modes, g_effectiveWidth, g_effectiveHeight, 0)) {
+        if (g_settings.borderlessFallback) {
+            g_autoBorderless = true;
+            Log(EE_LEVEL_WARN, "display: D3D10: this display has no %ux%u "
+                "fullscreen mode - using a borderless window at that size instead, "
+                "stretched to the monitor. Set BorderlessFallback=0 in display.ini "
+                "to use the desktop mode in fullscreen instead.",
+                g_effectiveWidth, g_effectiveHeight);
+        } else {
+            UINT fallbackWidth = 0, fallbackHeight = 0;
+            if (D3D10PickFallbackMode(modes, g_effectiveWidth, g_effectiveHeight,
+                                      &fallbackWidth, &fallbackHeight)) {
+                Log(EE_LEVEL_WARN, "display: D3D10: this display has no %ux%u "
+                    "fullscreen mode - using %ux%u instead. Width/Height in "
+                    "display.ini are left as written; set them to a mode the "
+                    "display offers to use the larger size.",
+                    g_effectiveWidth, g_effectiveHeight, fallbackWidth,
+                    fallbackHeight);
+                g_effectiveWidth = fallbackWidth;
+                g_effectiveHeight = fallbackHeight;
+            } else {
+                Log(EE_LEVEL_WARN, "display: D3D10: this display has no %ux%u "
+                    "fullscreen mode and no safe fallback was found - the game's "
+                    "own resolution will be used instead.",
+                    g_effectiveWidth, g_effectiveHeight);
+                g_effectiveWidth = 0;
+                g_effectiveHeight = 0;
+            }
+        }
+    }
+    if (g_effectiveWidth && g_effectiveHeight) {
+        g_outputWidth = g_effectiveWidth;
+        g_outputHeight = g_effectiveHeight;
+        if (g_autoBorderless) {
+            g_activeWidth = ScaledRenderWidth(g_effectiveWidth);
+            g_activeHeight = ScaledRenderHeight(g_effectiveHeight);
+        } else {
+            g_activeWidth = g_effectiveWidth;
+            g_activeHeight = g_effectiveHeight;
+        }
+    }
+}
+
+bool AdjustD3D10SwapChainDesc(IDXGIFactory* factory,
+                              DXGI_SWAP_CHAIN_DESC* desc, const char* where) {
     if (!desc || !g_settings.enabled) {
         return false;
     }
@@ -1530,7 +1789,7 @@ bool AdjustD3D10SwapChainDesc(DXGI_SWAP_CHAIN_DESC* desc, const char* where) {
             changed = true;
         }
     }
-    const bool fullscreen = desc->Windowed == FALSE;
+    bool fullscreen = desc->Windowed == FALSE;
     const unsigned wantWidth = fullscreen ? g_effectiveWidth : g_settings.width;
     const unsigned wantHeight = fullscreen ? g_effectiveHeight : g_settings.height;
     if (wantWidth > 0 && wantHeight > 0) {
@@ -1539,6 +1798,55 @@ bool AdjustD3D10SwapChainDesc(DXGI_SWAP_CHAIN_DESC* desc, const char* where) {
             desc->BufferDesc.Width = wantWidth;
             desc->BufferDesc.Height = wantHeight;
             changed = true;
+        }
+    }
+    /* Validate a fullscreen request against the DXGI output's real mode list
+       (same policy as the D3D9 path): prefer borderless at the requested render
+       size, else the desktop / nearest offered mode. */
+    if (fullscreen) {
+        std::vector<DXGI_MODE_DESC> modes;
+        const bool haveModes = D3D10GetOutputModes(factory, &modes);
+        if (haveModes &&
+            !D3D10ModeExists(modes, desc->BufferDesc.Width,
+                             desc->BufferDesc.Height, 0)) {
+            if (g_settings.borderlessFallback) {
+                g_autoBorderless = true;
+                desc->Windowed = TRUE;
+                fullscreen = false;
+                changed = true;
+                Log(EE_LEVEL_WARN, "display: D3D10 %s: this display has no %ux%u "
+                    "fullscreen mode - using a borderless window at that size "
+                    "instead, stretched to the monitor.",
+                    where, desc->BufferDesc.Width, desc->BufferDesc.Height);
+            } else {
+                UINT fallbackWidth = 0, fallbackHeight = 0;
+                if (D3D10PickFallbackMode(modes, desc->BufferDesc.Width,
+                                          desc->BufferDesc.Height, &fallbackWidth,
+                                          &fallbackHeight)) {
+                    Log(EE_LEVEL_WARN, "display: D3D10 %s: the game asked for a "
+                        "%ux%u fullscreen mode this display does not have - using "
+                        "%ux%u instead.", where, desc->BufferDesc.Width,
+                        desc->BufferDesc.Height, fallbackWidth, fallbackHeight);
+                    desc->BufferDesc.Width = fallbackWidth;
+                    desc->BufferDesc.Height = fallbackHeight;
+                    g_effectiveWidth = fallbackWidth;
+                    g_effectiveHeight = fallbackHeight;
+                    changed = true;
+                } else {
+                    Log(EE_LEVEL_WARN, "display: D3D10 %s: no fullscreen mode found "
+                        "and no safe fallback; keeping the game's %ux%u.",
+                        where, desc->BufferDesc.Width, desc->BufferDesc.Height);
+                }
+            }
+        }
+        if (fullscreen && haveModes && g_settings.refreshHz > 0 &&
+            !D3D10ModeExists(modes, desc->BufferDesc.Width,
+                             desc->BufferDesc.Height, g_settings.refreshHz)) {
+            Log(EE_LEVEL_WARN, "display: D3D10 %s: %ux%u is not offered at %uHz "
+                "- keeping the game's refresh %u/%u.", where,
+                desc->BufferDesc.Width, desc->BufferDesc.Height,
+                g_settings.refreshHz, original.BufferDesc.RefreshRate.Numerator,
+                original.BufferDesc.RefreshRate.Denominator);
         }
     }
     if (!fullscreen) {
@@ -1550,9 +1858,15 @@ bool AdjustD3D10SwapChainDesc(DXGI_SWAP_CHAIN_DESC* desc, const char* where) {
         }
     } else if (g_settings.refreshHz > 0 &&
                desc->BufferDesc.RefreshRate.Numerator != g_settings.refreshHz) {
-        desc->BufferDesc.RefreshRate.Numerator = g_settings.refreshHz;
-        desc->BufferDesc.RefreshRate.Denominator = 1;
-        changed = true;
+        std::vector<DXGI_MODE_DESC> modes;
+        const bool haveModes = D3D10GetOutputModes(factory, &modes);
+        if (!haveModes ||
+            D3D10ModeExists(modes, desc->BufferDesc.Width,
+                            desc->BufferDesc.Height, g_settings.refreshHz)) {
+            desc->BufferDesc.RefreshRate.Numerator = g_settings.refreshHz;
+            desc->BufferDesc.RefreshRate.Denominator = 1;
+            changed = true;
+        }
     }
 
     /* Output (window) size: the size the player asked for. SSAA enlarges the
@@ -1668,6 +1982,7 @@ void D3D10PerFrameWork() {
     if (visualsNow - g_lastVisualsRead > 250) {
         g_lastVisualsRead = visualsNow;
         ReadVisualsIni();
+        UpdateD3D10LiveMipBias();
     }
     if (g_mainBase && (!g_skeletalLodBiasCaptured ||
                        g_skeletalLodBiasApplied != g_visuals.modelLodBias)) {
@@ -1726,6 +2041,178 @@ HRESULT STDMETHODCALLTYPE D3D10PresentDetour(IDXGISwapChain* swapChain,
     return g_realD3D10Present(swapChain, interval, flags);
 }
 
+void ReleaseD3D10SwapChainReferences() {
+    for (int i = 0; i < g_d3d10DeviceCount; ++i) {
+        D3D10DeviceEntry* entry = &g_d3d10Devices[i];
+        if (!entry->device) {
+            continue;
+        }
+        if (entry->inHudBlendRedirect) {
+            EndD3D10HudBlendRedirect(entry);
+        }
+        entry->redirectMode = 0;
+        entry->pendingC7b4Redirect = false;
+        entry->passRedirectFromC7b4 = false;
+        entry->passBlendSet = false;
+        entry->passDepthSet = false;
+        entry->passSawC7b4 = false;
+        entry->passSawSrcAlpha = false;
+        ReleaseD3D10EngineTarget(entry);
+        entry->overlay.usedThisFrame = false;
+        entry->canvasOverlay.usedThisFrame = false;
+        if (entry->omSetRenderTargets) {
+            entry->omSetRenderTargets(entry->device, 0, NULL, NULL);
+        }
+    }
+    g_d3d10InHudRedirect = false;
+}
+
+HRESULT STDMETHODCALLTYPE D3D10ResizeBuffersDetour(
+    IDXGISwapChain* swapChain, UINT bufferCount, UINT width, UINT height,
+    DXGI_FORMAT format, UINT flags) {
+    if (!g_realD3D10ResizeBuffers) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    DXGI_SWAP_CHAIN_DESC current;
+    ZeroMemory(&current, sizeof(current));
+    if (FAILED(swapChain->GetDesc(&current))) {
+        return g_realD3D10ResizeBuffers(swapChain, bufferCount, width, height,
+                                        format, flags);
+    }
+    const UINT currentWidth = current.BufferDesc.Width;
+    const UINT currentHeight = current.BufferDesc.Height;
+    const DXGI_FORMAT currentFormat = current.BufferDesc.Format;
+    const DXGI_FORMAT wantedFormat =
+        format == DXGI_FORMAT_UNKNOWN ? currentFormat : format;
+    UINT newCount = bufferCount ? bufferCount : current.BufferCount;
+    UINT newWidth = width ? width : currentWidth;
+    UINT newHeight = height ? height : currentHeight;
+    DXGI_FORMAT newFormat = wantedFormat;
+    bool adjusted = false;
+    bool pinned = false;
+
+    if (g_settings.enabled && g_settings.keepResolutionOnReset &&
+        (width != 0 || height != 0) &&
+        (newWidth != currentWidth || newHeight != currentHeight)) {
+        Log(EE_LEVEL_WARN, "display: D3D10 ResizeBuffers asked for %ux%u while "
+            "the game is running at %ux%u - keeping %ux%u "
+            "(KeepResolutionOnReset=1).", newWidth, newHeight, currentWidth,
+            currentHeight, currentWidth, currentHeight);
+        newWidth = currentWidth;
+        newHeight = currentHeight;
+        pinned = true;
+        adjusted = true;
+    }
+    if (g_settings.enabled && current.Windowed) {
+        if (g_settings.tenBitOutput &&
+            (wantedFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
+             wantedFormat == DXGI_FORMAT_R10G10B10A2_UNORM) &&
+            newFormat != DXGI_FORMAT_R10G10B10A2_UNORM) {
+            newFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+            adjusted = true;
+        } else if (!g_settings.tenBitOutput &&
+                   newFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            newFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            adjusted = true;
+        }
+    } else if (g_settings.enabled && !current.Windowed &&
+               newFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        newFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        adjusted = true;
+    }
+
+    ReleaseD3D10SwapChainReferences();
+    g_inD3D10InternalCall = true;
+    HRESULT hr = g_realD3D10ResizeBuffers(swapChain, newCount, newWidth,
+                                          newHeight, newFormat, flags);
+    if (FAILED(hr) && adjusted) {
+        Log(EE_LEVEL_WARN, "display: D3D10 ResizeBuffers failed with the "
+            "adjusted settings (hr=0x%08X) - retrying with the game's format "
+            "and dimensions", (unsigned)hr);
+        DXGI_FORMAT retryFormat = wantedFormat;
+        UINT retryWidth = width ? width : currentWidth;
+        UINT retryHeight = height ? height : currentHeight;
+        if (pinned) {
+            retryWidth = currentWidth;
+            retryHeight = currentHeight;
+        }
+        hr = g_realD3D10ResizeBuffers(swapChain, newCount, retryWidth,
+                                      retryHeight, retryFormat, flags);
+        if (SUCCEEDED(hr)) {
+            newWidth = retryWidth;
+            newHeight = retryHeight;
+            newFormat = retryFormat;
+        }
+    }
+    g_inD3D10InternalCall = false;
+    if (SUCCEEDED(hr)) {
+        if (!pinned) {
+            g_d3d10SwapWidth = newWidth;
+            g_d3d10SwapHeight = newHeight;
+            g_outputWidth = newWidth;
+            g_outputHeight = newHeight;
+            g_activeWidth = newWidth;
+            g_activeHeight = newHeight;
+        }
+        UpdateD3D10TenBitState(swapChain, "ResizeBuffers");
+        MaintainD3D10WindowStyle();
+        Log(EE_LEVEL_INFO, "display: D3D10 ResizeBuffers: request %ux%u "
+            "fmt=%u count=%u -> %ux%u fmt=%u count=%u%s", width, height,
+            (unsigned)format, bufferCount, newWidth, newHeight,
+            (unsigned)newFormat, newCount, pinned ? " (pinned)" : "");
+    } else {
+        Log(EE_LEVEL_WARN, "display: D3D10 ResizeBuffers failed "
+            "(hr=0x%08X, request %ux%u fmt=%u count=%u)", (unsigned)hr,
+            width, height, (unsigned)format, bufferCount);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE D3D10SetFullscreenStateDetour(
+    IDXGISwapChain* swapChain, BOOL fullscreen, IDXGIOutput* target) {
+    if (!g_realD3D10SetFullscreenState) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    BOOL want = fullscreen ? TRUE : FALSE;
+    if (g_settings.enabled) {
+        const bool blockFullscreen =
+            g_autoBorderless || g_settings.fullscreen == 0;
+        if (blockFullscreen && want) {
+            if (!g_loggedD3D10BlockedFullscreen) {
+                g_loggedD3D10BlockedFullscreen = true;
+                Log(EE_LEVEL_INFO, "display: D3D10 SetFullscreenState(TRUE) "
+                    "blocked - display.ini asks for a windowed/borderless chain");
+            }
+            want = FALSE;
+            target = NULL;
+        }
+    }
+    const HRESULT hr = g_realD3D10SetFullscreenState(swapChain, want, target);
+    if (SUCCEEDED(hr)) {
+        g_activeWindowed = want == FALSE;
+        DXGI_SWAP_CHAIN_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        if (SUCCEEDED(swapChain->GetDesc(&desc))) {
+            if (desc.BufferDesc.Width && desc.BufferDesc.Height &&
+                (desc.Windowed != FALSE)) {
+                g_d3d10SwapWidth = desc.BufferDesc.Width;
+                g_d3d10SwapHeight = desc.BufferDesc.Height;
+            }
+        }
+        if (g_d3d10SwapWindow && want == FALSE) {
+            if (WantsBorderless()) {
+                ApplyBorderlessStyle(g_d3d10SwapWindow, WindowOutputWidth(),
+                                     WindowOutputHeight());
+            } else {
+                ApplyWindowedStyle(g_d3d10SwapWindow, WindowOutputWidth(),
+                                   WindowOutputHeight());
+            }
+        }
+        UpdateD3D10TenBitState(swapChain, "SetFullscreenState");
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
     IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
     IDXGISwapChain** swapChain) {
@@ -1734,7 +2221,8 @@ HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
     if (desc) {
         requested = *desc;
     }
-    const bool adjusted = AdjustD3D10SwapChainDesc(desc, "swap chain creation");
+    const bool adjusted = AdjustD3D10SwapChainDesc(factory, desc,
+                                                  "swap chain creation");
     HRESULT result = g_realD3D10CreateSwapChain(factory, device, desc,
                                                  swapChain);
     if (FAILED(result) && adjusted && desc) {
@@ -1768,6 +2256,32 @@ HRESULT STDMETHODCALLTYPE D3D10CreateSwapChainDetour(
             if (previous) {
                 g_realD3D10Present = (Present10Fn)previous;
                 Log(EE_LEVEL_INFO, "display: D3D10 HUD fix: swap-chain Present hooked");
+            }
+        }
+        if (vtable[kVtable10ResizeBuffers] !=
+            (void*)&D3D10ResizeBuffersDetour) {
+            void* previous = hook::PatchVtable(
+                vtable, kVtable10ResizeBuffers,
+                (void*)&D3D10ResizeBuffersDetour);
+            if (previous) {
+                g_realD3D10ResizeBuffers = (ResizeBuffers10Fn)previous;
+                if (!g_loggedD3D10ResizeHook) {
+                    g_loggedD3D10ResizeHook = true;
+                    Log(EE_LEVEL_INFO, "display: D3D10 swap-chain ResizeBuffers hooked");
+                }
+            }
+        }
+        if (vtable[kVtable10SetFullscreenState] !=
+            (void*)&D3D10SetFullscreenStateDetour) {
+            void* previous = hook::PatchVtable(
+                vtable, kVtable10SetFullscreenState,
+                (void*)&D3D10SetFullscreenStateDetour);
+            if (previous) {
+                g_realD3D10SetFullscreenState = (SetFullscreenState10Fn)previous;
+                if (!g_loggedD3D10FullscreenHook) {
+                    g_loggedD3D10FullscreenHook = true;
+                    Log(EE_LEVEL_INFO, "display: D3D10 swap-chain SetFullscreenState hooked");
+                }
             }
         }
         if (g_d3d10SwapWindow && g_activeWindowed) {
@@ -1819,6 +2333,320 @@ void LogD3D10MsaaCapOnce() {
     }
 }
 
+/* Live sampler state tracking. D3D10 sampler objects are immutable, so a live
+   Visuals-tab MipBias change cannot edit an existing sampler. We remember each
+   sampler's original descriptor and, when the bias changes, create a replacement
+   and substitute it at every PSSetSamplers/VSSetSamplers/GSSetSamplers bind (and
+   rebind the already-bound slots once). */
+struct D3D10TrackedSampler {
+    ID3D10Device* device;
+    ID3D10SamplerState* original;
+    ID3D10SamplerState* current;
+    D3D10_SAMPLER_DESC baseDesc;
+    float appliedBias;
+    bool hasSeparateCurrent;
+};
+const unsigned kMaxD3D10TrackedSamplers = 1024;
+D3D10TrackedSampler g_d3d10TrackedSamplers[kMaxD3D10TrackedSamplers];
+unsigned g_d3d10TrackedSamplerCount = 0;
+bool g_loggedD3D10SamplerRegistryFull = false;
+
+float D3D10TargetSamplerBias(float baseBias, float visualBias) {
+    float bias = baseBias + visualBias;
+    if (bias < -4.0f) {
+        bias = -4.0f;
+    }
+    if (bias > 4.0f) {
+        bias = 4.0f;
+    }
+    return bias;
+}
+
+void BuildD3D10SamplerDesc(const D3D10_SAMPLER_DESC* base,
+                           float visualBias,
+                           D3D10_SAMPLER_DESC* out) {
+    *out = *base;
+    /* Anisotropic ceiling: only raise the game's MaxAnisotropy on samplers
+       that already ask for anisotropic filtering; point/linear samplers and
+       comparison samplers are left exactly as the game asked. This matches
+       the D3D9 SetSamplerState behaviour. */
+    const bool anisotropic =
+        base->Filter == D3D10_FILTER_ANISOTROPIC ||
+        base->Filter == D3D10_FILTER_COMPARISON_ANISOTROPIC;
+    if (g_settings.enabled && g_settings.maxAnisotropy > 1 && anisotropic &&
+        out->MaxAnisotropy < g_settings.maxAnisotropy) {
+        static bool reportedAniso = false;
+        static unsigned raisedAniso = 0;
+        if (!reportedAniso) {
+            reportedAniso = true;
+            Log(EE_LEVEL_INFO, "display: D3D10 first anisotropic sampler: the "
+                "game requested %ux, the ceiling is %ux",
+                base->MaxAnisotropy, g_settings.maxAnisotropy);
+        }
+        if (raisedAniso < 6) {
+            ++raisedAniso;
+            Log(EE_LEVEL_INFO, "display: D3D10 MaxAnisotropy %u -> %u",
+                base->MaxAnisotropy, g_settings.maxAnisotropy);
+        }
+        out->MaxAnisotropy = g_settings.maxAnisotropy;
+    }
+    /* Global texture LOD bias from the Visuals tab (negative = sharper). */
+    const float bias = D3D10TargetSamplerBias(base->MipLODBias, visualBias);
+    if (bias != out->MipLODBias) {
+        static bool loggedBias = false;
+        if (!loggedBias) {
+            loggedBias = true;
+            Log(EE_LEVEL_INFO, "display: D3D10 scene LOD bias %.2f "
+                "applied (sampler MipLODBias %.2f -> %.2f)",
+                visualBias, base->MipLODBias, bias);
+        }
+        out->MipLODBias = bias;
+    }
+}
+
+void RegisterD3D10Sampler(ID3D10Device* device, ID3D10SamplerState* sampler,
+                          const D3D10_SAMPLER_DESC* baseDesc,
+                          float appliedBias) {
+    if (!device || !sampler || !baseDesc) {
+        return;
+    }
+    for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
+        if (g_d3d10TrackedSamplers[i].original == sampler) {
+            return;
+        }
+    }
+    if (g_d3d10TrackedSamplerCount >= kMaxD3D10TrackedSamplers) {
+        if (!g_loggedD3D10SamplerRegistryFull) {
+            g_loggedD3D10SamplerRegistryFull = true;
+            Log(EE_LEVEL_WARN, "display: D3D10 sampler registry full (%u); "
+                "later live MipBias changes will not reach new samplers",
+                kMaxD3D10TrackedSamplers);
+        }
+        return;
+    }
+    D3D10TrackedSampler& entry =
+        g_d3d10TrackedSamplers[g_d3d10TrackedSamplerCount++];
+    ZeroMemory(&entry, sizeof(entry));
+    entry.device = device;
+    entry.original = sampler;
+    entry.current = sampler;
+    entry.baseDesc = *baseDesc;
+    entry.appliedBias = appliedBias;
+    entry.hasSeparateCurrent = false;
+    sampler->AddRef(); /* registry keeps the original valid for later rebuilds */
+}
+
+ID3D10SamplerState* ResolveD3D10Sampler(ID3D10Device* device,
+                                        D3D10DeviceEntry* devEntry,
+                                        ID3D10SamplerState* sampler,
+                                        bool* rebuilt) {
+    if (rebuilt) {
+        *rebuilt = false;
+    }
+    if (!device || !sampler) {
+        return sampler;
+    }
+    D3D10TrackedSampler* tracked = NULL;
+    for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
+        D3D10TrackedSampler& candidate = g_d3d10TrackedSamplers[i];
+        if (candidate.device == device &&
+            (candidate.original == sampler || candidate.current == sampler)) {
+            tracked = &candidate;
+            break;
+        }
+    }
+    if (!tracked) {
+        return sampler;
+    }
+    const float desiredBias = g_visuals.mipBias;
+    if (fabsf(tracked->appliedBias - desiredBias) < 0.0001f) {
+        return tracked->current ? tracked->current : sampler;
+    }
+    CreateSamplerState10Fn real = (devEntry && devEntry->createSamplerState)
+        ? devEntry->createSamplerState : g_realD3D10CreateSamplerState;
+    if (!real) {
+        return tracked->current ? tracked->current : sampler;
+    }
+    D3D10_SAMPLER_DESC desc;
+    BuildD3D10SamplerDesc(&tracked->baseDesc, desiredBias, &desc);
+    ID3D10SamplerState* fresh = NULL;
+    if (FAILED(real(device, &desc, &fresh)) || !fresh) {
+        return tracked->current ? tracked->current : sampler;
+    }
+    if (tracked->hasSeparateCurrent && tracked->current) {
+        tracked->current->Release();
+    }
+    tracked->current = fresh;
+    tracked->hasSeparateCurrent = true;
+    tracked->appliedBias = desiredBias;
+    if (rebuilt) {
+        *rebuilt = true;
+    }
+    return fresh;
+}
+
+void STDMETHODCALLTYPE D3D10PSSetSamplersDetour(
+    ID3D10Device* device, UINT startSlot, UINT numSamplers,
+    ID3D10SamplerState* const* samplers) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    PSSetSamplers10Fn real = (entry && entry->psSetSamplers)
+        ? entry->psSetSamplers : g_realD3D10PSSetSamplers;
+    if (!real) {
+        return;
+    }
+    if (!samplers || numSamplers == 0 ||
+        numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        real(device, startSlot, numSamplers, samplers);
+        return;
+    }
+    ID3D10SamplerState* local[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    bool changed = false;
+    for (UINT i = 0; i < numSamplers; ++i) {
+        local[i] = ResolveD3D10Sampler(device, entry, samplers[i], NULL);
+        if (local[i] != samplers[i]) {
+            changed = true;
+        }
+    }
+    real(device, startSlot, numSamplers, changed ? local : samplers);
+}
+
+void STDMETHODCALLTYPE D3D10VSSetSamplersDetour(
+    ID3D10Device* device, UINT startSlot, UINT numSamplers,
+    ID3D10SamplerState* const* samplers) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    VSSetSamplers10Fn real = (entry && entry->vsSetSamplers)
+        ? entry->vsSetSamplers : g_realD3D10VSSetSamplers;
+    if (!real) {
+        return;
+    }
+    if (!samplers || numSamplers == 0 ||
+        numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        real(device, startSlot, numSamplers, samplers);
+        return;
+    }
+    ID3D10SamplerState* local[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    bool changed = false;
+    for (UINT i = 0; i < numSamplers; ++i) {
+        local[i] = ResolveD3D10Sampler(device, entry, samplers[i], NULL);
+        if (local[i] != samplers[i]) {
+            changed = true;
+        }
+    }
+    real(device, startSlot, numSamplers, changed ? local : samplers);
+}
+
+void STDMETHODCALLTYPE D3D10GSSetSamplersDetour(
+    ID3D10Device* device, UINT startSlot, UINT numSamplers,
+    ID3D10SamplerState* const* samplers) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    GSSetSamplers10Fn real = (entry && entry->gsSetSamplers)
+        ? entry->gsSetSamplers : g_realD3D10GSSetSamplers;
+    if (!real) {
+        return;
+    }
+    if (!samplers || numSamplers == 0 ||
+        numSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        real(device, startSlot, numSamplers, samplers);
+        return;
+    }
+    ID3D10SamplerState* local[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    bool changed = false;
+    for (UINT i = 0; i < numSamplers; ++i) {
+        local[i] = ResolveD3D10Sampler(device, entry, samplers[i], NULL);
+        if (local[i] != samplers[i]) {
+            changed = true;
+        }
+    }
+    real(device, startSlot, numSamplers, changed ? local : samplers);
+}
+
+void RebindD3D10SamplerStage(D3D10DeviceEntry* entry, bool pixelStage,
+                             bool vertexStage, bool geometryStage) {
+    if (!entry || !entry->device) {
+        return;
+    }
+    ID3D10Device* device = entry->device;
+    ID3D10SamplerState* bound[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    if (pixelStage) {
+        ZeroMemory(bound, sizeof(bound));
+        device->PSGetSamplers(0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+            if (bound[i]) {
+                bound[i] = ResolveD3D10Sampler(device, entry, bound[i], NULL);
+            }
+        }
+        PSSetSamplers10Fn real = entry->psSetSamplers
+            ? entry->psSetSamplers : g_realD3D10PSSetSamplers;
+        if (real) {
+            real(device, 0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        }
+    }
+    if (vertexStage) {
+        ZeroMemory(bound, sizeof(bound));
+        device->VSGetSamplers(0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+            if (bound[i]) {
+                bound[i] = ResolveD3D10Sampler(device, entry, bound[i], NULL);
+            }
+        }
+        VSSetSamplers10Fn real = entry->vsSetSamplers
+            ? entry->vsSetSamplers : g_realD3D10VSSetSamplers;
+        if (real) {
+            real(device, 0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        }
+    }
+    if (geometryStage) {
+        ZeroMemory(bound, sizeof(bound));
+        device->GSGetSamplers(0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+            if (bound[i]) {
+                bound[i] = ResolveD3D10Sampler(device, entry, bound[i], NULL);
+            }
+        }
+        GSSetSamplers10Fn real = entry->gsSetSamplers
+            ? entry->gsSetSamplers : g_realD3D10GSSetSamplers;
+        if (real) {
+            real(device, 0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        }
+    }
+}
+
+void UpdateD3D10LiveMipBias() {
+    unsigned rebuilt = 0;
+    bool anyDevice = false;
+    for (int d = 0; d < g_d3d10DeviceCount; ++d) {
+        D3D10DeviceEntry* devEntry = &g_d3d10Devices[d];
+        if (!devEntry->device) {
+            continue;
+        }
+        unsigned deviceRebuilt = 0;
+        for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
+            D3D10TrackedSampler& tracked = g_d3d10TrackedSamplers[i];
+            if (tracked.device != devEntry->device) {
+                continue;
+            }
+            bool made = false;
+            ResolveD3D10Sampler(devEntry->device, devEntry, tracked.original,
+                                &made);
+            if (made) {
+                ++deviceRebuilt;
+            }
+        }
+        if (deviceRebuilt > 0) {
+            anyDevice = true;
+            rebuilt += deviceRebuilt;
+            RebindD3D10SamplerStage(devEntry, true, false, false);
+            RebindD3D10SamplerStage(devEntry, false, true, false);
+            RebindD3D10SamplerStage(devEntry, false, false, true);
+        }
+    }
+    if (anyDevice && rebuilt > 0) {
+        Log(EE_LEVEL_INFO, "display: D3D10 live MipBias %.2f applied to %u "
+            "sampler%s (no restart needed)", g_visuals.mipBias, rebuilt,
+            rebuilt == 1 ? "" : "s");
+    }
+}
+
 HRESULT STDMETHODCALLTYPE D3D10CreateSamplerStateDetour(
     ID3D10Device* device, const D3D10_SAMPLER_DESC* desc,
     ID3D10SamplerState** samplerState) {
@@ -1828,55 +2656,16 @@ HRESULT STDMETHODCALLTYPE D3D10CreateSamplerStateDetour(
     if (!real || !desc) {
         return real ? real(device, desc, samplerState) : E_FAIL;
     }
-    D3D10_SAMPLER_DESC adjusted = *desc;
-    bool changed = false;
-    /* Anisotropic ceiling: only raise the game's MaxAnisotropy on samplers
-       that already ask for anisotropic filtering; point/linear samplers and
-       comparison samplers are left exactly as the game asked. This matches
-       the D3D9 SetSamplerState behaviour. */
-    const bool anisotropic =
-        desc->Filter == D3D10_FILTER_ANISOTROPIC ||
-        desc->Filter == D3D10_FILTER_COMPARISON_ANISOTROPIC;
-    if (g_settings.enabled && g_settings.maxAnisotropy > 1 && anisotropic &&
-        adjusted.MaxAnisotropy < g_settings.maxAnisotropy) {
-        static bool reportedAniso = false;
-        static unsigned raisedAniso = 0;
-        if (!reportedAniso) {
-            reportedAniso = true;
-            Log(EE_LEVEL_INFO, "display: D3D10 first anisotropic sampler: the "
-                "game requested %ux, the ceiling is %ux",
-                desc->MaxAnisotropy, g_settings.maxAnisotropy);
-        }
-        if (raisedAniso < 6) {
-            ++raisedAniso;
-            Log(EE_LEVEL_INFO, "display: D3D10 MaxAnisotropy %u -> %u",
-                desc->MaxAnisotropy, g_settings.maxAnisotropy);
-        }
-        adjusted.MaxAnisotropy = g_settings.maxAnisotropy;
-        changed = true;
+    D3D10_SAMPLER_DESC adjusted;
+    BuildD3D10SamplerDesc(desc, g_visuals.mipBias, &adjusted);
+    const bool changed =
+        adjusted.MaxAnisotropy != desc->MaxAnisotropy ||
+        adjusted.MipLODBias != desc->MipLODBias;
+    const HRESULT hr = real(device, changed ? &adjusted : desc, samplerState);
+    if (SUCCEEDED(hr) && samplerState && *samplerState) {
+        RegisterD3D10Sampler(device, *samplerState, desc, g_visuals.mipBias);
     }
-    /* Global texture LOD bias from the Visuals tab (negative = sharper). */
-    if (g_visuals.mipBias != 0.0f) {
-        float bias = adjusted.MipLODBias + g_visuals.mipBias;
-        if (bias < -4.0f) {
-            bias = -4.0f;
-        }
-        if (bias > 4.0f) {
-            bias = 4.0f;
-        }
-        if (bias != adjusted.MipLODBias) {
-            static bool loggedBias = false;
-            if (!loggedBias) {
-                loggedBias = true;
-                Log(EE_LEVEL_INFO, "display: D3D10 scene LOD bias %.2f "
-                    "applied (sampler MipLODBias %.2f -> %.2f)",
-                    g_visuals.mipBias, desc->MipLODBias, bias);
-            }
-            adjusted.MipLODBias = bias;
-            changed = true;
-        }
-    }
-    return real(device, changed ? &adjusted : desc, samplerState);
+    return hr;
 }
 
 /* The stock D3D10 renderer creates its backbuffer render-target view with a
@@ -1933,6 +2722,8 @@ void* g_d3d10PrevOMSetBlendState = NULL;
 void* g_d3d10PrevOMSetDepthStencilState = NULL;
 void* g_d3d10PrevDrawIndexed = NULL;
 void* g_d3d10PrevDraw = NULL;
+void* g_d3d10PrevDrawIndexedInstanced = NULL;
+void* g_d3d10PrevDrawInstanced = NULL;
 void* g_d3d10PrevCheckMsaa = NULL;
 void* g_d3d10PrevCreateSamplerState = NULL;
 void* g_d3d10PrevCreateRenderTargetView = NULL;
@@ -1940,6 +2731,9 @@ void* g_d3d10PrevCreateVertexShader = NULL;
 void* g_d3d10PrevCreateGeometryShader = NULL;
 void* g_d3d10PrevCreatePixelShader = NULL;
 void* g_d3d10PrevPSSetShader = NULL;
+void* g_d3d10PrevPSSetSamplers = NULL;
+void* g_d3d10PrevVSSetSamplers = NULL;
+void* g_d3d10PrevGSSetSamplers = NULL;
 
 void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     if (!entry || !entry->device) {
@@ -1970,6 +2764,12 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           &g_d3d10PrevDrawIndexed, (void**)&entry->drawIndexed },
         { kVtable10Draw, (void*)&D3D10DrawDetour,
           &g_d3d10PrevDraw, (void**)&entry->draw },
+        { kVtable10DrawIndexedInstanced,
+          (void*)&D3D10DrawIndexedInstancedDetour,
+          &g_d3d10PrevDrawIndexedInstanced,
+          (void**)&entry->drawIndexedInstanced },
+        { kVtable10DrawInstanced, (void*)&D3D10DrawInstancedDetour,
+          &g_d3d10PrevDrawInstanced, (void**)&entry->drawInstanced },
         { kVtable10CheckMultisampleQualityLevels,
           (void*)&D3D10CheckMultisampleQualityLevelsDetour,
           &g_d3d10PrevCheckMsaa, (void**)&entry->checkMsaa },
@@ -1997,6 +2797,18 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10PSSetShaderDetour,
           &g_d3d10PrevPSSetShader,
           (void**)&entry->psSetShader },
+        { kVtable10PSSetSamplers,
+          (void*)&D3D10PSSetSamplersDetour,
+          &g_d3d10PrevPSSetSamplers,
+          (void**)&entry->psSetSamplers },
+        { kVtable10VSSetSamplers,
+          (void*)&D3D10VSSetSamplersDetour,
+          &g_d3d10PrevVSSetSamplers,
+          (void**)&entry->vsSetSamplers },
+        { kVtable10GSSetSamplers,
+          (void*)&D3D10GSSetSamplersDetour,
+          &g_d3d10PrevGSSetSamplers,
+          (void**)&entry->gsSetSamplers },
     };
     for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
         void* current = vtable[hooks[i].slot];
@@ -2022,6 +2834,12 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     if (g_d3d10PrevDraw) {
         g_realD3D10Draw = entry->draw;
     }
+    if (g_d3d10PrevDrawIndexedInstanced) {
+        g_realD3D10DrawIndexedInstanced = entry->drawIndexedInstanced;
+    }
+    if (g_d3d10PrevDrawInstanced) {
+        g_realD3D10DrawInstanced = entry->drawInstanced;
+    }
     if (g_d3d10PrevCheckMsaa) {
         g_realD3D10CheckMsaa = entry->checkMsaa;
     }
@@ -2042,6 +2860,15 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevPSSetShader) {
         g_realD3D10PSSetShader = entry->psSetShader;
+    }
+    if (g_d3d10PrevPSSetSamplers) {
+        g_realD3D10PSSetSamplers = entry->psSetSamplers;
+    }
+    if (g_d3d10PrevVSSetSamplers) {
+        g_realD3D10VSSetSamplers = entry->vsSetSamplers;
+    }
+    if (g_d3d10PrevGSSetSamplers) {
+        g_realD3D10GSSetSamplers = entry->gsSetSamplers;
     }
 }
 
@@ -2082,6 +2909,7 @@ HRESULT WINAPI CreateDXGIFactory10Detour(REFIID riid, void** factory) {
                 g_realD3D10CreateSwapChain = (CreateSwapChain10Fn)previous;
             }
         }
+        ValidateD3D10FullscreenMode(dxgiFactory);
     }
     return result;
 }
