@@ -220,10 +220,12 @@ struct VisualSettings {
     float mipBias;          /* negative texture LOD bias */
     float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
     int   modelLodBias;     /* -3 highest detail .. +3 lowest detail; 0 = stock */
+    float specularAAStrength; /* D3D10 material Specular AA strength, 0..1 */
+    float specularAAVariance; /* D3D10 material Specular AA variance scale */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0f, 0.0f, 0.0f, 0.0f, 0 };
+                             0.0f, 0.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -464,6 +466,25 @@ void ReadVisualsIni(bool force = false) {
     }
     if (g_visuals.sharpen > 1.0f) {
         g_visuals.sharpen = 1.0f;
+    }
+    /* D3D10 Specular AA live material parameters (hidden keys, default 0.5/64). */
+    GetPrivateProfileStringA("Visuals", "SpecularAAStrength", "0.5", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.specularAAStrength = (float)atof(buffer);
+    if (g_visuals.specularAAStrength < 0.0f) {
+        g_visuals.specularAAStrength = 0.0f;
+    }
+    if (g_visuals.specularAAStrength > 1.0f) {
+        g_visuals.specularAAStrength = 1.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "SpecularAAVariance", "64.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.specularAAVariance = (float)atof(buffer);
+    if (g_visuals.specularAAVariance < 0.0f) {
+        g_visuals.specularAAVariance = 0.0f;
+    }
+    if (g_visuals.specularAAVariance > 512.0f) {
+        g_visuals.specularAAVariance = 512.0f;
     }
 }
 
@@ -5566,6 +5587,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         WritePrivateProfileStringA("Visuals", "ModelLodBias", "0",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "Sharpen", "0.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "SpecularAAStrength", "0.5",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "SpecularAAVariance", "64.0",
                                    g_visualsIniPath.c_str());
     }
     ReadVisualsIni();

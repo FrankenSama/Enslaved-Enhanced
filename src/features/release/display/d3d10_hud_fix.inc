@@ -314,6 +314,8 @@ struct D3D10DeviceEntry {
     ID3D10SamplerState* shadowCmpSampler; /* comparison sampler for SM4 PCF (s1) */
     ID3D10SamplerState* psEngineSamplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
     bool psShadowSamplerBound;    /* s1 currently overridden with shadowCmpSampler */
+    bool currentPSUsesEEParams;   /* current PS is in the EEParams registry */
+    UINT currentPSEEParamsSlot;   /* 3 for post/shadow blobs, 4 for Specular AA material blobs */
     void* eeParamsBuffer;         /* ID3D10Buffer* for EEParams (b3) */
     D3D10Overlay overlay;         /* depth-tested holo/UI overlay (engine MSAA) */
     D3D10Overlay canvasOverlay;   /* depthless HUD/canvas overlay (1x) */
