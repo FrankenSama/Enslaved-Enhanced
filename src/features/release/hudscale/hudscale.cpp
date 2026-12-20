@@ -158,6 +158,7 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                extern float g_menuCaptureDivider;
                extern float g_menuCaptureDividerLive;
                extern float g_menuHFov;
+               extern int g_menuFaceY;
                }
 void LoadSettings(const std::string& path);
 void SyncMenuCaptureDivider();
@@ -1647,6 +1648,8 @@ const char* kDefaultIni =
     "MenuAspectPerMille=750\r\n"
     "; Main-menu capture horizontal FOV in degrees (50 = owner-approved).\r\n"
     "MenuHFov=50\r\n"
+    "; Main-menu face up/down offset, -100..100 (0 = authored framing).\r\n"
+    "MenuFaceY=0\r\n"
     "\r\n"
     "; Diagnostics: widgets described in the log on first scale.\r\n"
     "LogFirst=8\r\n"
@@ -1758,6 +1761,12 @@ void LoadSettings(const std::string& path) {
         if (hfov < 10) hfov = 10;
         if (hfov > 150) hfov = 150;
         g_menuHFov = (float)hfov;
+    }
+    {
+        int faceY = GetPrivateProfileIntA("HUD", "MenuFaceY", 0, ini);
+        if (faceY < -100) faceY = -100;
+        if (faceY > 100) faceY = 100;
+        g_menuFaceY = faceY;
     }
     SyncMenuCaptureDivider();
     g_settings.subtitleScale =
@@ -4231,6 +4240,8 @@ extern "C" {
     /* Horizontal FOV in degrees for the capture camera (see
        InstallMenuProjectionHook). */
     float g_menuHFov = 50.0f;
+    /* Menu face vertical shift in -100..100 units (100 = +0.5 NDC up). */
+    int g_menuFaceY = 0;
     void* g_uiTileTrampoline = NULL;
     unsigned g_uiTileReturn = 0;
     unsigned g_uiTileHits = 0;
@@ -6463,6 +6474,17 @@ void __fastcall MenuProjectionDetour(void* self, void* unused) {
         *fov = saved;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    if (g_menuFaceY != 0) {
+        /* The capture projection is a row-vector UE3 FMatrix at self+0xd0.
+           Matrix[2][1] is the z->y clip-space shear: adding NDC units here
+           shifts the whole captured image vertically (positive = up on
+           screen) without touching the camera or the UI layout. */
+        __try {
+            float* matrix = (float*)((unsigned char*)self + 0xd0);
+            matrix[9] += (float)g_menuFaceY * 0.005f;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
     ++g_menuHFovCalls;
 }
 
@@ -6527,6 +6549,23 @@ extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetPerMille(int perMi
         WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath.c_str());
     }
     Log(EE_LEVEL_INFO, "hudscale: menu capture divider set to %.6f", g_menuCaptureDivider);
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEMenuCaptureFaceY(void) {
+    return g_menuFaceY;
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetFaceY(int faceY) {
+    if (faceY < -100) faceY = -100;
+    if (faceY > 100) faceY = 100;
+    g_menuFaceY = faceY;
+    if (!g_iniPath.empty()) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", faceY);
+        WritePrivateProfileStringA("HUD", "MenuFaceY", text, g_iniPath.c_str());
+        WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath.c_str());
+    }
+    Log(EE_LEVEL_INFO, "hudscale: menu face Y offset set to %d", g_menuFaceY);
 }
 
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderApi* api) {
