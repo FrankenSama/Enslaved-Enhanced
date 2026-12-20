@@ -484,6 +484,9 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
         }
         LogD3D10ShaderCreated("ps", hash, bytecode, length,
                               shader ? (void*)*shader : NULL, hasReplacement);
+        if (hash == 0x92CC63D1u && shader && *shader) {
+            g_menuReflectPS = *shader;
+        }
         if (hasReplacement && shader && *shader) {
             /* Track only replacements that declare EEParams on b3. Specular AA
                material blobs keep the stock b0/b2 layouts only, so binding a

@@ -159,6 +159,7 @@ extern "C" { extern void* g_hudCanvas; extern float g_textFactor;
                extern float g_menuCaptureDividerLive;
                extern float g_menuHFov;
                extern int g_menuFaceY;
+               extern int g_menuFrameY;
                }
 void LoadSettings(const std::string& path);
 void SyncMenuCaptureDivider();
@@ -1650,6 +1651,8 @@ const char* kDefaultIni =
     "MenuHFov=50\r\n"
     "; Main-menu face up/down offset, -100..100 (0 = authored framing).\r\n"
     "MenuFaceY=0\r\n"
+    "; Main-menu reflection frame up/down offset, -100..100 (0 = authored framing).\r\n"
+    "MenuFrameY=0\r\n"
     "\r\n"
     "; Diagnostics: widgets described in the log on first scale.\r\n"
     "LogFirst=8\r\n"
@@ -1767,6 +1770,12 @@ void LoadSettings(const std::string& path) {
         if (faceY < -100) faceY = -100;
         if (faceY > 100) faceY = 100;
         g_menuFaceY = faceY;
+    }
+    {
+        int frameY = GetPrivateProfileIntA("HUD", "MenuFrameY", 0, ini);
+        if (frameY < -100) frameY = -100;
+        if (frameY > 100) frameY = 100;
+        g_menuFrameY = frameY;
     }
     SyncMenuCaptureDivider();
     g_settings.subtitleScale =
@@ -4242,6 +4251,10 @@ extern "C" {
     float g_menuHFov = 50.0f;
     /* Menu face vertical shift in -100..100 units (100 = +0.5 NDC up). */
     int g_menuFaceY = 0;
+    /* Main-menu reflection frame shift in -100..100 units (positive = frame
+       up, revealing more forehead/hair). Applied live by display.asi to the
+       reflection quad's VS transform. */
+    int g_menuFrameY = 0;
     void* g_uiTileTrampoline = NULL;
     unsigned g_uiTileReturn = 0;
     unsigned g_uiTileHits = 0;
@@ -6607,6 +6620,37 @@ extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetPerMille(int perMi
     RefreshMenuCaptureProjection();
 }
 
+typedef void (__cdecl *MenuFrameSetOffsetFn)(int);
+void PushMenuFrameOffset() {
+    HMODULE display = GetModuleHandleA("display.asi");
+    if (!display) {
+        return;
+    }
+    MenuFrameSetOffsetFn setter = (MenuFrameSetOffsetFn)GetProcAddress(
+        display, "EEMenuFrameSetOffset");
+    if (setter) {
+        setter(g_settings.enabled ? g_menuFrameY : 0);
+    }
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEMenuCaptureFrameY(void) {
+    return g_menuFrameY;
+}
+
+extern "C" __declspec(dllexport) void __cdecl EEMenuCaptureSetFrameY(int frameY) {
+    if (frameY < -100) frameY = -100;
+    if (frameY > 100) frameY = 100;
+    g_menuFrameY = frameY;
+    if (!g_iniPath.empty()) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", frameY);
+        WritePrivateProfileStringA("HUD", "MenuFrameY", text, g_iniPath.c_str());
+        WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath.c_str());
+    }
+    Log(EE_LEVEL_INFO, "hudscale: menu reflection frame Y offset set to %d", g_menuFrameY);
+    PushMenuFrameOffset();
+}
+
 extern "C" __declspec(dllexport) int __cdecl EEMenuCaptureFaceY(void) {
     return g_menuFaceY;
 }
@@ -6635,6 +6679,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     g_iniPath = directory.empty() ? std::string() : directory + "\\hudscale.ini";
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
+    PushMenuFrameOffset();
 
     if (g_settings.referenceHeight == 0) {
         Log(EE_LEVEL_WARN, "hudscale: ReferenceHeight=0 has no meaning; using 720");

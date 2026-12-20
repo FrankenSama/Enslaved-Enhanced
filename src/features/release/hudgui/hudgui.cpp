@@ -87,6 +87,8 @@ MenuCaptureGetFloatFn g_menuHfovGet = NULL;
 MenuCaptureSetFloatFn g_menuHfovSet = NULL;
 MenuCaptureGetIntFn g_menuFaceYGet = NULL;
 MenuCaptureSetIntFn g_menuFaceYSet = NULL;
+MenuCaptureGetIntFn g_menuFrameYGet = NULL;
+MenuCaptureSetIntFn g_menuFrameYSet = NULL;
 bool g_menuCaptureResolved = false;
 
 void ResolveMenuCaptureExports() {
@@ -109,6 +111,10 @@ void ResolveMenuCaptureExports() {
         (MenuCaptureGetIntFn)GetProcAddress(hud, "EEMenuCaptureFaceY");
     g_menuFaceYSet =
         (MenuCaptureSetIntFn)GetProcAddress(hud, "EEMenuCaptureSetFaceY");
+    g_menuFrameYGet =
+        (MenuCaptureGetIntFn)GetProcAddress(hud, "EEMenuCaptureFrameY");
+    g_menuFrameYSet =
+        (MenuCaptureSetIntFn)GetProcAddress(hud, "EEMenuCaptureSetFrameY");
     g_menuCaptureResolved = true;
 }
 
@@ -1254,7 +1260,8 @@ void DrawHudPage() {
     SectionHeader("Main menu face");
     ResolveMenuCaptureExports();
     if (g_menuPerMilleGet && g_menuPerMilleSet && g_menuHfovGet &&
-        g_menuHfovSet && g_menuFaceYGet && g_menuFaceYSet) {
+        g_menuHfovSet && g_menuFaceYGet && g_menuFaceYSet &&
+        g_menuFrameYGet && g_menuFrameYSet) {
         int perMille = g_menuPerMilleGet();
         if (RowSliderInt("Face aspect", &perMille, 400, 1200, "%d", "live")) {
             g_menuPerMilleSet(perMille);
@@ -1270,6 +1277,11 @@ void DrawHudPage() {
             g_menuFaceYSet(faceY);
         }
         Hint("Positive moves the face up, negative moves it down; 0 is authored. Applies live, including on the main menu.");
+        int frameY = g_menuFrameYGet();
+        if (RowSliderInt("Frame up / down", &frameY, -100, 100, "%d", "live")) {
+            g_menuFrameYSet(frameY);
+        }
+        Hint("Moves the reflection frame itself: positive moves the frame up (revealing more forehead/hair), negative down; 0 is authored. Applies live.");
     } else {
         Hint("hudscale menu-capture controls not ready yet.");
     }

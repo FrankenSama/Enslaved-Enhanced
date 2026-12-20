@@ -200,6 +200,9 @@ typedef HRESULT (STDMETHODCALLTYPE *CreatePixelShader10Fn)(
     ID3D10Device*, const void*, SIZE_T, ID3D10PixelShader**);
 typedef void (STDMETHODCALLTYPE *PSSetShader10Fn)(ID3D10Device*,
                                                   ID3D10PixelShader*);
+typedef void (STDMETHODCALLTYPE *UpdateSubresource10Fn)(
+    ID3D10Device*, ID3D10Resource*, UINT, const D3D10_BOX*, const void*, UINT,
+    UINT);
 typedef void (__cdecl *HudGuiRender10Fn)(IDXGISwapChain*);
 
 const int kVtable10DrawIndexed            = 8;
@@ -213,6 +216,7 @@ const int kVtable10ResizeBuffers          = 13;
 const int kVtable10OMSetRenderTargets     = 24;
 const int kVtable10OMSetBlendState        = 25;
 const int kVtable10OMSetDepthStencilState = 26;
+const int kVtable10UpdateSubresource         = 34;
 const int kVtable10CheckMultisampleQualityLevels = 91;
 const int kVtable10CreateSamplerState        = 86;
 const int kVtable10CreateRenderTargetView    = 76;
@@ -250,6 +254,11 @@ PSSetShader10Fn g_realD3D10PSSetShader = NULL;
 PSSetSamplers10Fn g_realD3D10PSSetSamplers = NULL;
 VSSetSamplers10Fn g_realD3D10VSSetSamplers = NULL;
 GSSetSamplers10Fn g_realD3D10GSSetSamplers = NULL;
+UpdateSubresource10Fn g_realD3D10UpdateSubresource = NULL;
+/* Main-menu reflection material pixel shader (hash 92CC63D1) and its live
+   frame offset, driven by hudscale's F10 "Frame up / down" slider. */
+ID3D10PixelShader* g_menuReflectPS = NULL;
+float g_menuFrameWorldOffset = 0.0f;
 bool g_inD3D10InternalCall = false;
 bool g_loggedD3D10OverlayComposite = false;
 HWND g_d3d10SwapWindow = NULL;
@@ -298,6 +307,7 @@ struct D3D10DeviceEntry {
     CreatePixelShader10Fn createPixelShader;
     PSSetShader10Fn psSetShader;
     PSSetSamplers10Fn psSetSamplers;
+    UpdateSubresource10Fn updateSubresource;
     VSSetSamplers10Fn vsSetSamplers;
     GSSetSamplers10Fn gsSetSamplers;
     ID3D10PixelShader* currentPixelShader;
@@ -1307,6 +1317,115 @@ void UpdateD3D10HoloRedirect(D3D10DeviceEntry* entry) {
     }
 }
 
+/* ---- main-menu reflection frame offset ------------------------------------
+   The front-end reflection is a 2-triangle quad drawn with the
+   m_frontendReflection material (pixel shader hash 92CC63D1). Its world
+   transform comes from the LocalToWorld matrix in VS constant buffer b0
+   (row 3 at +0x160, world Z at +0x168). Translating the quad in world space
+   moves the frame edge while the reflection-vector UVs keep the face anchored,
+   so moving the frame up reveals more forehead/hair instead of sliding the
+   captured face inside a fixed frame. The value arrives live through
+   EEMenuFrameSetOffset (hudscale.ini HUD\MenuFrameY, read at plugin startup). */
+struct MenuCbShadow {
+    ID3D10Buffer* buffer;
+    UINT bytes;
+    bool valid;
+    unsigned char data[1536];
+};
+MenuCbShadow g_menuCbShadow = { NULL, 0, false, { 0 } };
+ID3D10Buffer* g_menuCbCopy[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+UINT g_menuCbCopyBytes[8] = { 0 };
+const float kMenuFrameWorldUnitsPerStep = 8.0f;
+
+bool CaptureMenuCbShadow(ID3D10Device* device, ID3D10Buffer* buffer) {
+    D3D10_BUFFER_DESC bd;
+    ZeroMemory(&bd, sizeof(bd));
+    buffer->GetDesc(&bd);
+    if (bd.ByteWidth < 0x16C || bd.ByteWidth > sizeof(g_menuCbShadow.data)) {
+        return false;
+    }
+    D3D10_BUFFER_DESC sd = bd;
+    sd.Usage = D3D10_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    ID3D10Buffer* staging = NULL;
+    if (FAILED(device->CreateBuffer(&sd, NULL, &staging)) || !staging) {
+        return false;
+    }
+    device->CopyResource(staging, buffer);
+    void* p = NULL;
+    bool ok = false;
+    if (SUCCEEDED(staging->Map(D3D10_MAP_READ, 0, &p)) && p) {
+        memcpy(g_menuCbShadow.data, p, bd.ByteWidth);
+        staging->Unmap();
+        g_menuCbShadow.buffer = buffer;
+        g_menuCbShadow.bytes = bd.ByteWidth;
+        g_menuCbShadow.valid = true;
+        ok = true;
+    }
+    staging->Release();
+    return ok;
+}
+
+bool DrawMenuReflectionWithFrameOffset(D3D10DeviceEntry* entry, UINT indexCount,
+                                       UINT startIndex, INT baseVertex) {
+    if (!entry || !entry->device || !g_menuReflectPS ||
+        entry->currentPixelShader != g_menuReflectPS ||
+        g_menuFrameWorldOffset == 0.0f) {
+        return false;
+    }
+    ID3D10Device* device = entry->device;
+    ID3D10Buffer* cb0 = NULL;
+    device->VSGetConstantBuffers(0, 1, &cb0);
+    if (!cb0) {
+        return false;
+    }
+    if (!g_menuCbShadow.valid || g_menuCbShadow.buffer != cb0) {
+        if (!CaptureMenuCbShadow(device, cb0)) {
+            cb0->Release();
+            return false;
+        }
+    }
+    if (g_menuCbShadow.bytes < 0x16C) {
+        cb0->Release();
+        return false;
+    }
+    unsigned char patched[1536];
+    memcpy(patched, g_menuCbShadow.data, g_menuCbShadow.bytes);
+    float* translation = (float*)(patched + 0x160);
+    translation[2] += g_menuFrameWorldOffset;
+    int slot = (int)(entry - g_d3d10Devices);
+    if (slot < 0 || slot >= kMaxD3D10Devices) {
+        slot = 0;
+    }
+    if (g_menuCbCopy[slot] && g_menuCbCopyBytes[slot] != g_menuCbShadow.bytes) {
+        g_menuCbCopy[slot]->Release();
+        g_menuCbCopy[slot] = NULL;
+        g_menuCbCopyBytes[slot] = 0;
+    }
+    if (!g_menuCbCopy[slot]) {
+        D3D10_BUFFER_DESC od;
+        ZeroMemory(&od, sizeof(od));
+        od.ByteWidth = g_menuCbShadow.bytes;
+        od.Usage = D3D10_USAGE_DEFAULT;
+        od.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
+        if (FAILED(device->CreateBuffer(&od, NULL, &g_menuCbCopy[slot])) ||
+            !g_menuCbCopy[slot]) {
+            cb0->Release();
+            return false;
+        }
+        g_menuCbCopyBytes[slot] = g_menuCbShadow.bytes;
+    }
+    device->UpdateSubresource(g_menuCbCopy[slot], 0, NULL, patched, 0, 0);
+    ID3D10Buffer* bind = g_menuCbCopy[slot];
+    device->VSSetConstantBuffers(0, 1, &bind);
+    entry->drawIndexed(device, indexCount, startIndex, baseVertex);
+    device->VSSetConstantBuffers(0, 1, &cb0);
+    cb0->Release();
+    return true;
+}
+
 /* The engine's smoke/particle smoke mesh in the mixed gameplay UI pass is a
    96-index DrawIndexed under the same 5434 alpha-over depth-UI state as the
    holo UI draws. Redirecting it into the LDR overlay darkens the smoke and
@@ -1339,7 +1458,10 @@ void STDMETHODCALLTYPE D3D10DrawIndexedDetour(ID3D10Device* device,
         entry->omSetRenderTargets(device, 1, &entry->overlay.rtv, dsv);
         return;
     }
-    entry->drawIndexed(device, indexCount, startIndex, baseVertex);
+    if (!DrawMenuReflectionWithFrameOffset(entry, indexCount, startIndex,
+                                           baseVertex)) {
+        entry->drawIndexed(device, indexCount, startIndex, baseVertex);
+    }
     if (!g_inD3D10InternalCall && IsD3D10WorldShadowShader(entry->currentPixelShader)) {
         RunD3D10ShadowBlur(entry);
     }
@@ -2709,6 +2831,23 @@ HRESULT STDMETHODCALLTYPE D3D10CreateRenderTargetViewDetour(
     return real(device, resource, use, view);
 }
 
+void STDMETHODCALLTYPE D3D10UpdateSubresourceDetour(
+    ID3D10Device* device, ID3D10Resource* dst, UINT dstSubresource,
+    const D3D10_BOX* box, const void* srcData, UINT srcRowPitch,
+    UINT srcDepthPitch) {
+    D3D10DeviceEntry* entry = FindD3D10Device(device);
+    UpdateSubresource10Fn real = (entry && entry->updateSubresource)
+        ? entry->updateSubresource : g_realD3D10UpdateSubresource;
+    if (real) {
+        real(device, dst, dstSubresource, box, srcData, srcRowPitch,
+             srcDepthPitch);
+    }
+    if (dst && srcData && g_menuCbShadow.valid &&
+        (const void*)dst == (const void*)g_menuCbShadow.buffer) {
+        memcpy(g_menuCbShadow.data, srcData, g_menuCbShadow.bytes);
+    }
+}
+
 #include "d3d10_visuals.inc"
 
 /* The D3D10 device vtable is hooked instead of the method code: under DXVK
@@ -2720,6 +2859,7 @@ HRESULT STDMETHODCALLTYPE D3D10CreateRenderTargetViewDetour(
 void* g_d3d10PrevOMSetRenderTargets = NULL;
 void* g_d3d10PrevOMSetBlendState = NULL;
 void* g_d3d10PrevOMSetDepthStencilState = NULL;
+void* g_d3d10PrevUpdateSubresource = NULL;
 void* g_d3d10PrevDrawIndexed = NULL;
 void* g_d3d10PrevDraw = NULL;
 void* g_d3d10PrevDrawIndexedInstanced = NULL;
@@ -2760,6 +2900,10 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
           (void*)&D3D10OMSetDepthStencilStateDetour,
           &g_d3d10PrevOMSetDepthStencilState,
           (void**)&entry->omSetDepthStencilState },
+        { kVtable10UpdateSubresource,
+          (void*)&D3D10UpdateSubresourceDetour,
+          &g_d3d10PrevUpdateSubresource,
+          (void**)&entry->updateSubresource },
         { kVtable10DrawIndexed, (void*)&D3D10DrawIndexedDetour,
           &g_d3d10PrevDrawIndexed, (void**)&entry->drawIndexed },
         { kVtable10Draw, (void*)&D3D10DrawDetour,
@@ -2827,6 +2971,9 @@ void ApplyD3D10DeviceVtableHooks(D3D10DeviceEntry* entry) {
     }
     if (g_d3d10PrevOMSetDepthStencilState) {
         g_realD3D10OMSetDepthStencilState = entry->omSetDepthStencilState;
+    }
+    if (g_d3d10PrevUpdateSubresource) {
+        g_realD3D10UpdateSubresource = entry->updateSubresource;
     }
     if (g_d3d10PrevDrawIndexed) {
         g_realD3D10DrawIndexed = entry->drawIndexed;

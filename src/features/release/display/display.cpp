@@ -5471,6 +5471,17 @@ std::string ModuleDirectory() {
 
 } // namespace
 
+extern "C" __declspec(dllexport) void __cdecl EEMenuFrameSetOffset(int step) {
+    if (step < -100) step = -100;
+    if (step > 100) step = 100;
+    g_menuFrameWorldOffset = (float)step * kMenuFrameWorldUnitsPerStep;
+}
+
+extern "C" __declspec(dllexport) int __cdecl EEMenuFrameGetOffset(void) {
+    const float steps = g_menuFrameWorldOffset / kMenuFrameWorldUnitsPerStep;
+    return (int)(steps >= 0.0f ? steps + 0.5f : steps - 0.5f);
+}
+
 extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderApi* api) {
     if (!api || api->version < EE_LOADER_API_VERSION) {
         return 0;
@@ -5482,6 +5493,26 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     WriteDefaultIniIfMissing(g_iniPath);
     LoadSettings(g_iniPath);
     LogSettings();
+    {
+        /* Main-menu reflection frame offset is persisted alongside the other
+           menu-face controls in hudscale.ini. hudscale pushes live changes
+           through EEMenuFrameSetOffset; this picks up the saved value at
+           launch (display.asi normally initializes before hudscale.asi). */
+        const std::string hudIni = directory.empty() ? std::string()
+            : directory + "\\hudscale.ini";
+        if (!hudIni.empty() &&
+            GetFileAttributesA(hudIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const int hudEnabled =
+                GetPrivateProfileIntA("HUD", "Enabled", 1, hudIni.c_str());
+            int frameY = hudEnabled
+                ? GetPrivateProfileIntA("HUD", "MenuFrameY", 0, hudIni.c_str())
+                : 0;
+            if (frameY < -100) frameY = -100;
+            if (frameY > 100) frameY = 100;
+            g_menuFrameWorldOffset =
+                (float)frameY * kMenuFrameWorldUnitsPerStep;
+        }
+    }
     if (g_settings.enabled) {
         ApplyUserEngineIniOverrides();
         if (g_settings.d3d10HudFix && WantsD3D10Renderer()) {
