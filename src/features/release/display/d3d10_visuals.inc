@@ -111,7 +111,14 @@ bool FindD3D10ShaderFamilyReplacement(const char* kind, const void* bytecode,
         return false;
     }
     if (D3D10ShaderContains(bytecode, length, "SceneInverseHighLights") &&
-        D3D10ShaderContains(bytecode, length, "GammaColorScaleAndInverse")) {
+        D3D10ShaderContains(bytecode, length, "GammaColorScaleAndInverse") &&
+        /* Only NTUberPost permutations match the family blobs: they sample one
+           BlurredImage. Legacy UberPostProcessBlend permutations use
+           BlurredImageSeperateBloom and/or drop BlurredImage entirely; they
+           have explicit hash blobs and must not be routed to an NTUberPost
+           layout. */
+        D3D10ShaderContains(bytecode, length, "BlurredImage") &&
+        !D3D10ShaderContains(bytecode, length, "BlurredImageSeperateBloom")) {
         const bool ghosts =
             D3D10ShaderContains(bytecode, length, "LensGhostVignette");
         const bool dof = D3D10ShaderContains(bytecode, length, "MinZ_MaxZRatio");
