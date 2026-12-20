@@ -1336,6 +1336,7 @@ MenuCbShadow g_menuCbShadow = { NULL, 0, false, { 0 } };
 ID3D10Buffer* g_menuCbCopy[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 UINT g_menuCbCopyBytes[8] = { 0 };
 const float kMenuFrameWorldUnitsPerStep = 8.0f;
+const int kMenuFrameDefaultStep = -7;
 
 bool CaptureMenuCbShadow(ID3D10Device* device, ID3D10Buffer* buffer) {
     D3D10_BUFFER_DESC bd;

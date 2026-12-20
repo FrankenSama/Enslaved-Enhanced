@@ -5500,18 +5500,20 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
            launch (display.asi normally initializes before hudscale.asi). */
         const std::string hudIni = directory.empty() ? std::string()
             : directory + "\\hudscale.ini";
+        int frameY = kMenuFrameDefaultStep;
         if (!hudIni.empty() &&
             GetFileAttributesA(hudIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
             const int hudEnabled =
                 GetPrivateProfileIntA("HUD", "Enabled", 1, hudIni.c_str());
-            int frameY = hudEnabled
-                ? GetPrivateProfileIntA("HUD", "MenuFrameY", 0, hudIni.c_str())
+            frameY = hudEnabled
+                ? GetPrivateProfileIntA("HUD", "MenuFrameY",
+                                        kMenuFrameDefaultStep, hudIni.c_str())
                 : 0;
-            if (frameY < -100) frameY = -100;
-            if (frameY > 100) frameY = 100;
-            g_menuFrameWorldOffset =
-                (float)frameY * kMenuFrameWorldUnitsPerStep;
         }
+        if (frameY < -100) frameY = -100;
+        if (frameY > 100) frameY = 100;
+        g_menuFrameWorldOffset =
+            (float)frameY * kMenuFrameWorldUnitsPerStep;
     }
     if (g_settings.enabled) {
         ApplyUserEngineIniOverrides();

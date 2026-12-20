@@ -1645,14 +1645,14 @@ const char* kDefaultIni =
     "MaterialBrightness=100\r\n"
     "; HUD authoring height; leave at 720.\r\n"
     "ReferenceHeight=720\r\n"
-    "; Main-menu capture aspect divider (750 = owner-approved).\r\n"
+    "; Main-menu capture aspect divider (750 = owner-locked).\r\n"
     "MenuAspectPerMille=750\r\n"
-    "; Main-menu capture horizontal FOV in degrees (50 = owner-approved).\r\n"
-    "MenuHFov=50\r\n"
-    "; Main-menu face up/down offset, -100..100 (0 = authored framing).\r\n"
+    "; Main-menu capture horizontal FOV in degrees (45 = owner-locked).\r\n"
+    "MenuHFov=45\r\n"
+    "; Main-menu face up/down offset, -100..100 (0 = owner-locked).\r\n"
     "MenuFaceY=0\r\n"
-    "; Main-menu reflection frame up/down offset, -100..100 (0 = authored framing).\r\n"
-    "MenuFrameY=0\r\n"
+    "; Main-menu reflection frame up/down offset, -100..100 (-7 = owner-locked).\r\n"
+    "MenuFrameY=-7\r\n"
     "\r\n"
     "; Diagnostics: widgets described in the log on first scale.\r\n"
     "LogFirst=8\r\n"
@@ -1751,7 +1751,7 @@ void LoadSettings(const std::string& path) {
     if (g_settings.captionDX < -300) g_settings.captionDX = -300;
     if (g_settings.captionDX > 300) g_settings.captionDX = 300;
 
-    /* Frontend capture aspect. 750 / 50 deg is the owner-approved framing;
+    /* Frontend capture aspect. 750 / 45 deg is the owner-locked framing;
        keep a wide safety clamp for hand-edited values. */
     {
         int perMille = GetPrivateProfileIntA("HUD", "MenuAspectPerMille", 750, ini);
@@ -1760,7 +1760,7 @@ void LoadSettings(const std::string& path) {
         g_menuCaptureDivider = (float)perMille / 1000.0f;
     }
     {
-        int hfov = GetPrivateProfileIntA("HUD", "MenuHFov", 50, ini);
+        int hfov = GetPrivateProfileIntA("HUD", "MenuHFov", 45, ini);
         if (hfov < 10) hfov = 10;
         if (hfov > 150) hfov = 150;
         g_menuHFov = (float)hfov;
@@ -1772,7 +1772,7 @@ void LoadSettings(const std::string& path) {
         g_menuFaceY = faceY;
     }
     {
-        int frameY = GetPrivateProfileIntA("HUD", "MenuFrameY", 0, ini);
+        int frameY = GetPrivateProfileIntA("HUD", "MenuFrameY", -7, ini);
         if (frameY < -100) frameY = -100;
         if (frameY > 100) frameY = 100;
         g_menuFrameY = frameY;
@@ -4248,13 +4248,13 @@ extern "C" {
     float g_menuCaptureDividerLive = 1.0f;
     /* Horizontal FOV in degrees for the capture camera (see
        InstallMenuProjectionHook). */
-    float g_menuHFov = 50.0f;
+    float g_menuHFov = 45.0f;
     /* Menu face vertical shift in -100..100 units (100 = +0.5 NDC up). */
     int g_menuFaceY = 0;
     /* Main-menu reflection frame shift in -100..100 units (positive = frame
        up, revealing more forehead/hair). Applied live by display.asi to the
-       reflection quad's VS transform. */
-    int g_menuFrameY = 0;
+       reflection quad's VS transform. -7 is the owner-locked default. */
+    int g_menuFrameY = -7;
     void* g_uiTileTrampoline = NULL;
     unsigned g_uiTileReturn = 0;
     unsigned g_uiTileHits = 0;
