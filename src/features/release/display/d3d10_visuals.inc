@@ -345,7 +345,7 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     }
     float width = (float)(g_activeWidth ? g_activeWidth : 3840u);
     float height = (float)(g_activeHeight ? g_activeHeight : 2160u);
-    float params[8][4];
+    float params[9][4];
     ZeroMemory(params, sizeof(params));
     /* [0] EE_VisualParams0 */
     params[0][0] = g_visuals.tonemapEnabled ? 1.0f : 0.0f;
@@ -382,6 +382,13 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     params[6][1] = g_visuals.specularAAVariance;
     params[6][2] = 0.0f;
     params[6][3] = 0.0f;
+    /* [7] EE_ShadowPCSSParams (shadow blobs): x enable, y scale, z minR, w maxR */
+    params[7][0] = g_visuals.shadowPCSS ? 1.0f : 0.0f;
+    params[7][1] = g_visuals.shadowPCSSScale;
+    params[7][2] = g_visuals.shadowPCSSMinRadius;
+    params[7][3] = g_visuals.shadowPCSSMaxRadius;
+    /* [8] EE_ShadowPCSSParams1 (shadow blobs): x search radius */
+    params[8][0] = g_visuals.shadowPCSSSearchRadius;
     entry->device->UpdateSubresource((ID3D10Resource*)entry->eeParamsBuffer,
                                      0, NULL, params, 0, 0);
 }
@@ -402,7 +409,7 @@ ID3D10Buffer* EnsureD3D10EEParamsBuffer(ID3D10Device* device,
     }
     D3D10_BUFFER_DESC desc;
     ZeroMemory(&desc, sizeof(desc));
-    desc.ByteWidth = sizeof(float) * 4u * 8u;
+    desc.ByteWidth = sizeof(float) * 4u * 9u;
     desc.Usage = D3D10_USAGE_DEFAULT;
     desc.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
     ID3D10Buffer* buffer = NULL;

@@ -224,10 +224,16 @@ struct VisualSettings {
     float specularAAStrength; /* D3D10 material Specular AA strength, 0..1 */
     float specularAAVariance; /* D3D10 material Specular AA variance scale */
     int   shadowDenoise;    /* D3D10 shadow-mask 3x3 denoise pass on/off */
+    int   shadowPCSS;       /* D3D10 opt-in PCSS blocker search + adaptive PCF */
+    float shadowPCSSScale;  /* penumbra texels per unit depth difference */
+    float shadowPCSSMinRadius; /* minimum PCF disk radius (shadow-map texels) */
+    float shadowPCSSMaxRadius; /* maximum PCF disk radius (shadow-map texels) */
+    float shadowPCSSSearchRadius; /* blocker search radius (shadow-map texels) */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1 };
+                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1,
+                             0, 1600.0f, 6.0f, 18.0f, 18.0f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -505,6 +511,47 @@ void ReadVisualsIni(bool force = false) {
     g_visuals.shadowDenoise =
         GetPrivateProfileIntA("Visuals", "ShadowDenoise", 1,
                               g_visualsIniPath.c_str()) != 0;
+    /* D3D10 opt-in PCSS (hidden keys, default off; defaults tuned on the
+       Chapter 2 Pigpot cutscene close-ups). Read-only, never written back. */
+    g_visuals.shadowPCSS =
+        GetPrivateProfileIntA("Visuals", "ShadowPCSS", 0,
+                              g_visualsIniPath.c_str()) != 0;
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowPCSSScale = (float)atof(buffer);
+    if (g_visuals.shadowPCSSScale < 0.0f) {
+        g_visuals.shadowPCSSScale = 0.0f;
+    }
+    if (g_visuals.shadowPCSSScale > 20000.0f) {
+        g_visuals.shadowPCSSScale = 20000.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSMinRadius", "6.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowPCSSMinRadius = (float)atof(buffer);
+    if (g_visuals.shadowPCSSMinRadius < 0.0f) {
+        g_visuals.shadowPCSSMinRadius = 0.0f;
+    }
+    if (g_visuals.shadowPCSSMinRadius > 64.0f) {
+        g_visuals.shadowPCSSMinRadius = 64.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSMaxRadius", "18.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowPCSSMaxRadius = (float)atof(buffer);
+    if (g_visuals.shadowPCSSMaxRadius < 0.0f) {
+        g_visuals.shadowPCSSMaxRadius = 0.0f;
+    }
+    if (g_visuals.shadowPCSSMaxRadius > 64.0f) {
+        g_visuals.shadowPCSSMaxRadius = 64.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSSearchRadius", "18.0",
+                             buffer, sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowPCSSSearchRadius = (float)atof(buffer);
+    if (g_visuals.shadowPCSSSearchRadius < 1.0f) {
+        g_visuals.shadowPCSSSearchRadius = 1.0f;
+    }
+    if (g_visuals.shadowPCSSSearchRadius > 64.0f) {
+        g_visuals.shadowPCSSSearchRadius = 64.0f;
+    }
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
@@ -5614,9 +5661,14 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
     }
     ReadVisualsIni();
     Log(EE_LEVEL_INFO,
-        "display: visuals: tonemap=%d strength=%.2f saturation=%.2f msaa=%u",
+        "display: visuals: tonemap=%d strength=%.2f saturation=%.2f msaa=%u "
+        "shadowRadius=%.2f shadowDenoise=%d pcss=%d pcssScale=%.1f "
+        "pcssMinR=%.2f pcssMaxR=%.2f pcssSearchR=%.1f",
         g_visuals.tonemapEnabled, g_visuals.tonemapStrength,
-        g_visuals.saturation, g_visuals.msaa);
+        g_visuals.saturation, g_visuals.msaa, g_visuals.shadowRadius,
+        g_visuals.shadowDenoise, g_visuals.shadowPCSS,
+        g_visuals.shadowPCSSScale, g_visuals.shadowPCSSMinRadius,
+        g_visuals.shadowPCSSMaxRadius, g_visuals.shadowPCSSSearchRadius);
 
     /* The engine asks for its viewport size before it creates the device - the
        log shows the request about 28 ms earlier. Seed the decided size now so
