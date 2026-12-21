@@ -1743,22 +1743,47 @@ bool D3D10GetOutputModes(IDXGIFactory* factory,
     if (FAILED(factory->EnumAdapters(0, &adapter)) || !adapter) {
         return false;
     }
+    /* Prefer the output on the primary monitor (the game's fullscreen target),
+       falling back to output 0. */
     IDXGIOutput* output = NULL;
-    const HRESULT outputResult = adapter->EnumOutputs(0, &output);
+    for (UINT index = 0; index < 8; ++index) {
+        IDXGIOutput* candidate = NULL;
+        if (FAILED(adapter->EnumOutputs(index, &candidate)) || !candidate) {
+            break;
+        }
+        DXGI_OUTPUT_DESC outputDesc;
+        MONITORINFO info;
+        ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (SUCCEEDED(candidate->GetDesc(&outputDesc)) &&
+            GetMonitorInfoA(outputDesc.Monitor, &info) &&
+            (info.dwFlags & MONITORINFOF_PRIMARY)) {
+            output = candidate;
+            break;
+        }
+        candidate->Release();
+    }
+    if (!output) {
+        adapter->EnumOutputs(0, &output);
+    }
     adapter->Release();
-    if (FAILED(outputResult) || !output) {
+    if (!output) {
         return false;
     }
+    /* DXGI_ENUM_MODES_SCALING (2) also lists the stretched modes the display
+       can scale to, which the default list leaves out. (1 is
+       DXGI_ENUM_MODES_INTERLACED, not scaling.) */
+    const UINT modeFlags = DXGI_ENUM_MODES_SCALING;
     UINT count = 0;
-    HRESULT hr = output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0,
-                                            &count, NULL);
+    HRESULT hr = output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM,
+                                            modeFlags, &count, NULL);
     if (FAILED(hr) || count == 0) {
         output->Release();
         return false;
     }
     modes->resize(count);
-    hr = output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &count,
-                                    modes->data());
+    hr = output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, modeFlags,
+                                    &count, modes->data());
     output->Release();
     if (FAILED(hr) || count == 0) {
         modes->clear();
@@ -2497,6 +2522,26 @@ ID3D10SamplerState* ResolveD3D10Sampler(ID3D10Device* device,
                                         ID3D10SamplerState* sampler,
                                         bool* rebuilt);
 
+/* The remembered engine sampler is held with a reference so the later restore
+   can never rebind a sampler the engine has since released. */
+void SetD3D10EngineSampler(D3D10DeviceEntry* entry, UINT slot,
+                           ID3D10SamplerState* sampler) {
+    if (!entry || slot >= D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        return;
+    }
+    ID3D10SamplerState* old = entry->psEngineSamplers[slot];
+    if (old == sampler) {
+        return;
+    }
+    if (sampler) {
+        sampler->AddRef();
+    }
+    entry->psEngineSamplers[slot] = sampler;
+    if (old) {
+        old->Release();
+    }
+}
+
 ID3D10SamplerState* EnsureD3D10ShadowCmpSampler(D3D10DeviceEntry* entry) {
     if (!entry || !entry->device) {
         return NULL;
@@ -2557,7 +2602,7 @@ void D3D10UpdateShadowCmpSamplerBinding(D3D10DeviceEntry* entry,
     } else if (entry->psShadowSamplerBound) {
         ID3D10SamplerState* engine = ResolveD3D10Sampler(
             entry->device, entry, entry->psEngineSamplers[1], NULL);
-        entry->psEngineSamplers[1] = engine;
+        SetD3D10EngineSampler(entry, 1, engine);
         real(entry->device, 1, 1, &engine);
         entry->psShadowSamplerBound = false;
     }
@@ -2580,6 +2625,69 @@ const unsigned kMaxD3D10TrackedSamplers = 1024;
 D3D10TrackedSampler g_d3d10TrackedSamplers[kMaxD3D10TrackedSamplers];
 unsigned g_d3d10TrackedSamplerCount = 0;
 bool g_loggedD3D10SamplerRegistryFull = false;
+
+/* Pointer -> registry index lookup (open addressing, 0 = empty, -1 = removed),
+   so the per-bind sampler detours do not scan the whole registry. Holds the
+   original and any rebuilt sampler of each tracked entry. */
+const unsigned kD3D10SamplerHashSize = 4096;
+int g_d3d10SamplerHash[kD3D10SamplerHashSize];
+
+unsigned D3D10SamplerHashSlot(const void* p) {
+    return (unsigned)((((size_t)p >> 4) * 2654435761u) >> 8) &
+           (kD3D10SamplerHashSize - 1);
+}
+
+D3D10TrackedSampler* FindD3D10TrackedSampler(ID3D10Device* device,
+                                             const void* sampler) {
+    unsigned slot = D3D10SamplerHashSlot(sampler);
+    for (unsigned probe = 0; probe < kD3D10SamplerHashSize; ++probe) {
+        const int value = g_d3d10SamplerHash[slot];
+        if (value == 0) {
+            return NULL;
+        }
+        if (value > 0) {
+            D3D10TrackedSampler& candidate =
+                g_d3d10TrackedSamplers[value - 1];
+            if (candidate.device == device &&
+                ((const void*)candidate.original == sampler ||
+                 (const void*)candidate.current == sampler)) {
+                return &candidate;
+            }
+        }
+        slot = (slot + 1) & (kD3D10SamplerHashSize - 1);
+    }
+    return NULL;
+}
+
+void InsertD3D10SamplerHash(const void* sampler, unsigned index) {
+    unsigned slot = D3D10SamplerHashSlot(sampler);
+    for (unsigned probe = 0; probe < kD3D10SamplerHashSize; ++probe) {
+        if (g_d3d10SamplerHash[slot] <= 0) {
+            g_d3d10SamplerHash[slot] = (int)index + 1;
+            return;
+        }
+        slot = (slot + 1) & (kD3D10SamplerHashSize - 1);
+    }
+}
+
+void RemoveD3D10SamplerHash(const void* sampler, unsigned index) {
+    unsigned slot = D3D10SamplerHashSlot(sampler);
+    for (unsigned probe = 0; probe < kD3D10SamplerHashSize; ++probe) {
+        const int value = g_d3d10SamplerHash[slot];
+        if (value == 0) {
+            return;
+        }
+        if (value == (int)index + 1) {
+            const D3D10TrackedSampler& t = g_d3d10TrackedSamplers[index];
+            if ((const void*)t.original == sampler ||
+                (const void*)t.current == sampler) {
+                g_d3d10SamplerHash[slot] = -1;
+                return;
+            }
+        }
+        slot = (slot + 1) & (kD3D10SamplerHashSize - 1);
+    }
+}
 
 float D3D10TargetSamplerBias(float baseBias, float visualBias) {
     float bias = baseBias + visualBias;
@@ -2640,10 +2748,8 @@ void RegisterD3D10Sampler(ID3D10Device* device, ID3D10SamplerState* sampler,
     if (!device || !sampler || !baseDesc) {
         return;
     }
-    for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
-        if (g_d3d10TrackedSamplers[i].original == sampler) {
-            return;
-        }
+    if (FindD3D10TrackedSampler(device, sampler)) {
+        return;
     }
     if (g_d3d10TrackedSamplerCount >= kMaxD3D10TrackedSamplers) {
         if (!g_loggedD3D10SamplerRegistryFull) {
@@ -2654,6 +2760,7 @@ void RegisterD3D10Sampler(ID3D10Device* device, ID3D10SamplerState* sampler,
         }
         return;
     }
+    const unsigned newIndex = g_d3d10TrackedSamplerCount;
     D3D10TrackedSampler& entry =
         g_d3d10TrackedSamplers[g_d3d10TrackedSamplerCount++];
     ZeroMemory(&entry, sizeof(entry));
@@ -2664,6 +2771,7 @@ void RegisterD3D10Sampler(ID3D10Device* device, ID3D10SamplerState* sampler,
     entry.appliedBias = appliedBias;
     entry.hasSeparateCurrent = false;
     sampler->AddRef(); /* registry keeps the original valid for later rebuilds */
+    InsertD3D10SamplerHash(sampler, newIndex);
 }
 
 ID3D10SamplerState* ResolveD3D10Sampler(ID3D10Device* device,
@@ -2676,15 +2784,7 @@ ID3D10SamplerState* ResolveD3D10Sampler(ID3D10Device* device,
     if (!device || !sampler) {
         return sampler;
     }
-    D3D10TrackedSampler* tracked = NULL;
-    for (unsigned i = 0; i < g_d3d10TrackedSamplerCount; ++i) {
-        D3D10TrackedSampler& candidate = g_d3d10TrackedSamplers[i];
-        if (candidate.device == device &&
-            (candidate.original == sampler || candidate.current == sampler)) {
-            tracked = &candidate;
-            break;
-        }
-    }
+    D3D10TrackedSampler* tracked = FindD3D10TrackedSampler(device, sampler);
     if (!tracked) {
         return sampler;
     }
@@ -2703,10 +2803,13 @@ ID3D10SamplerState* ResolveD3D10Sampler(ID3D10Device* device,
     if (FAILED(real(device, &desc, &fresh)) || !fresh) {
         return tracked->current ? tracked->current : sampler;
     }
+    const unsigned trackedIndex = (unsigned)(tracked - g_d3d10TrackedSamplers);
     if (tracked->hasSeparateCurrent && tracked->current) {
+        RemoveD3D10SamplerHash(tracked->current, trackedIndex);
         tracked->current->Release();
     }
     tracked->current = fresh;
+    InsertD3D10SamplerHash(fresh, trackedIndex);
     tracked->hasSeparateCurrent = true;
     tracked->appliedBias = desiredBias;
     if (rebuilt) {
@@ -2741,7 +2844,7 @@ void STDMETHODCALLTYPE D3D10PSSetSamplersDetour(
     }
     if (entry) {
         for (UINT i = 0; i < numSamplers; ++i) {
-            entry->psEngineSamplers[startSlot + i] = local[i];
+            SetD3D10EngineSampler(entry, startSlot + i, local[i]);
         }
         if (IsD3D10ShadowCmpShader(entry->currentPixelShader) &&
             startSlot <= 1 && startSlot + numSamplers > 1) {
@@ -2816,6 +2919,8 @@ void RebindD3D10SamplerStage(D3D10DeviceEntry* entry, bool pixelStage,
     if (pixelStage) {
         ZeroMemory(bound, sizeof(bound));
         device->PSGetSamplers(0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        ID3D10SamplerState* gotPS[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        memcpy(gotPS, bound, sizeof(gotPS));
         for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
             if (bound[i]) {
                 bound[i] = ResolveD3D10Sampler(device, entry, bound[i], NULL);
@@ -2826,10 +2931,15 @@ void RebindD3D10SamplerStage(D3D10DeviceEntry* entry, bool pixelStage,
         if (real) {
             real(device, 0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
         }
+        for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+            if (gotPS[i]) gotPS[i]->Release();   /* Get*Samplers added a ref */
+        }
     }
     if (vertexStage) {
         ZeroMemory(bound, sizeof(bound));
         device->VSGetSamplers(0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        ID3D10SamplerState* gotVS[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        memcpy(gotVS, bound, sizeof(gotVS));
         for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
             if (bound[i]) {
                 bound[i] = ResolveD3D10Sampler(device, entry, bound[i], NULL);
@@ -2840,10 +2950,15 @@ void RebindD3D10SamplerStage(D3D10DeviceEntry* entry, bool pixelStage,
         if (real) {
             real(device, 0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
         }
+        for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+            if (gotVS[i]) gotVS[i]->Release();
+        }
     }
     if (geometryStage) {
         ZeroMemory(bound, sizeof(bound));
         device->GSGetSamplers(0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        ID3D10SamplerState* gotGS[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
+        memcpy(gotGS, bound, sizeof(gotGS));
         for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
             if (bound[i]) {
                 bound[i] = ResolveD3D10Sampler(device, entry, bound[i], NULL);
@@ -2853,6 +2968,9 @@ void RebindD3D10SamplerStage(D3D10DeviceEntry* entry, bool pixelStage,
             ? entry->gsSetSamplers : g_realD3D10GSSetSamplers;
         if (real) {
             real(device, 0, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, bound);
+        }
+        for (UINT i = 0; i < D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+            if (gotGS[i]) gotGS[i]->Release();
         }
     }
 }

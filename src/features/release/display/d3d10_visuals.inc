@@ -459,6 +459,29 @@ void STDMETHODCALLTYPE D3D10PSSetShaderDetour(ID3D10Device* device,
     }
 }
 
+/* Log a driver-rejected replacement once per (kind, hash): the same cooked
+   shader can be created more than once, and the fallback below is expected to
+   succeed with the original bytecode. */
+void LogD3D10RejectedReplacementOnce(const char* kind, unsigned hash,
+                                     HRESULT hr) {
+    static unsigned loggedHashes[192];
+    static char loggedKinds[192];
+    static unsigned loggedCount = 0;
+    const char kindChar = (kind && kind[0]) ? kind[0] : '?';
+    for (unsigned i = 0; i < loggedCount; ++i) {
+        if (loggedHashes[i] == hash && loggedKinds[i] == kindChar) {
+            return;
+        }
+    }
+    if (loggedCount < sizeof(loggedHashes) / sizeof(loggedHashes[0])) {
+        loggedHashes[loggedCount] = hash;
+        loggedKinds[loggedCount] = kindChar;
+        ++loggedCount;
+    }
+    Log(EE_LEVEL_WARN, "display: D3D10 %s replacement %08X rejected "
+        "(hr=0x%08X); using the original shader", kind, hash, (unsigned)hr);
+}
+
 HRESULT STDMETHODCALLTYPE D3D10CreateVertexShaderDetour(
     ID3D10Device* device, const void* bytecode, SIZE_T length,
     ID3D10VertexShader** shader) {
@@ -470,12 +493,17 @@ HRESULT STDMETHODCALLTYPE D3D10CreateVertexShaderDetour(
     }
     const unsigned hash = HashD3D10Shader(bytecode, length);
     std::vector<char> replacement;
-    const bool hasReplacement =
+    bool hasReplacement =
         bytecode && length && FindD3D10ShaderReplacement("vs", hash,
                                                          &replacement);
-    const HRESULT hr = hasReplacement
+    HRESULT hr = hasReplacement
         ? real(device, replacement.data(), replacement.size(), shader)
         : real(device, bytecode, length, shader);
+    if (FAILED(hr) && hasReplacement) {
+        LogD3D10RejectedReplacementOnce("vs", hash, hr);
+        hasReplacement = false;
+        hr = real(device, bytecode, length, shader);
+    }
     if (SUCCEEDED(hr)) {
         LogD3D10ShaderCreated("vs", hash, bytecode, length,
                               shader ? (void*)*shader : NULL, hasReplacement);
@@ -494,12 +522,17 @@ HRESULT STDMETHODCALLTYPE D3D10CreateGeometryShaderDetour(
     }
     const unsigned hash = HashD3D10Shader(bytecode, length);
     std::vector<char> replacement;
-    const bool hasReplacement =
+    bool hasReplacement =
         bytecode && length && FindD3D10ShaderReplacement("gs", hash,
                                                          &replacement);
-    const HRESULT hr = hasReplacement
+    HRESULT hr = hasReplacement
         ? real(device, replacement.data(), replacement.size(), shader)
         : real(device, bytecode, length, shader);
+    if (FAILED(hr) && hasReplacement) {
+        LogD3D10RejectedReplacementOnce("gs", hash, hr);
+        hasReplacement = false;
+        hr = real(device, bytecode, length, shader);
+    }
     if (SUCCEEDED(hr)) {
         LogD3D10ShaderCreated("gs", hash, bytecode, length,
                               shader ? (void*)*shader : NULL, hasReplacement);
@@ -526,14 +559,22 @@ HRESULT STDMETHODCALLTYPE D3D10CreatePixelShaderDetour(
         hasReplacement = FindD3D10ShaderFamilyReplacement(
             "ps", bytecode, length, &replacement, &familyName);
     }
-    const HRESULT hr = hasReplacement
+    HRESULT hr = hasReplacement
         ? real(device, replacement.data(), replacement.size(), shader)
         : real(device, bytecode, length, shader);
+    bool replacementRejected = false;
+    if (FAILED(hr) && hasReplacement) {
+        LogD3D10RejectedReplacementOnce("ps", hash, hr);
+        hasReplacement = false;
+        familyName = NULL;
+        replacementRejected = true;
+        hr = real(device, bytecode, length, shader);
+    }
     if (SUCCEEDED(hr)) {
         if (hasReplacement && familyName) {
             Log(EE_LEVEL_INFO, "display: D3D10 shader family %s matches %08X "
                 "(%u bytes)", familyName, hash, (unsigned)length);
-        } else if (!hasReplacement) {
+        } else if (!hasReplacement && !replacementRejected) {
             LogD3D10UnreplacedShaderFamily("ps", hash, bytecode, length);
         }
         LogD3D10ShaderCreated("ps", hash, bytecode, length,
@@ -868,12 +909,16 @@ void RunD3D10ShadowBlur(D3D10DeviceEntry* entry) {
                 "by EE_SM4_NO_SHADOW_BLUR");
         }
     }
-    if (disabledByEnv) {
+    if (disabledByEnv || !g_visuals.shadowDenoise) {
         return;
     }
     if (!entry || !entry->device || g_inD3D10ShadowBlur ||
         !(entry->draw || g_realD3D10Draw)) {
         return;
+    }
+    if (g_d3d10ShadowBlur.failed &&
+        g_d3d10ShadowBlur.ownerDevice == entry->device) {
+        return;   /* state creation failed once; do not retry every draw */
     }
     ID3D10RenderTargetView* actualRtv = NULL;
     ID3D10DepthStencilView* actualDsv = NULL;
@@ -895,9 +940,33 @@ void RunD3D10ShadowBlur(D3D10DeviceEntry* entry) {
         actualRtv->Release();
         return;
     }
+    /* The 4-tap bilinear blur needs a filterable format; a 32-bit float
+       target is not guaranteed to be on older GPUs. */
+    {
+        static DXGI_FORMAT checkedFormat = DXGI_FORMAT_UNKNOWN;
+        static bool checkedFilterable = false;
+        if (checkedFormat != format) {
+            UINT support = 0;
+            checkedFormat = format;
+            checkedFilterable =
+                SUCCEEDED(entry->device->CheckFormatSupport(format, &support)) &&
+                (support & D3D10_FORMAT_SUPPORT_SHADER_SAMPLE) &&
+                (support & D3D10_FORMAT_SUPPORT_RENDER_TARGET);
+            if (!checkedFilterable) {
+                Log(EE_LEVEL_WARN, "display: D3D10 shadow-mask denoise skipped "
+                    "for format %u (not sampleable/renderable)",
+                    (unsigned)format);
+            }
+        }
+        if (!checkedFilterable) {
+            actualRtv->Release();
+            return;
+        }
+    }
     if (!CreateD3D10ShadowBlurStates(entry)) {
         Log(EE_LEVEL_WARN, "display: D3D10 shadow-mask denoise: state "
-            "creation failed");
+            "creation failed; the pass is disabled for this device");
+        g_d3d10ShadowBlur.failed = true;
         actualRtv->Release();
         return;
     }

@@ -223,10 +223,11 @@ struct VisualSettings {
     int   modelLodBias;     /* -3 highest detail .. +3 lowest detail; 0 = stock */
     float specularAAStrength; /* D3D10 material Specular AA strength, 0..1 */
     float specularAAVariance; /* D3D10 material Specular AA variance scale */
+    int   shadowDenoise;    /* D3D10 shadow-mask 3x3 denoise pass on/off */
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f };
+                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1 };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -499,6 +500,11 @@ void ReadVisualsIni(bool force = false) {
     if (g_visuals.specularAAVariance > 512.0f) {
         g_visuals.specularAAVariance = 512.0f;
     }
+    /* Hidden A/B key: 0 turns the D3D10 shadow-mask denoise pass off. Read
+       only; never written back. */
+    g_visuals.shadowDenoise =
+        GetPrivateProfileIntA("Visuals", "ShadowDenoise", 1,
+                              g_visualsIniPath.c_str()) != 0;
 }
 
 /* Supersampled backbuffer size: window stays at the output size, the backbuffer
