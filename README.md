@@ -90,6 +90,7 @@ relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** butt
 - **FrankenSama** - project and tuning.
 - **Dear ImGui 1.93.1** - MIT; bundled with its licence; see `THIRD-PARTY-NOTICES.md`.
 - Everything else is original work, MIT licensed; see `LICENSE`.
+- Not affiliated with or endorsed by Bandai Namco or Ninja Theory.
 
 ## Disclaimer
 
