@@ -376,7 +376,7 @@ void UpdateD3D10EEParamsEntry(D3D10DeviceEntry* entry) {
     params[5][0] = g_visuals.shadowBias;
     params[5][1] = g_visuals.shadowSlopeBias;
     params[5][2] = 0.0f;
-    params[5][3] = 0.0f;
+    params[5][3] = g_visuals.shadowRadius; /* PCF disk radius, shadow-map texels */
     /* [6] EE_SpecAAParams (material blobs): x strength, y variance scale */
     params[6][0] = g_visuals.specularAAStrength;
     params[6][1] = g_visuals.specularAAVariance;

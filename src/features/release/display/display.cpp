@@ -217,6 +217,7 @@ struct VisualSettings {
     float motionMaxBlur;
     float shadowBias;       /* receiver-side constant shadow depth bias */
     float shadowSlopeBias;  /* receiver-side slope-scaled shadow bias */
+    float shadowRadius;     /* D3D10 PCF disk radius in shadow-map texels */
     float mipBias;          /* negative texture LOD bias */
     float sharpen;          /* post-tonemap unsharp mask strength, 0..1 */
     int   modelLodBias;     /* -3 highest detail .. +3 lowest detail; 0 = stock */
@@ -225,7 +226,7 @@ struct VisualSettings {
 };
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
-                             0.0f, 0.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f };
+                             0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -435,6 +436,18 @@ void ReadVisualsIni(bool force = false) {
     }
     if (g_visuals.shadowSlopeBias > 8.0f) {
         g_visuals.shadowSlopeBias = 8.0f;
+    }
+    /* D3D10 shadow PCF disk radius (hidden key, default 10.0 shadow-map texels).
+       Matches the locked MonkeyEngine.ini ShadowFilterRadius=10 / the owner-
+       approved D3D9 32-tap rotated PCF look. 0 falls back to the shader default. */
+    GetPrivateProfileStringA("Visuals", "ShadowRadius", "10.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visuals.shadowRadius = (float)atof(buffer);
+    if (g_visuals.shadowRadius < 0.0f) {
+        g_visuals.shadowRadius = 0.0f;
+    }
+    if (g_visuals.shadowRadius > 20.0f) {
+        g_visuals.shadowRadius = 20.0f;
     }
 
     GetPrivateProfileStringA("Visuals", "MipBias", "0.0", buffer,
