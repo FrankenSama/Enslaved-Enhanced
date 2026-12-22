@@ -33,6 +33,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <d3d9.h>
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
@@ -52,6 +53,9 @@
 
 #include "core/hook.h"
 #include "include/eeloader_api.h"
+#include "loader/version.h"
+
+#pragma comment(lib, "winhttp.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg,
                                                             WPARAM wParam,
@@ -67,6 +71,9 @@ std::string g_visualsIniPath;
 std::string g_framecapIniPath;
 std::string g_logFolder;
 std::string g_logPath;
+
+/* Panel-only translations (English source strings are lookup keys). */
+#include "hudgui_i18n.inl"
 
 typedef int (__cdecl *SubtitleFontGetFn)(void);
 typedef int (__cdecl *SubtitleFontSetFn)(int);
@@ -93,9 +100,10 @@ struct PanelSettings {
     unsigned uiScale;      /* extra size percent on top of automatic resolution scaling */
     float    opacity;      /* panel background opacity, 0.35-1.00 */
     int      statsAlways;  /* keep the top-right stats box visible while closed */
+    char     language[24]; /* auto / en / es / fr / de / it / pt-BR */
 };
 
-PanelSettings g_settings = { true, VK_F10, 100, 0.85f, 0 };
+PanelSettings g_settings = { true, VK_F10, 100, 0.85f, 0, "auto" };
 
 const char* kDefaultIni =
     "; Enslaved Enhanced - in-game settings panel\r\n"
@@ -110,7 +118,9 @@ const char* kDefaultIni =
     "; Keep the top-right stats box visible while the panel is closed (0/1).\r\n"
     "StatsAlways=0\r\n"
     "; Virtual-key code that opens the panel; 0x79 is F10.\r\n"
-    "ToggleKey=0x79\r\n";
+    "ToggleKey=0x79\r\n"
+    "; Panel language: auto (Windows display language), en, es, fr, de, it or pt-BR.\r\n"
+    "Language=auto\r\n";
 
 float g_uiScale = 1.0f;
 float g_autoScale = 1.0f;
@@ -177,6 +187,13 @@ void LoadSettings(const std::string& path) {
     if (g_settings.opacity < 0.35f) g_settings.opacity = 0.35f;
     if (g_settings.opacity > 1.0f) g_settings.opacity = 1.0f;
     g_settings.statsAlways = GetPrivateProfileIntA("Panel", "StatsAlways", 0, ini) != 0 ? 1 : 0;
+    GetPrivateProfileStringA("Panel", "Language", "auto", g_settings.language,
+                             sizeof(g_settings.language), ini);
+    if (!g_settings.language[0]) {
+        _snprintf_s(g_settings.language, sizeof(g_settings.language), _TRUNCATE,
+                    "auto");
+    }
+    g_panelLanguage = ResolveUiLanguage(g_settings.language);
     g_uiScale = ((float)g_settings.uiScale / 100.0f) * g_autoScale;
 }
 
@@ -814,9 +831,9 @@ void DrawStatsBox() {
     char line2[96];
     _snprintf_s(line2, sizeof(line2), _TRUNCATE, "%u / %u MiB (%u%%)",
                 g_vaUsedMiB, g_vaTotalMiB, pct);
-    char line3[96];
+    char line3[160];
     _snprintf_s(line3, sizeof(line3), _TRUNCATE,
-                "Free Block: %u MiB  |  VRAM: %u MiB free",
+                Tr("Free Block: %u MiB  |  VRAM: %u MiB free"),
                 g_freeBlockMiB, g_vramFreeMiB);
     const float padX = 13.0f * s;
     const float padY = 9.0f * s;
@@ -825,8 +842,8 @@ void DrawStatsBox() {
     const float spacing = 4.0f * s;
     float width = ImGui::CalcTextSize(line3).x;
     const float w2 = ImGui::CalcTextSize(line2).x +
-                     ImGui::CalcTextSize("32-bit VA: ").x +
-                     ImGui::CalcTextSize(" (4GB LAA)").x;
+                     ImGui::CalcTextSize(Tr("32-bit VA:")).x +
+                     ImGui::CalcTextSize(" (4GB LAA)").x + 4.0f * s;
     const float w1 = ImGui::CalcTextSize("000.0 FPS (00.00 ms)").x;
     if (w2 > width) {
         width = w2;
@@ -862,7 +879,7 @@ void DrawStatsBox() {
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
     ImGui::TextColored(ImVec4(0.68f, 0.87f, 1.0f, 1.0f),
                        "%.1f FPS (%.2f ms)", g_fps, g_frameMs);
-    ImGui::TextColored(ImVec4(0.45f, 0.86f, 0.62f, 1.0f), "32-bit VA:");
+    ImGui::TextColored(ImVec4(0.45f, 0.86f, 0.62f, 1.0f), "%s", Tr("32-bit VA:"));
     ImGui::SameLine(0.0f, 4.0f * s);
     ImGui::TextUnformatted(line2);
     ImGui::SameLine(0.0f, 6.0f * s);
@@ -1066,6 +1083,17 @@ void Hint(const char* text) {
     ImGui::Dummy(ImVec2(0.0f, 3.0f * s));
 }
 
+/* Colored status line for the update checker (wrapped like a hint). */
+void Notice(const char* text, const ImVec4& color) {
+    const float s = g_uiScale;
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0.0f, 3.0f * s));
+}
+
 void SectionHeader(const char* title) {
     const float s = g_uiScale;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1091,79 +1119,79 @@ void SectionHeader(const char* title) {
 /* ---- categories ---------------------------------------------------------- */
 void DrawHudPage() {
     const float s = g_uiScale;
-    Hint("Edits hudscale.ini; the game applies it live.");
+    Hint(Tr("Edits hudscale.ini; the game applies it live."));
 
-    SectionHeader("HUD");
+    SectionHeader(Tr("HUD"));
     bool hudOn = g_values.enabled != 0;
-    if (RowCheckbox("HUD fixes enabled", &hudOn, "live")) {
+    if (RowCheckbox(Tr("HUD fixes enabled"), &hudOn, "live")) {
         g_values.enabled = hudOn ? 1 : 0;
     }
     if (!hudOn) {
-        Hint("Off: the game's original HUD is drawn.");
+        Hint(Tr("Off: the game's original HUD is drawn."));
     }
     bool hideHud = g_values.hideHud != 0;
-    if (RowCheckbox("Hide the gameplay HUD", &hideHud, "live")) {
+    if (RowCheckbox(Tr("Hide the gameplay HUD"), &hideHud, "live")) {
         g_values.hideHud = hideHud ? 1 : 0;
     }
-    Hint("Health, ring, orb, prompts and reticle; menus and subtitles stay visible.");
+    Hint(Tr("Health, ring, orb, prompts and reticle; menus and subtitles stay visible."));
 
-    SectionHeader("Size");
-    RowSliderInt("Whole HUD %", &g_values.scalePercent, 50, 200, "%d%%", "live");
-    Hint("Applies to every element below.");
+    SectionHeader(Tr("Size"));
+    RowSliderInt(Tr("Whole HUD %"), &g_values.scalePercent, 50, 200, "%d%%", "live");
+    Hint(Tr("Applies to every element below."));
 
-    SectionHeader("Health & shield bars");
-    RowSliderInt("Glyph size %", &g_values.barIconScale, 25, 200, "%d%%", "live");
-    RowSliderInt("Glyph offset X", &g_values.barIconOffsetX, -100, 100, "%d", "live");
-    RowSliderInt("Glyph offset Y", &g_values.barIconOffsetY, -100, 100, "%d", "live");
-    Hint("Top-left vitals. The bars follow the HUD size; these are their glyphs.");
+    SectionHeader(Tr("Health & shield bars"));
+    RowSliderInt(Tr("Glyph size %"), &g_values.barIconScale, 25, 200, "%d%%", "live");
+    RowSliderInt(Tr("Glyph offset X"), &g_values.barIconOffsetX, -100, 100, "%d", "live");
+    RowSliderInt(Tr("Glyph offset Y"), &g_values.barIconOffsetY, -100, 100, "%d", "live");
+    Hint(Tr("Top-left vitals. The bars follow the HUD size; these are their glyphs."));
 
-    SectionHeader("Trip's Status");
-    RowSliderInt("Status size %", &g_values.tripsStatusScale, 25, 200, "%d%%", "live");
-    RowSliderInt("Locator ring %", &g_values.overlayScale, 25, 200, "%d%%", "live");
-    RowSliderInt("Ring offset X %", &g_values.overlayOffsetX, -25, 25, "%d%%", "live");
-    RowSliderInt("Ring offset Y %", &g_values.overlayOffsetY, -25, 25, "%d%%", "live");
-    RowSliderInt("Command icon %", &g_values.overlayIconScale, 0, 300, "%d%%", "live");
-    RowSliderInt("Wheel offset X %", &g_values.commandOffsetX, -25, 25, "%d%%", "live");
-    RowSliderInt("Wheel offset Y %", &g_values.commandOffsetY, -25, 25, "%d%%", "live");
-    Hint("Bottom-left condition, Decoy ring and EMP meter. Ring and icon offsets are percent of the screen.");
+    SectionHeader(Tr("Trip's Status"));
+    RowSliderInt(Tr("Status size %"), &g_values.tripsStatusScale, 25, 200, "%d%%", "live");
+    RowSliderInt(Tr("Locator ring %"), &g_values.overlayScale, 25, 200, "%d%%", "live");
+    RowSliderInt(Tr("Ring offset X %"), &g_values.overlayOffsetX, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Ring offset Y %"), &g_values.overlayOffsetY, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Command icon %"), &g_values.overlayIconScale, 0, 300, "%d%%", "live");
+    RowSliderInt(Tr("Wheel offset X %"), &g_values.commandOffsetX, -25, 25, "%d%%", "live");
+    RowSliderInt(Tr("Wheel offset Y %"), &g_values.commandOffsetY, -25, 25, "%d%%", "live");
+    Hint(Tr("Bottom-left condition, Decoy ring and EMP meter. Ring and icon offsets are percent of the screen."));
 
-    SectionHeader("Orb counter");
-    Hint("The counter is hidden until you pick an orb up.");
+    SectionHeader(Tr("Orb counter"));
+    Hint(Tr("The counter is hidden until you pick an orb up."));
     bool debug = g_values.debugOrb != 0;
-    if (RowCheckbox("Hold the counter on", &debug, "live")) {
+    if (RowCheckbox(Tr("Hold the counter on"), &debug, "live")) {
         g_values.debugOrb = debug ? 1 : 0;
     }
     if (debug) {
-        RowSliderInt("Shown value", &g_values.debugOrbValue, 0, 9999, "%d", "live");
-        Hint("A fixed number, so its text can be placed without waiting for a pickup.");
+        RowSliderInt(Tr("Shown value"), &g_values.debugOrbValue, 0, 9999, "%d", "live");
+        Hint(Tr("A fixed number, so its text can be placed without waiting for a pickup."));
     }
-    RowSliderInt("Text X", &g_values.orbTextDX, -100, 200, "%d", "live");
-    RowSliderInt("Text Y", &g_values.orbTextDY, -100, 200, "%d", "live");
+    RowSliderInt(Tr("Text X"), &g_values.orbTextDX, -100, 200, "%d", "live");
+    RowSliderInt(Tr("Text Y"), &g_values.orbTextDY, -100, 200, "%d", "live");
 
-    SectionHeader("HUD text");
-    RowSliderInt("HUD text %", &g_values.textScale, 50, 200, "%d%%", "live");
-    RowSliderInt("UI text %", &g_values.uiTextScale, 50, 300, "%d%%", "live");
-    Hint("Plain Canvas text (tips, prompts, orb number) and UI scene text (menus, EXTRAS, tutorial tips).");
+    SectionHeader(Tr("HUD text"));
+    RowSliderInt(Tr("HUD text %"), &g_values.textScale, 50, 200, "%d%%", "live");
+    RowSliderInt(Tr("UI text %"), &g_values.uiTextScale, 50, 300, "%d%%", "live");
+    Hint(Tr("Plain Canvas text (tips, prompts, orb number) and UI scene text (menus, EXTRAS, tutorial tips)."));
 
-    SectionHeader("Subtitles");
-    RowSliderInt("Text size %", &g_values.subtitleScale, 50, 300, "%d%%", "live");
-    RowSliderInt("Centre shift", &g_values.captionDX, -300, 300, "%d", "live");
+    SectionHeader(Tr("Subtitles"));
+    RowSliderInt(Tr("Text size %"), &g_values.subtitleScale, 50, 300, "%d%%", "live");
+    RowSliderInt(Tr("Centre shift"), &g_values.captionDX, -300, 300, "%d", "live");
     ResolveSubtitleFont();
     if (g_subtitleFontGet && g_subtitleFontSet) {
         int choice = g_subtitleFontGet() == 0 ? 1 : 0;
-        const char* fonts[] = { "Game default", "Eurostile" };
-        if (RowCombo("Font", &choice, fonts, 2, "")) {
+        const char* fonts[] = { Tr("Game default"), "Eurostile" };
+        if (RowCombo(Tr("Font"), &choice, fonts, 2, "")) {
             if (!g_subtitleFontSet(choice == 0 ? 1 : 0)) {
-                Hint("Could not save the font choice; see the log.");
+                Hint(Tr("Could not save the font choice; see the log."));
             }
         }
-        Hint("Applies on the next launch; the size is live.");
+        Hint(Tr("Applies on the next launch; the size is live."));
     } else {
-        Hint("Font choice: hudscale not ready yet.");
+        Hint(Tr("Font choice: hudscale not ready yet."));
     }
 
     ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
-    if (BlueButton("Reset HUD to established defaults")) {
+    if (BlueButton(Tr("Reset HUD to established defaults"))) {
         g_values.enabled = 1;
         g_values.scalePercent = 92;
         g_values.barIconScale = 68;
@@ -1189,31 +1217,31 @@ void DrawHudPage() {
         g_values.commandOffsetY = 0;
         g_values.hideHud = 0;
     }
-    Hint("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, "
-         "icon 138 at 800p (300 otherwise), UI text 100.");
+    Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, "
+            "icon 138 at 800p (300 otherwise), UI text 100."));
 }
 
 void DrawDisplayPage() {
     const float s = g_uiScale;
-    Hint("Changes are saved to display.ini and apply on the next launch. Press Save before quitting.");
+    Hint(Tr("Changes are saved to display.ini and apply on the next launch. Press Save before quitting."));
 
-    SectionHeader("Display");
+    SectionHeader(Tr("Display"));
     bool displayOn = g_displayValues.enabled != 0;
-    if (RowCheckbox("Manage the game's display", &displayOn, "")) {
+    if (RowCheckbox(Tr("Manage the game's display"), &displayOn, "")) {
         g_displayValues.enabled = displayOn ? 1 : 0;
     }
     if (!displayOn) {
-        Hint("Off: the game's own display options are in charge.");
+        Hint(Tr("Off: the game's own display options are in charge."));
     }
     bool autoResolution = g_displayValues.autoResolution != 0;
-    if (RowCheckbox("Match my monitor on startup", &autoResolution, "")) {
+    if (RowCheckbox(Tr("Match my monitor on startup"), &autoResolution, "")) {
         g_displayValues.autoResolution = autoResolution ? 1 : 0;
     }
-    Hint("Picks the 16:9, 16:10 or 21:9 preset that matches the primary monitor's current mode at the next launch.");
+    Hint(Tr("Picks the 16:9, 16:10 or 21:9 preset that matches the primary monitor's current mode at the next launch."));
 
-    SectionHeader("Resolution");
+    SectionHeader(Tr("Resolution"));
     {
-        RowMetrics m = BeginRow("16:9 presets");
+        RowMetrics m = BeginRow(Tr("16:9 presets"));
         const float bw = 58.0f * s;
         const float bh = 22.0f * s;
         if (ImGui::Button("720p##169", ImVec2(bw, bh))) {
@@ -1246,7 +1274,7 @@ void DrawDisplayPage() {
         EndRow(m, bh, "");
     }
     {
-        RowMetrics m = BeginRow("16:10 presets");
+        RowMetrics m = BeginRow(Tr("16:10 presets"));
         const float bw = 58.0f * s;
         const float bh = 22.0f * s;
         if (ImGui::Button("800p##1610", ImVec2(bw, bh))) {
@@ -1279,7 +1307,7 @@ void DrawDisplayPage() {
         EndRow(m, bh, "");
     }
     {
-        RowMetrics m = BeginRow("21:9 presets");
+        RowMetrics m = BeginRow(Tr("21:9 presets"));
         const float bw = 58.0f * s;
         const float bh = 22.0f * s;
         if (ImGui::Button("720p##219", ImVec2(bw, bh))) {
@@ -1313,24 +1341,24 @@ void DrawDisplayPage() {
     }
     const int oldWidth = g_displayValues.width;
     const int oldHeight = g_displayValues.height;
-    RowInputInt("Width", &g_displayValues.width, "", 16);
-    RowInputInt("Height", &g_displayValues.height, "", 8);
+    RowInputInt(Tr("Width"), &g_displayValues.width, "", 16);
+    RowInputInt(Tr("Height"), &g_displayValues.height, "", 8);
     if (g_displayValues.width != oldWidth || g_displayValues.height != oldHeight) {
         g_displayValues.autoResolution = 0;
     }
-    Hint("0 x 0 = the game's choice. With a gamepad, focus a field and "
-         "press left/right to adjust it; A edits the number.");
+    Hint(Tr("0 x 0 = the game's choice. With a gamepad, focus a field and "
+            "press left/right to adjust it; A edits the number."));
 
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
-    static char saveNote[160] = "";
-    if (BlueButton("Save display settings")) {
+    static char saveNote[256] = "";
+    if (BlueButton(Tr("Save display settings"))) {
         FlushDisplayValues();
         if (g_displayValues.autoResolution != 0) {
-            _snprintf_s(saveNote, sizeof(saveNote), _TRUNCATE,
-                        "Saved. The matching monitor preset will be chosen at the next launch.");
+            _snprintf_s(saveNote, sizeof(saveNote), _TRUNCATE, "%s",
+                        Tr("Saved. The matching monitor preset will be chosen at the next launch."));
         } else {
             _snprintf_s(saveNote, sizeof(saveNote), _TRUNCATE,
-                        "Saved. Restart the game to apply %dx%d.",
+                        Tr("Saved. Restart the game to apply %dx%d."),
                         g_displayValues.width, g_displayValues.height);
         }
     }
@@ -1343,11 +1371,11 @@ void DrawDisplayPage() {
         ZeroMemory(&present, sizeof(present));
         if (SUCCEEDED(g_device->GetSwapChain(0, &chain)) && chain) {
             if (SUCCEEDED(chain->GetPresentParameters(&present))) {
-                char nowText[96];
+                char nowText[128];
                 _snprintf_s(nowText, sizeof(nowText), _TRUNCATE,
-                            "Now: %ux%u %s", present.BackBufferWidth,
+                            Tr("Now: %ux%u %s"), present.BackBufferWidth,
                             present.BackBufferHeight,
-                            present.Windowed ? "windowed" : "fullscreen");
+                            present.Windowed ? Tr("windowed") : Tr("fullscreen"));
                 ImGui::TextColored(ImVec4(0.76f, 0.86f, 0.96f, 1.0f), "%s", nowText);
             }
             chain->Release();
@@ -1355,13 +1383,14 @@ void DrawDisplayPage() {
         D3DDISPLAYMODE mode;
         ZeroMemory(&mode, sizeof(mode));
         if (SUCCEEDED(g_device->GetDisplayMode(0, &mode))) {
-            ImGui::TextColored(kDimTextColor, "Desktop: %ux%u @%u Hz",
+            ImGui::TextColored(kDimTextColor, Tr("Desktop: %ux%u @%u Hz"),
                                mode.Width, mode.Height, mode.RefreshRate);
         }
     }
 
-    SectionHeader("Window");
-    const char* windowModes[] = { "As the game asked", "Borderless", "Windowed", "Fullscreen" };
+    SectionHeader(Tr("Window"));
+    const char* windowModes[] = { Tr("As the game asked"), Tr("Borderless"),
+                                  Tr("Windowed"), Tr("Fullscreen") };
     int windowMode = 0;
     if (g_displayValues.fullscreen == 1) {
         windowMode = 3;
@@ -1371,7 +1400,7 @@ void DrawDisplayPage() {
     } else if (g_displayValues.fullscreen == 0) {
         windowMode = 2;
     }
-    if (RowCombo("Window Mode", &windowMode, windowModes, 4, "")) {
+    if (RowCombo(Tr("Window Mode"), &windowMode, windowModes, 4, "")) {
         switch (windowMode) {
             case 1:
                 g_displayValues.fullscreen = 0;
@@ -1395,67 +1424,65 @@ void DrawDisplayPage() {
     if (RowCheckbox("VSync", &vsync, "")) {
         g_displayValues.vsync = vsync ? 1 : 0;
     }
-    Hint("Uses the patch's swap interval.");
+    Hint(Tr("Uses the patch's swap interval."));
 
-    SectionHeader("Frame rate");
-    Hint("Applies immediately.");
+    SectionHeader(Tr("Frame rate"));
+    Hint(Tr("Applies immediately."));
     bool lock = g_frameLock != 0;
-    if (RowCheckbox("Lock frame rate", &lock, "live")) {
+    if (RowCheckbox(Tr("Lock frame rate"), &lock, "live")) {
         g_frameLock = lock ? 1 : 0;
         WriteFramecapKey("Cap", "LockFps", g_frameLock);
     }
-    if (RowSliderInt("Target FPS", &g_frameMaxFps, 30, 300, "%d", "live")) {
-        WriteFramecapKey("Cap", "MaxFps", g_frameMaxFps);
-    }
-    Hint("30-300 FPS. The Chapter 13 softlock guard uses 60 FPS while it is armed, then returns to this setting.");
-    Hint("Restart the game to apply. The game's RESOLUTION row stays inert while this is on.");
+    RowSliderInt(Tr("Target FPS"), &g_frameMaxFps, 30, 300, "%d", "live");
+    Hint(Tr("30-300 FPS. The Chapter 13 softlock guard uses 60 FPS while it is armed, then returns to this setting."));
+    Hint(Tr("Restart the game to apply. The game's RESOLUTION row stays inert while this is on."));
 }
 
 void DrawVisualsPage() {
     const float s = g_uiScale;
-    SectionHeader("GT7 tonemap");
+    SectionHeader(Tr("GT7 tonemap"));
     bool tonemap = g_visualValues.tonemapEnabled != 0;
-    if (RowCheckbox("Enable GT7 tonemap", &tonemap, "live")) {
+    if (RowCheckbox(Tr("Enable GT7 tonemap"), &tonemap, "live")) {
         g_visualValues.tonemapEnabled = tonemap ? 1 : 0;
     }
-    RowSliderFloat("GT7 strength", &g_visualValues.tonemapStrength, 0.0f, 1.0f,
+    RowSliderFloat(Tr("GT7 strength"), &g_visualValues.tonemapStrength, 0.0f, 1.0f,
                    "%.2f", "live");
-    RowSliderFloat("Saturation", &g_visualValues.saturation, 0.8f, 1.4f,
+    RowSliderFloat(Tr("Saturation"), &g_visualValues.saturation, 0.8f, 1.4f,
                    "%.2f", "live");
 
-    SectionHeader("Supersampling");
-    RowSliderInt("Supersampling (% pixels)", &g_visualValues.renderScale, 100,
+    SectionHeader(Tr("Supersampling"));
+    RowSliderInt(Tr("Supersampling (% pixels)"), &g_visualValues.renderScale, 100,
                  400, "%d%%", "load");
     const float linearScale =
         sqrtf((float)g_visualValues.renderScale / 100.0f);
-    char scaleNote[192];
+    char scaleNote[320];
     _snprintf_s(scaleNote, sizeof(scaleNote), _TRUNCATE,
-                "Renders above the window, then downsamples. 100%% = off. "
-                "Current linear scale: %.2fx. Applies on the next level load or reset.",
+                Tr("Renders above the window, then downsamples. 100%% = off. "
+                   "Current linear scale: %.2fx. Applies on the next level load or reset."),
                 linearScale);
     Hint(scaleNote);
 
-    SectionHeader("Bloom");
+    SectionHeader(Tr("Bloom"));
     bool bloom = g_visualValues.bloomEnabled != 0;
-    if (RowCheckbox("Enable Bloom", &bloom, "live")) {
+    if (RowCheckbox(Tr("Enable Bloom"), &bloom, "live")) {
         g_visualValues.bloomEnabled = bloom ? 1 : 0;
     }
 
-    SectionHeader("Texture");
-    RowSliderFloat("Texture LOD bias", &g_visualValues.mipBias, -3.0f, 1.0f,
+    SectionHeader(Tr("Texture"));
+    RowSliderFloat(Tr("Texture LOD bias"), &g_visualValues.mipBias, -3.0f, 1.0f,
                    "%.2f", "live");
-    Hint("Negative values sample higher-resolution mips for sharper textures; 0 = the game's default.");
+    Hint(Tr("Negative values sample higher-resolution mips for sharper textures; 0 = the game's default."));
 
-    SectionHeader("Models");
-    RowSliderInt("Model LOD bias", &g_visualValues.modelLodBias, -3, 3, "%d",
+    SectionHeader(Tr("Models"));
+    RowSliderInt(Tr("Model LOD bias"), &g_visualValues.modelLodBias, -3, 3, "%d",
                  "live");
-    Hint("Negative values keep higher-detail model LODs at longer distances "
-         "(up to 8x at -3); positive values switch to lower-detail LODs "
-         "sooner (down to 1/8 at +3). 0 = the game's default. Applies to "
-         "models with multiple LODs.");
+    Hint(Tr("Negative values keep higher-detail model LODs at longer distances "
+            "(up to 8x at -3); positive values switch to lower-detail LODs "
+            "sooner (down to 1/8 at +3). 0 = the game's default. Applies to "
+            "models with multiple LODs."));
 
     ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
-    if (BlueButton("Reset category to defaults")) {
+    if (BlueButton(Tr("Reset category to defaults"))) {
         g_visualValues.tonemapEnabled = 1;
         g_visualValues.tonemapStrength = 0.5f;
         g_visualValues.saturation = 1.05f;
@@ -1466,20 +1493,395 @@ void DrawVisualsPage() {
     }
 }
 
+/* ---- GitHub release update check -------------------------------------------
+   The button starts a short worker thread that asks the GitHub API for the
+   repository's latest release, so the render thread never blocks on the
+   network. Only `tag_name` and `html_url` are used; the response is small JSON.
+   The check is panel-only and opt-in: closing the panel never starts it. */
+const wchar_t* const kUpdateApiHost = L"api.github.com";
+const wchar_t* const kUpdateApiPath =
+    L"/repos/FrankenSama/EnslavedEnhanced/releases/latest";
+const char* const kUpdateReleasesPage =
+    "https://github.com/FrankenSama/EnslavedEnhanced/releases/latest";
+
+enum UpdateCheckState {
+    kUpdateIdle = 0,
+    kUpdateChecking,
+    kUpdateUpToDate,
+    kUpdateAvailable,
+    kUpdateFailed
+};
+
+SRWLOCK g_updateLock = SRWLOCK_INIT;
+volatile LONG g_updateState = kUpdateIdle;
+char g_updateTag[64] = "";
+char g_updateUrl[512] = "";
+char g_updateError[192] = "";
+LONG g_updateLastLogged = -1;
+
+void SetUpdateResult(LONG state, const char* tag, const char* url,
+                     const char* error) {
+    AcquireSRWLockExclusive(&g_updateLock);
+    _snprintf_s(g_updateTag, sizeof(g_updateTag), _TRUNCATE, "%s",
+                tag ? tag : "");
+    _snprintf_s(g_updateUrl, sizeof(g_updateUrl), _TRUNCATE, "%s",
+                url ? url : "");
+    _snprintf_s(g_updateError, sizeof(g_updateError), _TRUNCATE, "%s",
+                error ? error : "");
+    InterlockedExchange(&g_updateState, state);
+    ReleaseSRWLockExclusive(&g_updateLock);
+}
+
+void CopyUpdateState(LONG* state, char* tag, size_t tagSize, char* url,
+                     size_t urlSize, char* error, size_t errorSize) {
+    AcquireSRWLockShared(&g_updateLock);
+    if (state) {
+        *state = g_updateState;
+    }
+    if (tag && tagSize) {
+        _snprintf_s(tag, tagSize, _TRUNCATE, "%s", g_updateTag);
+    }
+    if (url && urlSize) {
+        _snprintf_s(url, urlSize, _TRUNCATE, "%s", g_updateUrl);
+    }
+    if (error && errorSize) {
+        _snprintf_s(error, errorSize, _TRUNCATE, "%s", g_updateError);
+    }
+    ReleaseSRWLockShared(&g_updateLock);
+}
+
+struct PanelVersion {
+    int parts[3];
+};
+
+bool ParsePanelVersion(const char* text, PanelVersion* out) {
+    if (!text || !out) {
+        return false;
+    }
+    out->parts[0] = out->parts[1] = out->parts[2] = 0;
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p == 'v' || *p == 'V') {
+        ++p;
+    }
+    int count = 0;
+    while (count < 3 && *p >= '0' && *p <= '9') {
+        int value = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + (*p - '0');
+            if (value > 1000000) {
+                return false;
+            }
+            ++p;
+        }
+        out->parts[count++] = value;
+        if (*p != '.') {
+            break;
+        }
+        ++p;
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+    }
+    return count > 0;
+}
+
+int ComparePanelVersion(const PanelVersion& a, const PanelVersion& b) {
+    for (int i = 0; i < 3; ++i) {
+        if (a.parts[i] != b.parts[i]) {
+            return a.parts[i] < b.parts[i] ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+int HexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Reads one JSON string value for a top-level key. Escapes used by the GitHub
+   API (quotes, slashes and \uXXXX) are decoded; anything else is kept. */
+bool JsonGetString(const std::string& body, const char* key, std::string* out) {
+    if (!key || !out) {
+        return false;
+    }
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = body.find(needle);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    pos += needle.size();
+    while (pos < body.size() &&
+           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' ||
+            body[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= body.size() || body[pos] != ':') {
+        return false;
+    }
+    ++pos;
+    while (pos < body.size() &&
+           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' ||
+            body[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= body.size() || body[pos] != '"') {
+        return false;
+    }
+    ++pos;
+    std::string result;
+    while (pos < body.size()) {
+        const char c = body[pos++];
+        if (c == '"') {
+            *out = result;
+            return true;
+        }
+        if (c != '\\') {
+            result.push_back(c);
+            continue;
+        }
+        if (pos >= body.size()) {
+            break;
+        }
+        const char esc = body[pos++];
+        switch (esc) {
+        case '"': result.push_back('"'); break;
+        case '\\': result.push_back('\\'); break;
+        case '/': result.push_back('/'); break;
+        case 'b': result.push_back('\b'); break;
+        case 'f': result.push_back('\f'); break;
+        case 'n': result.push_back('\n'); break;
+        case 'r': result.push_back('\r'); break;
+        case 't': result.push_back('\t'); break;
+        case 'u': {
+            if (pos + 4 > body.size()) {
+                return false;
+            }
+            unsigned code = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int digit = HexDigit(body[pos + i]);
+                if (digit < 0) {
+                    return false;
+                }
+                code = (code << 4) | (unsigned)digit;
+            }
+            pos += 4;
+            if (code < 0x80u) {
+                result.push_back((char)code);
+            } else if (code < 0x800u) {
+                result.push_back((char)(0xC0u | (code >> 6)));
+                result.push_back((char)(0x80u | (code & 0x3Fu)));
+            } else {
+                result.push_back((char)(0xE0u | (code >> 12)));
+                result.push_back((char)(0x80u | ((code >> 6) & 0x3Fu)));
+                result.push_back((char)(0x80u | (code & 0x3Fu)));
+            }
+            break;
+        }
+        default: result.push_back(esc); break;
+        }
+    }
+    return false;
+}
+
+void TrimPanelText(std::string* text) {
+    if (!text) {
+        return;
+    }
+    size_t start = 0;
+    while (start < text->size() &&
+           ((*text)[start] == ' ' || (*text)[start] == '\t' ||
+            (*text)[start] == '\r' || (*text)[start] == '\n')) {
+        ++start;
+    }
+    size_t end = text->size();
+    while (end > start &&
+           ((*text)[end - 1] == ' ' || (*text)[end - 1] == '\t' ||
+            (*text)[end - 1] == '\r' || (*text)[end - 1] == '\n')) {
+        --end;
+    }
+    if (start > 0 || end < text->size()) {
+        *text = text->substr(start, end - start);
+    }
+}
+
+void FormatWinHttpError(char* out, size_t outSize, const char* prefix,
+                        DWORD code) {
+    _snprintf_s(out, outSize, _TRUNCATE, "%s %lu", prefix,
+                (unsigned long)code);
+}
+
+DWORD WINAPI UpdateCheckThread(LPVOID) {
+    char error[192] = "";
+    DWORD winError = 0;
+    HINTERNET session = NULL;
+    HINTERNET connection = NULL;
+    HINTERNET request = NULL;
+    std::string body;
+    for (;;) {
+        session = WinHttpOpen(L"EnslavedEnhanced",
+                              WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                              0);
+        if (!session) {
+            winError = GetLastError();
+            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
+            break;
+        }
+        WinHttpSetTimeouts(session, 6000, 6000, 8000, 8000);
+        connection = WinHttpConnect(session, kUpdateApiHost,
+                                    INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!connection) {
+            winError = GetLastError();
+            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
+            break;
+        }
+        request = WinHttpOpenRequest(
+            connection, L"GET", kUpdateApiPath, NULL, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!request) {
+            winError = GetLastError();
+            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
+            break;
+        }
+        static const wchar_t kHeaders[] =
+            L"Accept: application/vnd.github+json\r\n"
+            L"User-Agent: EnslavedEnhanced\r\n"
+            L"X-GitHub-Api-Version: 2022-11-28\r\n";
+        if (!WinHttpSendRequest(request, kHeaders, (DWORD)-1L,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(request, NULL)) {
+            winError = GetLastError();
+            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
+            break;
+        }
+        DWORD status = 0;
+        DWORD statusSize = sizeof(status);
+        if (!WinHttpQueryHeaders(
+                request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                WINHTTP_NO_HEADER_INDEX)) {
+            winError = GetLastError();
+            FormatWinHttpError(error, sizeof(error), "WinHTTP error", winError);
+            break;
+        }
+        if (status != 200) {
+            _snprintf_s(error, sizeof(error), _TRUNCATE, "HTTP %lu",
+                        (unsigned long)status);
+            break;
+        }
+        char buffer[4096];
+        for (;;) {
+            DWORD read = 0;
+            if (!WinHttpReadData(request, buffer, sizeof(buffer), &read)) {
+                winError = GetLastError();
+                FormatWinHttpError(error, sizeof(error), "WinHTTP error",
+                                   winError);
+                break;
+            }
+            if (read == 0) {
+                break;
+            }
+            body.append(buffer, read);
+            if (body.size() > 262144) {
+                break;
+            }
+        }
+        if (error[0]) {
+            break;
+        }
+        std::string tag;
+        std::string url;
+        if (!JsonGetString(body, "tag_name", &tag) || tag.empty()) {
+            _snprintf_s(error, sizeof(error), _TRUNCATE,
+                        "unexpected GitHub response");
+            break;
+        }
+        TrimPanelText(&tag);
+        if (!JsonGetString(body, "html_url", &url) || url.empty()) {
+            url = kUpdateReleasesPage;
+        }
+        PanelVersion latest;
+        PanelVersion current;
+        if (!ParsePanelVersion(tag.c_str(), &latest) ||
+            !ParsePanelVersion(EE_VERSION, &current)) {
+            _snprintf_s(error, sizeof(error), _TRUNCATE,
+                        "unrecognized version tag");
+            break;
+        }
+        SetUpdateResult(ComparePanelVersion(latest, current) > 0
+                            ? kUpdateAvailable
+                            : kUpdateUpToDate,
+                        tag.c_str(), url.c_str(), "");
+        break;
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (connection) WinHttpCloseHandle(connection);
+    if (session) WinHttpCloseHandle(session);
+    if (error[0]) {
+        SetUpdateResult(kUpdateFailed, "", "", error);
+    }
+    return 0;
+}
+
+void StartUpdateCheck() {
+    AcquireSRWLockExclusive(&g_updateLock);
+    if (g_updateState == kUpdateChecking) {
+        ReleaseSRWLockExclusive(&g_updateLock);
+        return;
+    }
+    g_updateTag[0] = 0;
+    g_updateUrl[0] = 0;
+    g_updateError[0] = 0;
+    InterlockedExchange(&g_updateState, kUpdateChecking);
+    ReleaseSRWLockExclusive(&g_updateLock);
+    g_updateLastLogged = -1;
+    Log(EE_LEVEL_INFO, "hudgui: update check: asking GitHub for the latest release");
+    HANDLE thread = CreateThread(NULL, 0, UpdateCheckThread, NULL, 0, NULL);
+    if (!thread) {
+        SetUpdateResult(kUpdateFailed, "", "", "could not start the worker thread");
+        return;
+    }
+    CloseHandle(thread);
+}
+
+void LogUpdateStateIfChanged(LONG state, const char* tag, const char* url,
+                             const char* error) {
+    if (state == kUpdateIdle || state == kUpdateChecking ||
+        state == g_updateLastLogged) {
+        return;
+    }
+    g_updateLastLogged = state;
+    if (state == kUpdateUpToDate) {
+        Log(EE_LEVEL_INFO, "hudgui: update check: GitHub latest %s, running %s -> no newer release",
+            tag, EE_VERSION);
+    } else if (state == kUpdateAvailable) {
+        Log(EE_LEVEL_INFO, "hudgui: update check: update available %s (running %s) %s",
+            tag, EE_VERSION, url);
+    } else if (state == kUpdateFailed) {
+        Log(EE_LEVEL_WARN, "hudgui: update check failed: %s", error);
+    }
+}
+
 void DrawPanelPage() {
     const float s = g_uiScale;
-    SectionHeader("Panel");
+    SectionHeader(Tr("Panel"));
     int scale = (int)g_settings.uiScale;
-    if (RowSliderInt("Panel size %", &scale, 60, 300, "%d%%", "live")) {
+    if (RowSliderInt(Tr("Panel size %"), &scale, 60, 300, "%d%%", "live")) {
         g_settings.uiScale = (unsigned)scale;
         char text[16];
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", scale);
         WritePrivateProfileStringA("Panel", "UiScale", text, g_iniPath.c_str());
         RecomputeUiScale();
     }
-    Hint("100% = the same panel size at every resolution; the layout scales with the render height.");
+    Hint(Tr("100% = the same panel size at every resolution; the layout scales with the render height."));
 
-    if (RowSliderFloat("Opacity", &g_settings.opacity, 0.35f, 1.0f, "%.2f",
+    if (RowSliderFloat(Tr("Opacity"), &g_settings.opacity, 0.35f, 1.0f, "%.2f",
                        "live")) {
         char text[16];
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%.2f", g_settings.opacity);
@@ -1487,31 +1889,111 @@ void DrawPanelPage() {
     }
 
     bool stats = g_settings.statsAlways != 0;
-    if (RowCheckbox("Stats box while closed", &stats, "live")) {
+    if (RowCheckbox(Tr("Stats box while closed"), &stats, "live")) {
         g_settings.statsAlways = stats ? 1 : 0;
         WritePrivateProfileStringA("Panel", "StatsAlways",
                                    g_settings.statsAlways ? "1" : "0",
                                    g_iniPath.c_str());
     }
-    Hint("Top-right box: FPS and frame time, 32-bit address space, largest free block and free VRAM. "
-         "It is always shown while this panel is open.");
+    Hint(Tr("Top-right box: FPS and frame time, 32-bit address space, largest free block and free VRAM. "
+            "It is always shown while this panel is open."));
 
-    SectionHeader("Troubleshooting");
-    if (BlueButton("Open log folder") && !g_logFolder.empty()) {
+    SectionHeader(Tr("Language"));
+    {
+        const char* languageItems[kUiLanguageCount + 1];
+        languageItems[0] = Tr("Automatic (Windows language)");
+        for (int i = 0; i < kUiLanguageCount; ++i) {
+            languageItems[i + 1] = kUiLanguages[i].nativeName;
+        }
+        int languageIndex = 0;
+        if (_stricmp(g_settings.language, "auto") != 0) {
+            const int found = FindUiLanguageByCode(g_settings.language);
+            if (found >= 0) {
+                languageIndex = found + 1;
+            }
+        }
+        if (RowCombo(Tr("Panel language"), &languageIndex, languageItems,
+                     kUiLanguageCount + 1, "")) {
+            if (languageIndex <= 0) {
+                _snprintf_s(g_settings.language, sizeof(g_settings.language),
+                            _TRUNCATE, "auto");
+                g_panelLanguage = DetectUiLanguage();
+            } else {
+                _snprintf_s(g_settings.language, sizeof(g_settings.language),
+                            _TRUNCATE, "%s", kUiLanguages[languageIndex - 1].code);
+                g_panelLanguage = languageIndex - 1;
+            }
+            WritePrivateProfileStringA("Panel", "Language", g_settings.language,
+                                       g_iniPath.c_str());
+            Log(EE_LEVEL_INFO, "hudgui: language %s (%s, from %s)",
+                kUiLanguages[g_panelLanguage].code,
+                kUiLanguages[g_panelLanguage].nativeName, g_settings.language);
+        }
+    }
+    Hint(Tr("The panel language only; the game's own text and subtitles are not changed."));
+
+    SectionHeader(Tr("Updates"));
+    {
+        char versionLine[160];
+        _snprintf_s(versionLine, sizeof(versionLine), _TRUNCATE,
+                    Tr("Installed version: %s"), EE_VERSION);
+        Hint(versionLine);
+        LONG updateState = kUpdateIdle;
+        char updateTag[64] = "";
+        char updateUrl[512] = "";
+        char updateError[192] = "";
+        CopyUpdateState(&updateState, updateTag, sizeof(updateTag), updateUrl,
+                        sizeof(updateUrl), updateError, sizeof(updateError));
+        LogUpdateStateIfChanged(updateState, updateTag, updateUrl, updateError);
+        const bool checking = updateState == kUpdateChecking;
+        ImGui::BeginDisabled(checking);
+        if (BlueButton(Tr("Check for updates"))) {
+            StartUpdateCheck();
+        }
+        ImGui::EndDisabled();
+        if (updateState == kUpdateChecking) {
+            Notice(Tr("Checking for updates..."), kDimTextColor);
+        } else if (updateState == kUpdateUpToDate) {
+            char line[320];
+            _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        Tr("No newer release found (latest on GitHub: %s)."),
+                        updateTag);
+            Notice(line, ImVec4(0.45f, 0.86f, 0.62f, 1.0f));
+        } else if (updateState == kUpdateAvailable) {
+            char line[320];
+            _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        Tr("Update available: %s (you have v%s)."), updateTag,
+                        EE_VERSION);
+            Notice(line, ImVec4(0.96f, 0.82f, 0.35f, 1.0f));
+            if (BlueButton(Tr("Open release page")) && updateUrl[0]) {
+                ShellExecuteA(NULL, "open", updateUrl, NULL, NULL,
+                              SW_SHOWNORMAL);
+            }
+        } else if (updateState == kUpdateFailed) {
+            char line[384];
+            _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        Tr("Could not check for updates: %s"), updateError);
+            Notice(line, ImVec4(0.96f, 0.52f, 0.45f, 1.0f));
+        }
+        Hint(Tr("Checks GitHub for a newer release. Requires an internet connection."));
+    }
+
+    SectionHeader(Tr("Troubleshooting"));
+    if (BlueButton(Tr("Open log folder")) && !g_logFolder.empty()) {
         ShellExecuteA(NULL, "open", g_logFolder.c_str(), NULL, NULL,
                       SW_SHOWNORMAL);
     }
     ImGui::SameLine(0.0f, 6.0f * s);
-    if (BlueButton("Copy log path") && !g_logPath.empty()) {
+    if (BlueButton(Tr("Copy log path")) && !g_logPath.empty()) {
         ImGui::SetClipboardText(g_logPath.c_str());
     }
-    Hint("Attach EnslavedEnhanced.log and its .previous.log.");
-    Hint("F10 opens and closes this panel; Esc, B or Start closes it. "
-         "Hold L3+R3 to open or close it with a gamepad.");
-    Hint("Gamepad: D-pad or left stick moves, A toggles buttons or tweaks "
-         "sliders, left/right adjusts, LB/RB switches page.");
-    Hint("On a slider: A starts adjusting with left/right (hold LB/RB for "
-         "slow/fast); A confirms, B reverts.");
+    Hint(Tr("Attach EnslavedEnhanced.log and its .previous.log."));
+    Hint(Tr("F10 opens and closes this panel; Esc, B or Start closes it. "
+            "Hold L3+R3 to open or close it with a gamepad."));
+    Hint(Tr("Gamepad: D-pad or left stick moves, A toggles buttons or tweaks "
+            "sliders, left/right adjusts, LB/RB switches page."));
+    Hint(Tr("On a slider: A starts adjusting with left/right (hold LB/RB for "
+            "slow/fast); A confirms, B reverts."));
 }
 
 ImVec2 g_panelPos = ImVec2(0.0f, 0.0f);
@@ -1521,8 +2003,8 @@ void DrawMainPanel() {
     const float s = g_uiScale;
     ImGuiIO& io = ImGui::GetIO();
     static int activeCategory = 0;
-    static const char* const categories[] = { "HUD", "Display", "Visuals",
-                                              "Panel" };
+    const char* const categories[] = { Tr("HUD"), Tr("Display"),
+                                       Tr("Visuals"), Tr("Panel") };
     const int categoryCount =
         (int)(sizeof(categories) / sizeof(categories[0]));
     const ImVec2 display = io.DisplaySize;
@@ -1619,7 +2101,7 @@ void DrawMainPanel() {
                     ImVec2(wp.x + sideW, bodyY + bodyH),
                     Col(0.17f, 0.35f, 0.60f, 0.95f), 1.0f * s);
 
-        const char* title = "Enslaved Enhanced Settings";
+        const char* title = Tr("Enslaved Enhanced Settings");
         const ImVec2 titleSize = ImGui::CalcTextSize(title);
         dl->AddText(ImVec2(wp.x + 14.0f * s,
                            wp.y + (titleH - titleSize.y) * 0.5f),
@@ -1693,11 +2175,18 @@ void DrawMainPanel() {
                                (opItemMax.y - opItemMin.y -
                                 ImGui::GetTextLineHeight()) *
                                    0.5f),
-                    Col(0.70f, 0.80f, 0.93f, 1.0f), "Opacity");
+                    Col(0.70f, 0.80f, 0.93f, 1.0f), Tr("Opacity"));
 
-        const float closeW = 60.0f * s;
         const float closeH = 22.0f * s;
-        const char* closeHint = "F10 / Esc closes";
+        const char* closeLabelBase = Tr("Close");
+        float closeW = 60.0f * s;
+        {
+            const float closeTextW = ImGui::CalcTextSize(closeLabelBase).x;
+            if (closeTextW + 18.0f * s > closeW) {
+                closeW = closeTextW + 18.0f * s;
+            }
+        }
+        const char* closeHint = Tr("F10 / Esc closes");
         const ImVec2 chSize = ImGui::CalcTextSize(closeHint);
         const float closeBtnX = wp.x + winW - 14.0f * s - closeW;
         dl->AddText(ImVec2(closeBtnX - 12.0f * s - chSize.x,
@@ -1706,7 +2195,10 @@ void DrawMainPanel() {
         ImGui::SetCursorScreenPos(
             ImVec2(closeBtnX, barOrigin.y + (barH - closeH) * 0.5f));
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-        if (BlueButton("Close##top", ImVec2(closeW, closeH))) {
+        char closeLabel[80];
+        _snprintf_s(closeLabel, sizeof(closeLabel), _TRUNCATE, "%s##top",
+                    closeLabelBase);
+        if (BlueButton(closeLabel, ImVec2(closeW, closeH))) {
             g_open = false;
         }
         ImGui::PopItemFlag();
@@ -2040,6 +2532,27 @@ void InitialiseImGui(HWND window, IDirect3DDevice9* device) {
        100%. */
     ApplyUiScale(g_uiScale);
     ImGui::GetIO().Fonts->AddFontDefaultVector();
+    /* The embedded vector font covers ASCII; merge the Windows UI font as a
+       fallback so accented characters in the panel translations render. */
+    {
+        char winDir[MAX_PATH] = { 0 };
+        const UINT winLen = GetWindowsDirectoryA(winDir, MAX_PATH);
+        if (winLen > 0 && winLen < MAX_PATH) {
+            const std::string fontPath =
+                std::string(winDir) + "\\Fonts\\segoeui.ttf";
+            if (GetFileAttributesA(fontPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                ImFontConfig fallback;
+                fallback.MergeMode = true;
+                fallback.SizePixels = 13.0f;
+                ImFont* merged = io.Fonts->AddFontFromFileTTF(
+                    fontPath.c_str(), 13.0f, &fallback);
+                if (!merged) {
+                    Log(EE_LEVEL_WARN, "hudgui: could not load the fallback "
+                        "font for translated panel text");
+                }
+            }
+        }
+    }
 
     ImGui_ImplWin32_Init(window);
     ImGui_ImplDX9_Init(device);
@@ -2482,8 +2995,10 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         return 0;
     }
 
-    Log(EE_LEVEL_INFO, "hudgui: panel enabled, toggle key %02X, scale %u%%, "
-        "editing %s", g_settings.toggleKey, g_settings.uiScale,
-        g_hudIniPath.c_str());
+    Log(EE_LEVEL_INFO, "hudgui: panel enabled (v%s), toggle key %02X, scale %u%%, "
+        "language %s (%s, setting %s), updating %s", EE_VERSION,
+        g_settings.toggleKey, g_settings.uiScale,
+        kUiLanguages[g_panelLanguage].code, kUiLanguages[g_panelLanguage].nativeName,
+        g_settings.language, g_hudIniPath.c_str());
     return 1;
 }

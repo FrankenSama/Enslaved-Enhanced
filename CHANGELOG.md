@@ -3,6 +3,46 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
+## [0.5.1] - 2026-12-22
+
+### Added
+
+- **Panel localization (i18n) - English, Espa?ol, Fran?ais, Deutsch, Italiano, Portugu?s (Brasil).**
+  The F10 panel UI ships with six languages. English source strings are the lookup keys with
+  per-language tables (`src/features/release/hudgui/hudgui_i18n.inl`); a missing or empty entry
+  falls back to English. The Panel tab gains **Language > Panel language** with "Automatic
+  (Windows display language)" or an explicit choice; the selection is saved immediately as
+  `[Panel] Language=auto|en|es|fr|de|it|pt-BR` in `hudgui.ini`. All panel tabs, hints, toolbar,
+  sidebar, statistics box and status messages are translated. The feature is **panel-only**: the
+  game's own text, menus and subtitles are not changed. The embedded vector font is merged with
+  the Windows UI font for accented glyphs, and the toolbar Close button auto-sizes so longer
+  translated labels (for example German "Schlie?en") are not clipped.
+- **Check for updates (Panel tab).** A new **Updates** section shows the installed version and a
+  **Check for updates** button. It queries the latest GitHub release
+  (`FrankenSama/EnslavedEnhanced/releases/latest`) on a short-lived worker thread with WinHTTP so
+  the render loop never blocks, then reports "No newer release found (latest on GitHub: ...)" or
+  "Update available: ... (you have v...)" with an **Open release page** button; network, HTTP and
+  parse failures show a localized error. Nothing is requested unless the button is pressed; each
+  result is written to `EnslavedEnhanced.log`.
+- Version bumped to **0.5.1** (`src/loader/version.h`; loader log and panel show 0.5.1).
+
+### Changed
+
+- **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
+  (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
+  subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,
+  1600p; the 2400p preset stays for 2400p monitors) and 21:9 (720p, 1080p, 1440p, 1600p - the
+  3840x1600 preset verified on a native 3840x1600 desktop mode) presets. Height-based UI/HUD
+  scaling, frontend centering and subtitle centering held at every tested size/aspect; no
+  scaling-formula or shader regression was found. Evidence: `docs/4K_VERIFICATION.md` and
+  `research/artifacts/v051-hardening-20261222/`.
+- Build script passes `/utf-8` to MSVC so the UTF-8 translation table compiles cleanly.
+
+### Fixed
+
+- **Toolbar Close button clipping in longer translations.** The fixed-width Close button now
+  widens to fit the translated label plus padding (fixes the clipped "Schlie?en" in German).
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
