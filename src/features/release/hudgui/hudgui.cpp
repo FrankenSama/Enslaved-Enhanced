@@ -428,9 +428,14 @@ struct VisualValues {
     float bloomStrength;
     float mipBias;
     int modelLodBias;
+    int shadowPCSS;
+    float shadowPCSSScale;
+    float shadowPCSSMinRadius;
+    float shadowPCSSMaxRadius;
+    float shadowPCSSSearchRadius;
 };
-VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0 };
-VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0 };
+VisualValues g_visualValues = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, 1, 1600.0f, 6.0f, 18.0f, 18.0f };
+VisualValues g_visualWritten = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f, 0.0f, 0, 1, 1600.0f, 6.0f, 18.0f, 18.0f };
 
 void LoadVisualValues() {
     if (g_visualsIniPath.empty()) {
@@ -483,6 +488,45 @@ void LoadVisualValues() {
     }
     if (g_visualValues.modelLodBias > 3) {
         g_visualValues.modelLodBias = 3;
+    }
+    g_visualValues.shadowPCSS =
+        GetPrivateProfileIntA("Visuals", "ShadowPCSS", 1,
+                              g_visualsIniPath.c_str()) != 0;
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.shadowPCSSScale = (float)atof(buffer);
+    if (g_visualValues.shadowPCSSScale < 0.0f) {
+        g_visualValues.shadowPCSSScale = 0.0f;
+    }
+    if (g_visualValues.shadowPCSSScale > 20000.0f) {
+        g_visualValues.shadowPCSSScale = 20000.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSMinRadius", "6.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.shadowPCSSMinRadius = (float)atof(buffer);
+    if (g_visualValues.shadowPCSSMinRadius < 0.0f) {
+        g_visualValues.shadowPCSSMinRadius = 0.0f;
+    }
+    if (g_visualValues.shadowPCSSMinRadius > 64.0f) {
+        g_visualValues.shadowPCSSMinRadius = 64.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSMaxRadius", "18.0", buffer,
+                             sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.shadowPCSSMaxRadius = (float)atof(buffer);
+    if (g_visualValues.shadowPCSSMaxRadius < 0.0f) {
+        g_visualValues.shadowPCSSMaxRadius = 0.0f;
+    }
+    if (g_visualValues.shadowPCSSMaxRadius > 64.0f) {
+        g_visualValues.shadowPCSSMaxRadius = 64.0f;
+    }
+    GetPrivateProfileStringA("Visuals", "ShadowPCSSSearchRadius", "18.0",
+                             buffer, sizeof(buffer), g_visualsIniPath.c_str());
+    g_visualValues.shadowPCSSSearchRadius = (float)atof(buffer);
+    if (g_visualValues.shadowPCSSSearchRadius < 1.0f) {
+        g_visualValues.shadowPCSSSearchRadius = 1.0f;
+    }
+    if (g_visualValues.shadowPCSSSearchRadius > 64.0f) {
+        g_visualValues.shadowPCSSSearchRadius = 64.0f;
     }
     g_visualWritten = g_visualValues;
 }
@@ -558,6 +602,31 @@ void FlushVisualValues(bool force) {
                     g_visualValues.modelLodBias);
         WritePrivateProfileStringA("Visuals", "ModelLodBias", text,
                                    g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.shadowPCSS != g_visualWritten.shadowPCSS) {
+        char text[16];
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d",
+                    g_visualValues.shadowPCSS);
+        WritePrivateProfileStringA("Visuals", "ShadowPCSS", text,
+                                   g_visualsIniPath.c_str());
+    }
+    if (g_visualValues.shadowPCSSScale != g_visualWritten.shadowPCSSScale) {
+        WriteVisualFloat("ShadowPCSSScale", g_visualValues.shadowPCSSScale);
+    }
+    if (g_visualValues.shadowPCSSMinRadius !=
+        g_visualWritten.shadowPCSSMinRadius) {
+        WriteVisualFloat("ShadowPCSSMinRadius",
+                         g_visualValues.shadowPCSSMinRadius);
+    }
+    if (g_visualValues.shadowPCSSMaxRadius !=
+        g_visualWritten.shadowPCSSMaxRadius) {
+        WriteVisualFloat("ShadowPCSSMaxRadius",
+                         g_visualValues.shadowPCSSMaxRadius);
+    }
+    if (g_visualValues.shadowPCSSSearchRadius !=
+        g_visualWritten.shadowPCSSSearchRadius) {
+        WriteVisualFloat("ShadowPCSSSearchRadius",
+                         g_visualValues.shadowPCSSSearchRadius);
     }
     g_visualWritten = g_visualValues;
 }
@@ -1525,6 +1594,28 @@ void DrawVisualsPage() {
         g_visualValues.bloomEnabled = bloom ? 1 : 0;
     }
 
+    SectionHeader("Shadows (PCSS)");
+    bool pcss = g_visualValues.shadowPCSS != 0;
+    if (RowCheckbox("Enable PCSS soft shadows", &pcss, "live")) {
+        g_visualValues.shadowPCSS = pcss ? 1 : 0;
+    }
+    Hint("Percentage-Closer Soft Shadows (D3D10 renderer): blocker search + "
+         "adaptive PCF radius, so contact shadows stay crisp while distant "
+         "shadows soften. Live.");
+    RowSliderFloat("PCSS scale", &g_visualValues.shadowPCSSScale, 200.0f,
+                   4000.0f, "%.0f", "live");
+    Hint("Penumbra width per unit of receiver-blocker depth difference. "
+         "Default 1600.");
+    RowSliderFloat("PCSS min radius", &g_visualValues.shadowPCSSMinRadius,
+                   1.0f, 16.0f, "%.1f", "live");
+    RowSliderFloat("PCSS max radius", &g_visualValues.shadowPCSSMaxRadius,
+                   8.0f, 32.0f, "%.1f", "live");
+    RowSliderFloat("PCSS search radius", &g_visualValues.shadowPCSSSearchRadius,
+                   4.0f, 32.0f, "%.1f", "live");
+    Hint("Radii in shadow-map texels. Tuned defaults: scale 1600, min 6, "
+         "max 18, search 18. With 32 PCF taps keep max around 18; larger "
+         "values can show sparse-tap stipple.");
+
     SectionHeader("Texture");
     RowSliderFloat("Texture LOD bias", &g_visualValues.mipBias, -3.0f, 1.0f,
                    "%.2f", "live");
@@ -1548,6 +1639,11 @@ void DrawVisualsPage() {
         g_visualValues.bloomEnabled = 1;
         g_visualValues.mipBias = 0.0f;
         g_visualValues.modelLodBias = 0;
+        g_visualValues.shadowPCSS = 1;
+        g_visualValues.shadowPCSSScale = 1600.0f;
+        g_visualValues.shadowPCSSMinRadius = 6.0f;
+        g_visualValues.shadowPCSSMaxRadius = 18.0f;
+        g_visualValues.shadowPCSSSearchRadius = 18.0f;
     }
 }
 

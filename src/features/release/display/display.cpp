@@ -233,7 +233,7 @@ struct VisualSettings {
 VisualSettings g_visuals = { 1, 0.5f, 1.05f, 0, 100, 1, 1.15f, 0.8f, 1.0f, 1.0f,
                              1.0f, 60.0f, 0, 0, 180.0f, 1.0f, 0.02f,
                              0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0, 0.5f, 64.0f, 1,
-                             0, 1600.0f, 6.0f, 18.0f, 18.0f };
+                             1, 1600.0f, 6.0f, 18.0f, 18.0f };
 std::string g_visualsIniPath;
 DWORD g_lastVisualsRead = 0;
 
@@ -511,10 +511,10 @@ void ReadVisualsIni(bool force = false) {
     g_visuals.shadowDenoise =
         GetPrivateProfileIntA("Visuals", "ShadowDenoise", 1,
                               g_visualsIniPath.c_str()) != 0;
-    /* D3D10 opt-in PCSS (hidden keys, default off; defaults tuned on the
-       Chapter 2 Pigpot cutscene close-ups). Read-only, never written back. */
+    /* D3D10 PCSS (default on since F-272; defaults tuned on the Chapter 2
+       Pigpot cutscene close-ups; F10 Visuals panel edits these keys live). */
     g_visuals.shadowPCSS =
-        GetPrivateProfileIntA("Visuals", "ShadowPCSS", 0,
+        GetPrivateProfileIntA("Visuals", "ShadowPCSS", 1,
                               g_visualsIniPath.c_str()) != 0;
     GetPrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0", buffer,
                              sizeof(buffer), g_visualsIniPath.c_str());
@@ -5657,6 +5657,16 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
         WritePrivateProfileStringA("Visuals", "SpecularAAStrength", "0.5",
                                    g_visualsIniPath.c_str());
         WritePrivateProfileStringA("Visuals", "SpecularAAVariance", "64.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ShadowPCSS", "1",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ShadowPCSSMinRadius", "6.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ShadowPCSSMaxRadius", "18.0",
+                                   g_visualsIniPath.c_str());
+        WritePrivateProfileStringA("Visuals", "ShadowPCSSSearchRadius", "18.0",
                                    g_visualsIniPath.c_str());
     }
     ReadVisualsIni();
