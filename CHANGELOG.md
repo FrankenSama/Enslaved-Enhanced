@@ -28,6 +28,16 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   result is written to `EnslavedEnhanced.log`.
 - Version bumped to **0.5.1** (`src/loader/version.h`; loader log and panel show 0.5.1).
 
+- **Resolution-locked HUD profiles (16:9 4K recorded).** New shared header
+  `src/features/release/hud_profiles.h` records the complete F10 HUD-tab value set per render
+  resolution/aspect ratio. The first entry is 16:9 3840x2160, recorded from the owner's tuned
+  4K `hudscale.ini` (HUD 92%, bars 68/-3/-7, status 81, ring 70 at -12/-19, icons 300, orb text
+  50/39, subtitles 130, UI 100, menu 750/45, all hidden HUD fields). At that canvas size
+  `hudscale.asi` applies the recorded values on top of the shared `hudscale.ini` (so another
+  resolution's tuning cannot alter 4K), and the HUD tab in `hudgui.asi` shows the recorded values
+  with its controls disabled. Resolutions without a profile stay editable through F10 until
+  recorded, so more resolutions/aspect ratios can be added the same way.
+
 ### Changed
 
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD

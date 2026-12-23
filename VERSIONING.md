@@ -47,6 +47,8 @@ loader/plugin API, the ini keys, and the supported game build.
 - **0.5.1** - panel localization (11 languages: English, Espa?ol, Fran?ais, Deutsch, Italiano,
   Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski, ???????; `[Panel] Language` in
   `hudgui.ini`, panel-only), Panel-tab **Check for updates** button (GitHub latest release,
-  async WinHTTP), localized Close-button sizing, and a resolution/aspect-ratio
-  text/HUD/subtitle verification pass across the 16:9, 16:10 and 21:9 presets. No loader API,
-  shader or ini-contract breaking changes.
+  async WinHTTP), localized Close-button sizing, a resolution/aspect-ratio text/HUD/subtitle
+  verification pass across the 16:9, 16:10 and 21:9 presets, and resolution-locked HUD profiles
+  (16:9 4K recorded from the owner's HUD-tab values in `src/features/release/hud_profiles.h`;
+  more resolutions can be recorded the same way). No loader API, shader or ini-contract
+  breaking changes.

@@ -54,6 +54,7 @@
 #include "core/hook.h"
 #include "include/eeloader_api.h"
 #include "loader/version.h"
+#include "features/release/hud_profiles.h"
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -215,6 +216,45 @@ struct HudValues {
 HudValues g_values;
 HudValues g_written;
 
+/* Locked HUD profiles (hud_profiles.h): when the current backbuffer size
+   matches, the HUD tab shows the locked values and its controls are disabled;
+   the renderer (hudscale.asi) applies the same profile on top of hudscale.ini. */
+const LockedHudProfile* CurrentLockedHudProfile() {
+    if (g_panelBackbufferWidth == 0 || g_panelBackbufferHeight == 0) {
+        return NULL;
+    }
+    return FindLockedHudProfile(g_panelBackbufferWidth, g_panelBackbufferHeight);
+}
+
+void ApplyLockedHudValues() {
+    const LockedHudProfile* p = CurrentLockedHudProfile();
+    if (!p) {
+        return;
+    }
+    g_values.enabled = p->enabled;
+    g_values.hideHud = p->hideHud;
+    g_values.scalePercent = p->scalePercent;
+    g_values.barIconScale = p->barIconScale;
+    g_values.tripsStatusScale = p->tripsStatusScale;
+    g_values.barIconOffsetX = p->barIconOffsetX;
+    g_values.barIconOffsetY = p->barIconOffsetY;
+    g_values.orbTextDX = p->orbTextDX;
+    g_values.orbTextDY = p->orbTextDY;
+    g_values.debugOrb = p->debugOrb;
+    g_values.debugOrbValue = p->debugOrbValue;
+    g_values.subtitleScale = p->subtitleScale;
+    g_values.captionDX = p->captionDX;
+    g_values.textScale = p->textScale;
+    g_values.uiTextScale = p->uiTextScale;
+    g_values.overlayScale = p->overlayScale;
+    g_values.overlayOffsetX = p->overlayOffsetX;
+    g_values.overlayOffsetY = p->overlayOffsetY;
+    g_values.overlayIconScale = p->overlayIconScale;
+    g_values.commandOffsetX = p->commandOffsetX;
+    g_values.commandOffsetY = p->commandOffsetY;
+    g_written = g_values;
+}
+
 int ReadKey(const char* key, int fallback) {
     return GetPrivateProfileIntA("HUD", key, fallback, g_hudIniPath.c_str());
 }
@@ -262,6 +302,7 @@ void LoadHudValues() {
     g_values.commandOffsetY = ReadKey("CommandOffsetY", 0);
     g_values.hideHud        = ReadKey("HideHud", 0);
     g_written = g_values;
+    ApplyLockedHudValues();
 }
 
 /* A slider changes on every frame of a drag, and each write makes hudscale
@@ -1119,6 +1160,10 @@ void SectionHeader(const char* title) {
 /* ---- categories ---------------------------------------------------------- */
 void DrawHudPage() {
     const float s = g_uiScale;
+    const bool hudLocked = CurrentLockedHudProfile() != NULL;
+    if (hudLocked) {
+        ImGui::BeginDisabled(true);
+    }
     Hint(Tr("Edits hudscale.ini; the game applies it live."));
 
     SectionHeader(Tr("HUD"));
@@ -1219,6 +1264,9 @@ void DrawHudPage() {
     }
     Hint(Tr("92% HUD, bars 68/-3/-7, status 81, ring 70, offset -12/-19, "
             "icon 138 at 800p (300 otherwise), UI text 100."));
+    if (hudLocked) {
+        ImGui::EndDisabled();
+    }
 }
 
 void DrawDisplayPage() {
