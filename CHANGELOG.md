@@ -7,16 +7,18 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Added
 
-- **Panel localization (i18n) - English, Espa?ol, Fran?ais, Deutsch, Italiano, Portugu?s (Brasil).**
-  The F10 panel UI ships with six languages. English source strings are the lookup keys with
-  per-language tables (`src/features/release/hudgui/hudgui_i18n.inl`); a missing or empty entry
-  falls back to English. The Panel tab gains **Language > Panel language** with "Automatic
-  (Windows display language)" or an explicit choice; the selection is saved immediately as
-  `[Panel] Language=auto|en|es|fr|de|it|pt-BR` in `hudgui.ini`. All panel tabs, hints, toolbar,
-  sidebar, statistics box and status messages are translated. The feature is **panel-only**: the
-  game's own text, menus and subtitles are not changed. The embedded vector font is merged with
-  the Windows UI font for accented glyphs, and the toolbar Close button auto-sizes so longer
-  translated labels (for example German "Schlie?en") are not clipped.
+- **Panel localization (i18n) - 11 languages: English, Espa?ol, Fran?ais, Deutsch, Italiano,
+  Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski, ???????.** The F10 panel UI
+  ships with eleven languages. English source strings are the lookup keys with per-language
+  tables (`src/features/release/hudgui/hudgui_i18n.inl`); a missing or empty entry falls back to
+  English. The Panel tab gains **Language > Panel language** with "Automatic (Windows display
+  language)" or an explicit choice; the selection is saved immediately as
+  `[Panel] Language=auto|en|es|fr|de|it|pt-BR|cs|hu|id|pl|ru` in `hudgui.ini`. All panel tabs,
+  hints, toolbar, sidebar, statistics box and status messages are translated. The feature is
+  **panel-only**: the game's own text, menus and subtitles are not changed. The embedded vector
+  font is merged with the Windows UI font for accented/Cyrillic glyphs, and the toolbar Close
+  button auto-sizes so longer translated labels (for example German "Schlie?en") are not
+  clipped.
 - **Check for updates (Panel tab).** A new **Updates** section shows the installed version and a
   **Check for updates** button. It queries the latest GitHub release
   (`FrankenSama/EnslavedEnhanced/releases/latest`) on a short-lived worker thread with WinHTTP so
@@ -42,6 +44,8 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 - **Toolbar Close button clipping in longer translations.** The fixed-width Close button now
   widens to fit the translated label plus padding (fixes the clipped "Schlie?en" in German).
+- **Language dropdown popup height.** Combo popups now size to their item count, so the
+  12-entry panel language list (Automatic + 11 languages) is visible at once without scrolling.
 
 ## [0.5.0] - 2026-12-19
 

@@ -12,9 +12,10 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
-- **F10 / L3+R3 Settings panel**, localized in English, Espa?ol, Fran?ais, Deutsch, Italiano and
-  Portugu?s (Brasil) (automatic Windows language detection or a selector on the Panel tab; panel
-  only - the game's text and subtitles are unchanged)
+- **F10 / L3+R3 Settings panel**, localized in 11 languages: English, Espa?ol, Fran?ais, Deutsch,
+  Italiano, Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski and ??????? (automatic
+  Windows language detection or a selector on the Panel tab; panel only - the game's text and
+  subtitles are unchanged)
 - **Check for updates** button on the Panel tab (queries the latest GitHub release and links to it)
 - **Startup logos skip**
 - **Optional debug menu**
@@ -67,7 +68,7 @@ An existing `.ini` is never overwritten by an update; delete one and the next la
 with the current defaults. The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the
 previous run as `EnslavedEnhanced.log.previous.log`. For a support report, attach both logs and the
 relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** buttons get you there.
-The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|de|it|pt-BR`
+The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|de|it|pt-BR|cs|hu|id|pl|ru`
 (`auto` follows the Windows display language).
 
 ## Notes and known limitations

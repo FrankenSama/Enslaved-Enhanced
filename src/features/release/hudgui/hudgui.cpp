@@ -119,7 +119,7 @@ const char* kDefaultIni =
     "StatsAlways=0\r\n"
     "; Virtual-key code that opens the panel; 0x79 is F10.\r\n"
     "ToggleKey=0x79\r\n"
-    "; Panel language: auto (Windows display language), en, es, fr, de, it or pt-BR.\r\n"
+    "; Panel language: auto (Windows display language), en, es, fr, de, it, pt-BR, cs, hu, id, pl or ru.\r\n"
     "Language=auto\r\n";
 
 float g_uiScale = 1.0f;
@@ -1034,7 +1034,7 @@ bool RowCombo(const char* label, int* current, const char* const items[],
     RowMetrics m = BeginRow(label);
     ImGui::PushID(label);
     ImGui::SetNextItemWidth(m.controlWidth);
-    const bool changed = ImGui::Combo("##v", current, items, count);
+    const bool changed = ImGui::Combo("##v", current, items, count, count);
     ImGui::PopID();
     const float h = ImGui::GetItemRectSize().y;
     EndRow(m, h, live);
