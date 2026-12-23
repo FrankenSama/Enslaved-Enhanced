@@ -50,5 +50,6 @@ loader/plugin API, the ini keys, and the supported game build.
   async WinHTTP), localized Close-button sizing, a resolution/aspect-ratio text/HUD/subtitle
   verification pass across the 16:9, 16:10 and 21:9 presets, and resolution-locked HUD profiles
   (16:9 4K recorded from the owner's HUD-tab values in `src/features/release/hud_profiles.h`;
-  more resolutions can be recorded the same way). No loader API, shader or ini-contract
-  breaking changes.
+  more resolutions can be recorded the same way), plus a 16:9 height formula for command icons
+  (`OverlayIconScale * canvasH / 2160`) so the ring and command icons match the 4K look at
+  720p/1080p/1440p. No loader API, shader or ini-contract breaking changes.

@@ -3467,9 +3467,19 @@ void ScaleTripRadialTile(void* canvas, void* material,
     const float relativeX = (baseX - kTileX) / kTileW;
     const float relativeY = (baseY - kTileY) / kTileH;
 
-    const float iconPct = g_settings.overlayIconScale == 0
-                              ? (float)g_settings.overlayScale
-                              : (float)g_settings.overlayIconScale;
+    float iconPct = g_settings.overlayIconScale == 0
+                        ? (float)g_settings.overlayScale
+                        : (float)g_settings.overlayIconScale;
+    /* Command icons arrive as a fixed ~153.5 px engine tile at every
+       resolution, while the ring scales with the canvas height. On 16:9
+       canvases scale the icon percentage by canvasH / 2160 so the 4K-tuned
+       percentage keeps the same icon-to-screen ratio at 720p/1080p/1440p:
+       300% at 4K -> 200% at 1440p, 150% at 1080p, 100% at 720p. */
+    if (canvasW > 0 &&
+        (unsigned long long)canvasW * 9ull ==
+            (unsigned long long)canvasH * 16ull) {
+        iconPct *= (float)canvasH / 2160.0f;
+    }
     /* The incoming icon rect is already in final pixels (153x153 at 21:9), so
        the percentage applies to it directly. Scaling by canvasH/720 here would
        double-scale it and is why the control looked inert. */

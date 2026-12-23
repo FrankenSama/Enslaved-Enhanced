@@ -40,6 +40,15 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Changed
 
+- **16:9 locator ring / command icon consistency (F-277).** `hudscale.asi` now scales the
+  command-icon percentage by `canvasH / 2160` on 16:9 canvases (`canvasW * 9 == canvasH * 16`),
+  so the recorded 4K value `OverlayIconScale=300` becomes 200 at 1440p, 150 at 1080p and 100 at
+  720p. Command icons arrive as a fixed ~153.5 px engine tile, so before this they were 64% of
+  screen height at 720p vs 21% at 4K; now all four 16:9 resolutions keep the same 21.32% ratio.
+  The locator ring already scaled with canvas height and used normalized placement; the live
+  `OverlayScale` was aligned to the recorded 16:9 4K value 70. Verified full-zoom at
+  720p/1080p/1440p/4K: ring 87.4% of height and same normalized position, icons 21.3% of height,
+  0 errors.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,
