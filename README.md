@@ -12,8 +12,8 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
-- **F10 / L3+R3 Settings panel**, localized in 11 languages: English, Espa?ol, Fran?ais, Deutsch,
-  Italiano, Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski and ??????? (automatic
+- **F10 / L3+R3 Settings panel**, localized in 11 languages: English, Español, Français, Deutsch,
+  Italiano, Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski and Русский (automatic
   Windows language detection or a selector on the Panel tab; panel only - the game's text and
   subtitles are unchanged)
 - **Check for updates** button on the Panel tab (queries the latest GitHub release and links to it)

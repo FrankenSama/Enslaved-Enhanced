@@ -7,8 +7,8 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Added
 
-- **Panel localization (i18n) - 11 languages: English, Espa?ol, Fran?ais, Deutsch, Italiano,
-  Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski, ???????.** The F10 panel UI
+- **Panel localization (i18n) - 11 languages: English, Español, Français, Deutsch, Italiano,
+  Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski, Русский.** The F10 panel UI
   ships with eleven languages. English source strings are the lookup keys with per-language
   tables (`src/features/release/hudgui/hudgui_i18n.inl`); a missing or empty entry falls back to
   English. The Panel tab gains **Language > Panel language** with "Automatic (Windows display
@@ -17,7 +17,7 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   hints, toolbar, sidebar, statistics box and status messages are translated. The feature is
   **panel-only**: the game's own text, menus and subtitles are not changed. The embedded vector
   font is merged with the Windows UI font for accented/Cyrillic glyphs, and the toolbar Close
-  button auto-sizes so longer translated labels (for example German "Schlie?en") are not
+  button auto-sizes so longer translated labels (for example German "Schließen") are not
   clipped.
 - **Check for updates (Panel tab).** A new **Updates** section shows the installed version and a
   **Check for updates** button. It queries the latest GitHub release
@@ -129,7 +129,7 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   ring 99%, command icons 200%`), custom icon 200% rendering 136.6 px visible (2/3 of the 300%
   reference), 0 errors; 1080p regression unchanged (150% effective).
 - **Toolbar Close button clipping in longer translations.** The fixed-width Close button now
-  widens to fit the translated label plus padding (fixes the clipped "Schlie?en" in German).
+  widens to fit the translated label plus padding (fixes the clipped "Schließen" in German).
 - **Language dropdown popup height.** Combo popups now size to their item count, so the
   12-entry panel language list (Automatic + 11 languages) is visible at once without scrolling.
 

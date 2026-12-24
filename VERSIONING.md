@@ -46,8 +46,8 @@ loader/plugin API, the ini keys, and the supported game build.
   output, foliage uncull and Massive-LOD high-detail buildings, Model LOD bias slider, and
   evaluated LOD/streaming/foliage leads closed with no config changes. MSAA (issue #3) is
   deferred to the Vulkan/DXVK edition.
-- **0.5.1** - panel localization (11 languages: English, Espa?ol, Fran?ais, Deutsch, Italiano,
-  Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski, ???????; `[Panel] Language` in
+- **0.5.1** - panel localization (11 languages: English, Español, Français, Deutsch, Italiano,
+  Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski, Русский; `[Panel] Language` in
   `hudgui.ini`, panel-only), Panel-tab **Check for updates** button (GitHub latest release,
   async WinHTTP), localized Close-button sizing, a resolution/aspect-ratio text/HUD/subtitle
   verification pass across the 16:9, 16:10 and 21:9 presets, recorded 4K HUD reference values
