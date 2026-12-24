@@ -46,19 +46,13 @@
 #include "core/hook.h"
 #include "core/pe.h"
 #include "include/eeloader_api.h"
-#include "features/release/hud_profiles.h"
 
 namespace {
 
 const EELoaderApi* g_api = NULL;
 std::string g_iniPath;
 
-/* Resolution-locked HUD profiles (hud_profiles.h). When the active canvas
-   width/height matches one, its values override hudscale.ini for that run. */
-const LockedHudProfile* g_lockedHudProfile = NULL;
 bool CanvasSize(void* canvas, unsigned* width, unsigned* height);
-void ApplyLockedHudProfileForCanvas(unsigned width, unsigned height);
-void RefreshLockedHudProfileForWidget(void* self, float screenHeight);
 
 /* Offsets in the 0x170-byte UMKHUDWidget object (exp-021, confirmed live in
    F-056). */
@@ -1019,11 +1013,6 @@ void __fastcall UpdateTransitionsDetour(void* self, void* edx) {
         screenHeight = g_lastScreenHeight;
     }
 
-    /* Locked HUD profiles: re-apply the matching profile before this widget's
-       scale is computed so a locked resolution always uses its owner-locked
-       values even if another resolution changed hudscale.ini. */
-    RefreshLockedHudProfileForWidget(self, screenHeight);
-
     /* Diagnostic: name every large widget the first time it is seen, including
        children, so the LB ring's object can be identified by its class, size,
        parent and flags rather than guessed from behaviour. */
@@ -1886,95 +1875,6 @@ void LoadSettings(const std::string& path) {
     }
     if (g_settings.scalePercent > 400) {
         g_settings.scalePercent = 400;
-    }
-}
-
-void ApplyLockedHudProfileForCanvas(unsigned width, unsigned height) {
-    const LockedHudProfile* profile = FindLockedHudProfile(width, height);
-    if (!profile) {
-        g_lockedHudProfile = NULL;
-        return;
-    }
-    const bool first = (g_lockedHudProfile != profile);
-    g_lockedHudProfile = profile;
-    g_settings.enabled = profile->enabled != 0;
-    g_settings.hideHud = profile->hideHud != 0;
-    g_hideHud = (g_settings.enabled && g_settings.hideHud) ? 1u : 0u;
-    g_settings.scalePercent = (unsigned)profile->scalePercent;
-    g_settings.materialBrightness = (unsigned)profile->materialBrightness;
-    g_settings.textScale = (unsigned)profile->textScale;
-    g_settings.subtitleScale = (unsigned)profile->subtitleScale;
-    g_settings.captionDX = profile->captionDX;
-    g_settings.barIconScale = profile->barIconScale;
-    g_settings.barIconOffsetX = profile->barIconOffsetX;
-    g_settings.barIconOffsetY = profile->barIconOffsetY;
-    g_settings.tripsStatusScale = (unsigned)profile->tripsStatusScale;
-    g_settings.overlayScale = (unsigned)profile->overlayScale;
-    g_settings.overlayOffsetX = profile->overlayOffsetX;
-    g_settings.overlayOffsetY = profile->overlayOffsetY;
-    g_settings.overlayIconScale = (unsigned)profile->overlayIconScale;
-    g_settings.commandOffsetX = profile->commandOffsetX;
-    g_settings.commandOffsetY = profile->commandOffsetY;
-    g_settings.reticleScale = (unsigned)profile->reticleScale;
-    g_settings.orbTextDX = profile->orbTextDX;
-    g_settings.orbTextDY = profile->orbTextDY;
-    g_settings.debugOrb = profile->debugOrb != 0;
-    g_settings.debugOrbValue = profile->debugOrbValue;
-    g_settings.uiTextScale = (unsigned)profile->uiTextScale;
-    g_settings.uiTextReferenceHeight = (unsigned)profile->uiTextReferenceHeight;
-    g_settings.frontendTextScale = (unsigned)profile->frontendTextScale;
-    g_settings.frontendTextReferenceHeight =
-        (unsigned)profile->frontendTextReferenceHeight;
-    g_settings.infoTextScale = (unsigned)profile->infoTextScale;
-    g_settings.infoTextReferenceHeight =
-        (unsigned)profile->infoTextReferenceHeight;
-    g_settings.referenceHeight = (unsigned)profile->referenceHeight;
-    g_menuCaptureDivider = (float)profile->menuAspectPerMille / 1000.0f;
-    g_menuHFov = (float)profile->menuHFov;
-    g_settings.logFirst = (unsigned)profile->logFirst;
-    g_settings.logTiles = profile->logTiles != 0;
-    g_settings.logTextures = profile->logTextures != 0;
-    g_settings.logBlitter = profile->logTextCallers != 0;
-    g_settings.logScale = profile->logScale != 0;
-    if (first) {
-        Log(EE_LEVEL_INFO, "hudscale: locked HUD profile active for %ux%u "
-            "(HUD %d%%, ring %d%%, icons %d%%, offsets %d/%d)",
-            width, height, profile->scalePercent, profile->overlayScale,
-            profile->overlayIconScale, profile->overlayOffsetX,
-            profile->overlayOffsetY);
-    }
-}
-
-void RefreshLockedHudProfileForWidget(void* self, float screenHeight) {
-    unsigned w = 0, h = 0;
-    if (self) {
-        __try {
-            const unsigned hud =
-                *(const unsigned*)((const unsigned char*)self + 0x4C);
-            if (hud) {
-                void* canvas =
-                    *(void**)((unsigned char*)(uintptr_t)hud + 0x48C);
-                if (canvas) {
-                    CanvasSize(canvas, &w, &h);
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            w = 0;
-            h = 0;
-        }
-    }
-    if (w == 0 || h == 0) {
-        w = RenderCanvasWidth();
-        h = RenderCanvasHeight();
-    }
-    if ((w == 0 || h == 0) && screenHeight > 0.0f) {
-        h = (unsigned)(screenHeight + 0.5f);
-        if (w == 0) {
-            w = WindowClientWidth();
-        }
-    }
-    if (w > 0 && h > 0) {
-        ApplyLockedHudProfileForCanvas(w, h);
     }
 }
 
@@ -4218,12 +4118,6 @@ bool ReadSubtitleFontName(wchar_t* out, int count) {
 bool ReadSubtitleFontSetting(char* out, int count) {
     if (!out || count < 2 || g_iniPath.empty()) {
         return false;
-    }
-    if (g_lockedHudProfile && g_lockedHudProfile->subtitleFont &&
-        g_lockedHudProfile->subtitleFont[0]) {
-        _snprintf_s(out, (size_t)count, _TRUNCATE, "%s",
-                    g_lockedHudProfile->subtitleFont);
-        return true;
     }
     out[0] = 0;
     GetPrivateProfileStringA("HUD", "SubtitleFont", "", out, count,

@@ -28,15 +28,14 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   result is written to `EnslavedEnhanced.log`.
 - Version bumped to **0.5.1** (`src/loader/version.h`; loader log and panel show 0.5.1).
 
-- **Resolution-locked HUD profiles (16:9 4K recorded).** New shared header
-  `src/features/release/hud_profiles.h` records the complete F10 HUD-tab value set per render
-  resolution/aspect ratio. The first entry is 16:9 3840x2160, recorded from the owner's tuned
-  4K `hudscale.ini` (HUD 92%, bars 68/-3/-7, status 81, ring 70 at -12/-19, icons 300, orb text
-  50/39, subtitles 130, UI 100, menu 750/45, all hidden HUD fields). At that canvas size
-  `hudscale.asi` applies the recorded values on top of the shared `hudscale.ini` (so another
-  resolution's tuning cannot alter 4K), and the HUD tab in `hudgui.asi` shows the recorded values
-  with its controls disabled. Resolutions without a profile stay editable through F10 until
-  recorded, so more resolutions/aspect ratios can be added the same way.
+- **Recorded 4K HUD reference values (F-276/F-281).** The owner's tuned 4K `hudscale.ini` values
+  are kept as the HUD reference baseline (HUD 92%, bars 68/-3/-7, status 81, ring 70 at -12/-19,
+  icons 300, orb text 50/39, subtitles 130, UI 100, menu 750/45; snapshot in
+  `research/artifacts/hudscale-locks-20261223/hudscale_16x9_4k.ini`). They are the visual
+  reference for the command-icon height formulas and the defaults written to a fresh `hudscale.ini`;
+  every resolution, including 3840x2160, stays editable in the F10 HUD tab and `hudscale.ini`.
+  (An earlier F-276 iteration locked the 4K HUD tab read-only; removed in F-281 because locking
+  4K is an accessibility regression.)
 
 ### Changed
 
@@ -93,6 +92,15 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ### Fixed
 
+- **4K HUD customisation unlocked (F-281).** Removed the F-276 3840x2160 locked-profile override
+  and the read-only HUD tab at 4K: `hudscale.asi` no longer applies a hard-coded profile on top
+  of `hudscale.ini`, `hudgui.asi` enables the HUD tab at every resolution, and
+  `hud_profiles.h` is removed. All resolutions including 4K are editable again; the recorded 4K
+  values remain the reference defaults/formula baseline. Verified at 3840x2160 with a modified
+  `hudscale.ini` (HUD 80%, glyph 50%, ring 99%, icon 200%): custom values shown and editable in
+  F10, a slider edit 80 -> 154 written live (`settings reloaded ... HUD 154%, icons 50%,
+  ring 99%, command icons 200%`), custom icon 200% rendering 136.6 px visible (2/3 of the 300%
+  reference), 0 errors; 1080p regression unchanged (150% effective).
 - **Toolbar Close button clipping in longer translations.** The fixed-width Close button now
   widens to fit the translated label plus padding (fixes the clipped "Schlie?en" in German).
 - **Language dropdown popup height.** Combo popups now size to their item count, so the

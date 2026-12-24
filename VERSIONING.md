@@ -48,9 +48,10 @@ loader/plugin API, the ini keys, and the supported game build.
   Portugu?s (Brasil), ?e?tina, Magyar, Bahasa Indonesia, Polski, ???????; `[Panel] Language` in
   `hudgui.ini`, panel-only), Panel-tab **Check for updates** button (GitHub latest release,
   async WinHTTP), localized Close-button sizing, a resolution/aspect-ratio text/HUD/subtitle
-  verification pass across the 16:9, 16:10 and 21:9 presets, and resolution-locked HUD profiles
-  (16:9 4K recorded from the owner's HUD-tab values in `src/features/release/hud_profiles.h`;
-  more resolutions can be recorded the same way), plus a height formula for command icons:
+  verification pass across the 16:9, 16:10 and 21:9 presets, recorded 4K HUD reference values
+  (from the owner's 4K `hudscale.ini`, kept as the visual reference/defaults; every resolution
+  including 4K remains editable - the interim F-276 4K lock was removed in F-281), plus a height
+  formula for command icons:
   `OverlayIconScale * canvasH / 2160` on 16:9, 16:10 and 21:9 (owner-approved default, F-280), so
   every preset matches the recorded 4K look (720p/1080p/1440p/4K, 800p/1200p/1600p/2400p,
   1680x720/2560x1080/3440x1440/3840x1600). The earlier F-279 21:9 variant using `canvasH / 1600`
