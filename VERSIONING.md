@@ -54,9 +54,9 @@ loader/plugin API, the ini keys, and the supported game build.
   formula for command icons:
   the stored 0..300 reference is scaled by `canvasH / 2160` on 16:9, 16:10 and 21:9
   (owner-approved default, F-280), so every preset matches the recorded 4K look
-  (720p/1080p/1440p, 800p/1200p/1600p/2400p, 1680x720/2560x1080/3440x1440/3840x1600), while
-  3840x2160 itself always renders the recorded 300% command-icon reference (owner exception,
-  F-282; the slider is pinned to 300% at 4K, all other HUD values stay editable). The earlier F-279 21:9 variant using `canvasH / 1600`
+  (720p/1080p/1440p, 800p/1200p/1600p/2400p, 1680x720/2560x1080/3440x1440/3840x1600). 300% is
+  the default command-icon value at 4K and on every preset, and the F10 slider remains editable
+  at 4K as everywhere else (F-283; the interim F-282 4K pin was removed after owner clarification). The earlier F-279 21:9 variant using `canvasH / 1600`
   for the recorded 3840x1600 look was superseded the same day and is kept in the docs as history.
   The old measured per-resolution tables (16:10 800p 138%, 21:9 136/215/290) are superseded and
   the locator ring is height-proportional on every aspect. No loader API, shader or ini-contract

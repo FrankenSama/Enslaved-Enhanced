@@ -3374,12 +3374,11 @@ void ScaleTripRadialTile(void* canvas, void* material,
        resolution, while the ring scales with the canvas height. Scale the
        icon percentage by the aspect family's recorded reference height so
        the stored 300% reference keeps the same icon-to-screen ratio at
-       every resolution:
-         4K (3840x2160) -> always the recorded 300% reference size (owner
-           request, F-282: it looks nicest at 4K and is the visual reference
-           for the other resolutions);
-         16:9 / 16:10 -> canvasH / 2160 (the 4K reference):
-           300% -> 100/150/200% at 720p/1080p/1440p,
+       every resolution. 300% is the default on every preset including 4K,
+       and the slider value stays editable and honoured at 4K too (F-283):
+         16:9 / 16:10 -> canvasH / 2160 (recorded 3840x2160 look; at 4K this
+           is the stored value itself):
+           300% -> 100/150/200/300% at 720p/1080p/1440p/4K,
            300% -> 111/167/222/333% at 800p/1200p/1600p/2400p
            (same 21.32% of screen height tile rect);
          21:9 (aspect >= 2.1) -> canvasH / 2160 as well (owner-approved
@@ -3387,13 +3386,11 @@ void ScaleTripRadialTile(void* canvas, void* material,
            variant used H/1600 for the recorded 3840x1600 look):
            300% -> 100% at 1680x720, 150% at 2560x1080, 200% at 3440x1440,
            222.2% at 3840x1600 (same 21.32% of screen height tile rect). */
-    if (canvasW == 3840 && canvasH == 2160) {
-        iconPct = 300.0f;
-    } else if (canvasW > 0 &&
-               ((unsigned long long)canvasW * 9ull ==
-                    (unsigned long long)canvasH * 16ull ||
-                (unsigned long long)canvasW * 10ull ==
-                    (unsigned long long)canvasH * 16ull)) {
+    if (canvasW > 0 &&
+        ((unsigned long long)canvasW * 9ull ==
+             (unsigned long long)canvasH * 16ull ||
+         (unsigned long long)canvasW * 10ull ==
+             (unsigned long long)canvasH * 16ull)) {
         iconPct *= (float)canvasH / 2160.0f;
     } else if (canvasW > 0 &&
                (unsigned long long)canvasW * 10ull >=
