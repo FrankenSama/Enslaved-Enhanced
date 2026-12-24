@@ -49,6 +49,17 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   `OverlayScale` was aligned to the recorded 16:9 4K value 70. Verified full-zoom at
   720p/1080p/1440p/4K: ring 87.4% of height and same normalized position, icons 21.3% of height,
   0 errors.
+- **16:10 locator ring / command icon consistency (F-278).** The same `canvasH / 2160` height
+  formula now also applies to exact 16:10 canvases (`canvasW * 10 == canvasH * 16`), so the
+  recorded 4K `OverlayIconScale=300` becomes 111% at 800p, 167% at 1200p, 222% at 1600p and 333%
+  at 2400p, keeping the same 21.32% icon-to-height ratio as 16:9 at every 16:10 resolution. The
+  locator ring was already height-proportional and normalized on 16:10 at `OverlayScale=70`, so
+  no ring change was needed. The old 800p 138% special case (F-235) is superseded: AutoResolution,
+  the F10 Display 800p (16:10) preset, Reset HUD to established defaults and the localized hint
+  now use the shared 16:9/16:10 value 300 (21:9 keeps its measured 136/215/290 presets). Verified
+  full-zoom at 800p/1200p/1600p: command icons 9.6% of height (same as 16:9 9.5-9.7%), ring
+  visible band 64.4-65.1% of height and same normalized position, 0 errors; 16:9 1080p regression
+  check unchanged.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,

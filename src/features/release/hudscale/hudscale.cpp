@@ -3471,13 +3471,18 @@ void ScaleTripRadialTile(void* canvas, void* material,
                         ? (float)g_settings.overlayScale
                         : (float)g_settings.overlayIconScale;
     /* Command icons arrive as a fixed ~153.5 px engine tile at every
-       resolution, while the ring scales with the canvas height. On 16:9
-       canvases scale the icon percentage by canvasH / 2160 so the 4K-tuned
-       percentage keeps the same icon-to-screen ratio at 720p/1080p/1440p:
-       300% at 4K -> 200% at 1440p, 150% at 1080p, 100% at 720p. */
+       resolution, while the ring scales with the canvas height. On 16:9 and
+       16:10 canvases scale the icon percentage by canvasH / 2160 so the
+       4K-tuned percentage (300, the recorded 3840x2160 value) keeps the same
+       icon-to-screen ratio at every resolution in those aspects:
+       16:9  300% -> 100% at 720p, 150% at 1080p, 200% at 1440p, 300% at 4K;
+       16:10 300% -> 111% at 800p, 167% at 1200p, 222% at 1600p, 333% at 2400p
+       (same 21.32% of screen height everywhere as the recorded 4K look). */
     if (canvasW > 0 &&
-        (unsigned long long)canvasW * 9ull ==
-            (unsigned long long)canvasH * 16ull) {
+        ((unsigned long long)canvasW * 9ull ==
+             (unsigned long long)canvasH * 16ull ||
+         (unsigned long long)canvasW * 10ull ==
+             (unsigned long long)canvasH * 16ull)) {
         iconPct *= (float)canvasH / 2160.0f;
     }
     /* The incoming icon rect is already in final pixels (153x153 at 21:9), so
