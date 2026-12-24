@@ -51,9 +51,10 @@ loader/plugin API, the ini keys, and the supported game build.
   verification pass across the 16:9, 16:10 and 21:9 presets, and resolution-locked HUD profiles
   (16:9 4K recorded from the owner's HUD-tab values in `src/features/release/hud_profiles.h`;
   more resolutions can be recorded the same way), plus height formulas for command icons:
-  `OverlayIconScale * canvasH / 2160` on 16:9 and 16:10 (matches the recorded 4K look at
-  720p/1080p/1440p and 800p/1200p/1600p/2400p) and `OverlayIconScale * canvasH / 1600` on 21:9
-  (matches the recorded 3840x1600 look at 1680x720/2560x1080/3440x1440/3840x1600). The old
+  `OverlayIconScale * canvasH / 2160` on 16:9, 16:10 and (owner trial, F-280) 21:9, so every
+  preset matches the recorded 4K look (720p/1080p/1440p/4K, 800p/1200p/1600p/2400p,
+  1680x720/2560x1080/3440x1440/3840x1600). The earlier F-279 21:9 variant using `canvasH / 1600`
+  to match the recorded 3840x1600 look is retained in the docs as the fallback/revert. The old
   measured per-resolution tables (16:10 800p 138%, 21:9 136/215/290) are superseded and the
   locator ring is height-proportional on every aspect. No loader API, shader or ini-contract
   breaking changes.

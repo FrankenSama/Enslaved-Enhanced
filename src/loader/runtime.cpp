@@ -311,9 +311,9 @@ void ApplySubtitleFont(const std::string& dataDir) {
    startup". The desktop mode tells us the family (16:9, 16:10 or 21:9); the
    nearest preset by height is written back to display.ini before display.asi
    reads it. The same family mapping sets the 300% reference command-icon
-   scale in hudscale.ini (hudscale.asi scales it by canvas height: H/2160 on
-   16:9 and 16:10 for the recorded 4K look, H/1600 on 21:9 for the recorded
-   3840x1600 look).
+   scale in hudscale.ini (hudscale.asi scales it by canvas height / 2160 on
+   16:9, 16:10 and 21:9 so every aspect keeps the recorded 4K look; the
+   earlier 21:9 / 1600 recorded-3840x1600 variant is kept in the docs/F-279).
    --------------------------------------------------------------------------- */
 struct AutoResolution {
     unsigned width;
@@ -443,10 +443,10 @@ void ApplyAutoIconScale(const std::string& dataDir) {
     }
 
     /* Every aspect family shares the 300% reference stored in hudscale.ini:
-       hudscale.asi scales it by canvas height for the family (H/2160 on
-       16:9 and 16:10 for the recorded 4K look, H/1600 on 21:9 for the
-       recorded 3840x1600 look). The old measured per-resolution tables
-       (16:10 800p 138, 21:9 136/215/290) are superseded. */
+       hudscale.asi scales it by canvasH / 2160 on 16:9, 16:10 and 21:9 so
+       every resolution keeps the recorded 4K look (21:9 trial, F-280). The
+       old measured per-resolution tables (16:10 800p 138, 21:9 136/215/290)
+       are superseded. */
     const unsigned scale = 300;
 
     char current[16] = { 0 };

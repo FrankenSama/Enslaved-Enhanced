@@ -3479,11 +3479,11 @@ void ScaleTripRadialTile(void* canvas, void* material,
            300% -> 100/150/200/300% at 720p/1080p/1440p/4K,
            300% -> 111/167/222/333% at 800p/1200p/1600p/2400p
            (same 21.32% of screen height tile rect);
-         21:9 (aspect >= 2.1) -> canvasH / 1600 (recorded 3840x1600 look,
-           owner-confirmed 300%):
-           300% -> 135% at 1680x720, 202.5% at 2560x1080, 270% at
-           3440x1440, 300% at 3840x1600 (same 28.78% of screen height tile
-           rect). */
+         21:9 (aspect >= 2.1) -> canvasH / 2160 as well (owner trial: match
+           the smaller 4K 16:9 look instead of the recorded 3840x1600
+           reference H/1600):
+           300% -> 100% at 1680x720, 150% at 2560x1080, 200% at 3440x1440,
+           222.2% at 3840x1600 (same 21.32% of screen height tile rect). */
     if (canvasW > 0 &&
         ((unsigned long long)canvasW * 9ull ==
              (unsigned long long)canvasH * 16ull ||
@@ -3493,7 +3493,7 @@ void ScaleTripRadialTile(void* canvas, void* material,
     } else if (canvasW > 0 &&
                (unsigned long long)canvasW * 10ull >=
                    (unsigned long long)canvasH * 21ull) {
-        iconPct *= (float)canvasH / 1600.0f;
+        iconPct *= (float)canvasH / 2160.0f;
     }
     /* The incoming icon rect is already in final pixels (153x153 at 21:9), so
        the percentage applies to it directly. Scaling by canvasH/720 here would
