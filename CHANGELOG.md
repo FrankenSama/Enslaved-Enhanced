@@ -80,6 +80,16 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   four 21:9 sizes including native 3840x1600: icons 9.61/9.58/9.56/9.49%H, ring unchanged (visible
   band 63.6-65.3%H, same normalized placement), 0 errors; 16:9 1080p regression unchanged. The
   F-279 3840x1600 reference (`canvasH / 1600`) remains documented as the historical alternative.
+- **4K command-icon exception (F-282).** By owner request the command icons at 3840x2160 16:9
+  always render at the recorded 300% reference size (it looks nicest at 4K and is the visual
+  reference for the other resolutions), even if `OverlayIconScale` holds a different value. The
+  F10 HUD tab shows `Command icon %` as 300% and disables only that slider at 4K; all other HUD
+  values at 4K stay editable, and the stored `OverlayIconScale` is not rewritten (it remains the
+  4K-reference percentage at other resolutions: stored 200% -> 100% effective at 1080p). Verified:
+  4K with stored 200% logs effective 300% and renders the wrench icon 205.0 px (9.49%H, identical
+  to the 300% reference); F10 at 4K shows other modified values (HUD 80%, glyph 50%, ring 99%)
+  editable with Command icon 300% disabled, ini untouched; 1080p stored 200% -> effective 100%,
+  stored 300% -> effective 150%, 0 errors.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,
@@ -95,8 +105,9 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 - **4K HUD customisation unlocked (F-281).** Removed the F-276 3840x2160 locked-profile override
   and the read-only HUD tab at 4K: `hudscale.asi` no longer applies a hard-coded profile on top
   of `hudscale.ini`, `hudgui.asi` enables the HUD tab at every resolution, and
-  `hud_profiles.h` is removed. All resolutions including 4K are editable again; the recorded 4K
-  values remain the reference defaults/formula baseline. Verified at 3840x2160 with a modified
+  `hud_profiles.h` is removed. All resolutions including 4K are editable again (the command-icon
+  size at 4K is pinned to 300% by the F-282 exception above); the recorded 4K values remain the
+  reference defaults/formula baseline. Verified at 3840x2160 with a modified
   `hudscale.ini` (HUD 80%, glyph 50%, ring 99%, icon 200%): custom values shown and editable in
   F10, a slider edit 80 -> 154 written live (`settings reloaded ... HUD 154%, icons 50%,
   ring 99%, command icons 200%`), custom icon 200% rendering 136.6 px visible (2/3 of the 300%

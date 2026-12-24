@@ -215,6 +215,12 @@ struct HudValues {
 HudValues g_values;
 HudValues g_written;
 
+/* F-282: the command icon size at 3840x2160 is pinned to the recorded 300%
+   reference (owner request); everything else stays editable there. */
+bool Is4KCanvas() {
+    return g_panelBackbufferWidth == 3840 && g_panelBackbufferHeight == 2160;
+}
+
 int ReadKey(const char* key, int fallback) {
     return GetPrivateProfileIntA("HUD", key, fallback, g_hudIniPath.c_str());
 }
@@ -1150,7 +1156,15 @@ void DrawHudPage() {
     RowSliderInt(Tr("Locator ring %"), &g_values.overlayScale, 25, 200, "%d%%", "live");
     RowSliderInt(Tr("Ring offset X %"), &g_values.overlayOffsetX, -25, 25, "%d%%", "live");
     RowSliderInt(Tr("Ring offset Y %"), &g_values.overlayOffsetY, -25, 25, "%d%%", "live");
-    RowSliderInt(Tr("Command icon %"), &g_values.overlayIconScale, 0, 300, "%d%%", "live");
+    if (Is4KCanvas()) {
+        /* 4K exception: the command icons stay at the recorded 300% reference. */
+        int fixedIconScale = 300;
+        ImGui::BeginDisabled(true);
+        RowSliderInt(Tr("Command icon %"), &fixedIconScale, 0, 300, "%d%%", "live");
+        ImGui::EndDisabled();
+    } else {
+        RowSliderInt(Tr("Command icon %"), &g_values.overlayIconScale, 0, 300, "%d%%", "live");
+    }
     RowSliderInt(Tr("Wheel offset X %"), &g_values.commandOffsetX, -25, 25, "%d%%", "live");
     RowSliderInt(Tr("Wheel offset Y %"), &g_values.commandOffsetY, -25, 25, "%d%%", "live");
     Hint(Tr("Bottom-left condition, Decoy ring and EMP meter. Ring and icon offsets are percent of the screen."));
