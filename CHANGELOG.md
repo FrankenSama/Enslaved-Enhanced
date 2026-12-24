@@ -71,15 +71,16 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   `OverlayScale=70`. Verified full-zoom at 1680x720/2560x1080/3440x1440 windowed and 3840x1600 on
   the native 3840x1600 desktop mode: icons 12.78/12.96/12.93/12.82% of height, ring visible band
   63.9-65.2% of height and same normalized placement as 16:9/16:10, 0 errors; 16:9 1080p
-  regression unchanged (9.61%H, 150% effective). 21:9 keeps its own 3840x1600-confirmed look
-  rather than shrinking to the 16:9/16:10 4K ratio.
-- **21:9 4K 16:9-look trial (F-280).** Owner asked to try matching the smaller 4K 16:9 look on
-  21:9. The 21:9 branch now also uses `canvasH / 2160` (stored 300 becomes 100% at 1680x720,
-  150% at 2560x1080, 200% at 3440x1440, 222.2% at 3840x1600), so 21:9 command icons are 21.32% of
-  screen height (visible circle 9.49-9.61%H) and visually match 16:9/16:10. Verified full-zoom at
-  all four 21:9 sizes including native 3840x1600: icons 9.61/9.58/9.56/9.49%H, ring unchanged
-  (visible band 63.6-65.3%H, same normalized placement), 0 errors; 16:9 1080p regression
-  unchanged. The F-279 3840x1600 reference (`canvasH / 1600`) remains the one-line revert.
+  regression unchanged (9.61%H, 150% effective). 21:9 initially kept its own 3840x1600-confirmed
+  look; superseded the same day by F-280 below.
+- **21:9 locator ring / command icon consistency (F-280, owner-approved default).** Owner asked
+  to try matching the smaller 4K 16:9 look on 21:9 and approved it as the new default. The 21:9
+  branch uses `canvasH / 2160` like 16:9/16:10 (stored 300 becomes 100% at 1680x720, 150% at
+  2560x1080, 200% at 3440x1440, 222.2% at 3840x1600), so 21:9 command icons are 21.32% of screen
+  height (visible circle 9.49-9.61%H) and visually match 16:9/16:10. Verified full-zoom at all
+  four 21:9 sizes including native 3840x1600: icons 9.61/9.58/9.56/9.49%H, ring unchanged (visible
+  band 63.6-65.3%H, same normalized placement), 0 errors; 16:9 1080p regression unchanged. The
+  F-279 3840x1600 reference (`canvasH / 1600`) remains documented as the historical alternative.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,
