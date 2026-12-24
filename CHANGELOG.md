@@ -56,10 +56,23 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   locator ring was already height-proportional and normalized on 16:10 at `OverlayScale=70`, so
   no ring change was needed. The old 800p 138% special case (F-235) is superseded: AutoResolution,
   the F10 Display 800p (16:10) preset, Reset HUD to established defaults and the localized hint
-  now use the shared 16:9/16:10 value 300 (21:9 keeps its measured 136/215/290 presets). Verified
+  now use the shared 16:9/16:10 value 300 (the 21:9 per-resolution table follows in F-279 below). Verified
   full-zoom at 800p/1200p/1600p: command icons 9.6% of height (same as 16:9 9.5-9.7%), ring
   visible band 64.4-65.1% of height and same normalized position, 0 errors; 16:9 1080p regression
   check unchanged.
+- **21:9 locator ring / command icon consistency (F-279).** The height formula now also covers
+  21:9 ultrawide canvases (aspect >= 2.1), anchored on the recorded 3840x1600 reference:
+  effective icon scale = configured `OverlayIconScale` x `canvasH / 1600`, so the stored 300
+  becomes 135% at 1680x720, 202.5% at 2560x1080, 270% at 3440x1440 and 300% at 3840x1600,
+  keeping the 3840x1600 icon-to-height ratio (28.78% tile, ~12.8% visible circle) identical at
+  every 21:9 resolution. The old F-168 measured per-resolution table (136/215/290/300) is
+  superseded: AutoResolution and the F10 Display 21:9 preset buttons now write 300 for every
+  preset, and the locator ring was already height-proportional and normalized at
+  `OverlayScale=70`. Verified full-zoom at 1680x720/2560x1080/3440x1440 windowed and 3840x1600 on
+  the native 3840x1600 desktop mode: icons 12.78/12.96/12.93/12.82% of height, ring visible band
+  63.9-65.2% of height and same normalized placement as 16:9/16:10, 0 errors; 16:9 1080p
+  regression unchanged (9.61%H, 150% effective). 21:9 keeps its own 3840x1600-confirmed look
+  rather than shrinking to the 16:9/16:10 4K ratio.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,

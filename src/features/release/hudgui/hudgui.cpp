@@ -1359,21 +1359,21 @@ void DrawDisplayPage() {
             g_displayValues.width = 1680;
             g_displayValues.height = 720;
             g_displayValues.autoResolution = 0;
-            g_values.overlayIconScale = 136;
+            g_values.overlayIconScale = 300;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("1080p##219", ImVec2(bw, bh))) {
             g_displayValues.width = 2560;
             g_displayValues.height = 1080;
             g_displayValues.autoResolution = 0;
-            g_values.overlayIconScale = 215;
+            g_values.overlayIconScale = 300;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("1440p##219", ImVec2(bw, bh))) {
             g_displayValues.width = 3440;
             g_displayValues.height = 1440;
             g_displayValues.autoResolution = 0;
-            g_values.overlayIconScale = 290;
+            g_values.overlayIconScale = 300;
         }
         ImGui::SameLine(0.0f, 5.0f * s);
         if (ImGui::Button("1600p##219", ImVec2(bw, bh))) {

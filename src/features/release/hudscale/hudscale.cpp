@@ -3471,19 +3471,29 @@ void ScaleTripRadialTile(void* canvas, void* material,
                         ? (float)g_settings.overlayScale
                         : (float)g_settings.overlayIconScale;
     /* Command icons arrive as a fixed ~153.5 px engine tile at every
-       resolution, while the ring scales with the canvas height. On 16:9 and
-       16:10 canvases scale the icon percentage by canvasH / 2160 so the
-       4K-tuned percentage (300, the recorded 3840x2160 value) keeps the same
-       icon-to-screen ratio at every resolution in those aspects:
-       16:9  300% -> 100% at 720p, 150% at 1080p, 200% at 1440p, 300% at 4K;
-       16:10 300% -> 111% at 800p, 167% at 1200p, 222% at 1600p, 333% at 2400p
-       (same 21.32% of screen height everywhere as the recorded 4K look). */
+       resolution, while the ring scales with the canvas height. Scale the
+       icon percentage by the aspect family's recorded reference height so
+       the stored 300% reference keeps the same icon-to-screen ratio at
+       every resolution:
+         16:9 / 16:10 -> canvasH / 2160 (recorded 3840x2160 look):
+           300% -> 100/150/200/300% at 720p/1080p/1440p/4K,
+           300% -> 111/167/222/333% at 800p/1200p/1600p/2400p
+           (same 21.32% of screen height tile rect);
+         21:9 (aspect >= 2.1) -> canvasH / 1600 (recorded 3840x1600 look,
+           owner-confirmed 300%):
+           300% -> 135% at 1680x720, 202.5% at 2560x1080, 270% at
+           3440x1440, 300% at 3840x1600 (same 28.78% of screen height tile
+           rect). */
     if (canvasW > 0 &&
         ((unsigned long long)canvasW * 9ull ==
              (unsigned long long)canvasH * 16ull ||
          (unsigned long long)canvasW * 10ull ==
              (unsigned long long)canvasH * 16ull)) {
         iconPct *= (float)canvasH / 2160.0f;
+    } else if (canvasW > 0 &&
+               (unsigned long long)canvasW * 10ull >=
+                   (unsigned long long)canvasH * 21ull) {
+        iconPct *= (float)canvasH / 1600.0f;
     }
     /* The incoming icon rect is already in final pixels (153x153 at 21:9), so
        the percentage applies to it directly. Scaling by canvasH/720 here would
