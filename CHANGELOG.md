@@ -3,7 +3,7 @@
 All notable changes to this project. The format follows Keep a Changelog; version numbers follow
 `VERSIONING.md`.
 
-## [0.5.1] - 2026-12-22
+## [0.5.1] - 2026-12-24
 
 ### Added
 
@@ -98,6 +98,14 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   full commented first-run template (21 settings in six groups) instead of uncommented key
   writes; it also includes the hidden `ShadowBias`/`ShadowSlopeBias` keys at their existing 0.0
   defaults. No default values changed.
+- **Release packaging: single plain-text README (F-285).** From 0.5.1 onward the release folder and
+  zip ship documentation as a single Notepad-friendly plain-text `README.txt`
+  (`docs/RELEASE_README.txt`, ASCII with CRLF line endings, no Markdown). `INSTALL.txt`,
+  `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `VERSION.txt` are no longer included;
+  `tools\build\package.ps1` enforces their absence and the payload is only `dinput8.dll`, the five
+  plugins, the shader blobs, `uninstall.bat` and `README.txt`. Install/uninstall instructions now
+  live in the README. Release package: `release\EnslavedEnhanced-0.5.1.zip` 1,197,826 B
+  `097908C2F6AF771EB7DC742E3712028CC1C8958F054198CCBDC844799F95679E`.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,

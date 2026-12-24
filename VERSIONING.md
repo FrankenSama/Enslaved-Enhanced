@@ -20,8 +20,10 @@ loader/plugin API, the ini keys, and the supported game build.
 
 ## Mechanics
 
-- **One source of truth:** `src/loader/version.h` (`EE_VERSION`). The release script reads it;
-  the git tag is `vX.Y.Z`; `VERSION.txt` is generated from the same string.
+- **One source of truth:** `src/loader/version.h` (`EE_VERSION`). The release script reads it and
+  the git tag is `vX.Y.Z`. From 0.5.1 onward the release payload ships documentation as a single
+  plain-text `README.txt` only (no `INSTALL.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` or
+  `VERSION.txt`); `docs/RELEASE_README.txt` is its source.
 - Every release updates `CHANGELOG.md`. Release notes state the supported build (`F0C4BEBE`) and any
   migration or breaking-change note.
 - The zip is named `EnslavedEnhanced-X.Y.Z.zip`; the zip root is the payload.
