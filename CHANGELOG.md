@@ -89,6 +89,15 @@ All notable changes to this project. The format follows Keep a Changelog; versio
   pinned 4K icons to 300% and disabled the slider; removed after owner clarified 300% should be
   the default, not a lock.) Verified at 4K with F10 slider edit 200% -> 159% written live and
   reloaded (`command icons 159%`), 0 errors.
+- **Shipped INI templates reorganised and commented (F-284).** The default `.ini` files written on
+  a fresh install were reviewed for layout and one-sentence comments: `EnslavedEnhanced.ini`,
+  `display.ini`, `framecap.ini`, `hudgui.ini` and `hudscale.ini` are grouped logically with every
+  setting commented (existing comments kept where already accurate; new comments for
+  `CommandOffsetX/Y`, `OrbTextDX/Y` and `Width`/`Height`; hudscale's `OverlayIconScale` comment
+  updated for the 0-300 4K reference), and `introskip.ini` stays as-is. `visuals.ini` now gets a
+  full commented first-run template (21 settings in six groups) instead of uncommented key
+  writes; it also includes the hidden `ShadowBias`/`ShadowSlopeBias` keys at their existing 0.0
+  defaults. No default values changed.
 - **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
   (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
   subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,

@@ -711,6 +711,7 @@ const char* kDefaultIni =
     "GuardFps=60\r\n"
     "; The cutscene that opens the dangerous window.\r\n"
     "ArmMovie=ReleaseClamp1.bik\r\n"
+    "\r\n"
     "; The guard releases when the FOV moves by at least this many degrees and the camera jumps DisarmCameraDelta units in one frame.\r\n"
     "DisarmFovDelta=2\r\n"
     "; The camera jump in world units that, with the FOV jump, ends the guard.\r\n"

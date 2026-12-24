@@ -87,7 +87,6 @@ const char kDefaultIni[] =
     "[Core]\r\n"
     "; Master switch: 0 starts the game exactly as Steam delivers it.\r\n"
     "Enabled=1\r\n"
-    "\r\n"
     "; Load the .asi plugins in EnslavedEnhanced\\plugins.\r\n"
     "Plugins=1\r\n"
     "\r\n"
@@ -96,15 +95,14 @@ const char kDefaultIni[] =
     "\r\n"
     "; Unlock the retail debug menu (Backspace+Escape, Back+Start, Select+Start) and console (~); 0 keeps them locked.\r\n"
     "DebugMenu=0\r\n"
+    "; Diagnostic: log the perspective-matrix builders; 0 for normal play.\r\n"
+    "MenuProbe=0\r\n"
     "\r\n"
     "; 1 = 16:9 frontend capture; 0 keeps the retail stretched look (hudscale owns the tuned capture here).\r\n"
     "MenuAspect=0\r\n"
     "\r\n"
     "; Allow plugins on an unrecognised game build; leave 0 because a wrong scan can patch the wrong bytes.\r\n"
-    "AllowUnsupportedBuild=0\r\n"
-    "\r\n"
-    "; Diagnostic: log the perspective-matrix builders; 0 for normal play.\r\n"
-    "MenuProbe=0\r\n";
+    "AllowUnsupportedBuild=0\r\n";
 
 void WriteDefaultIniIfMissing(const std::string& iniPath) {
     if (FileExists(iniPath)) {

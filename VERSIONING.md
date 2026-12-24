@@ -59,5 +59,6 @@ loader/plugin API, the ini keys, and the supported game build.
   at 4K as everywhere else (F-283; the interim F-282 4K pin was removed after owner clarification). The earlier F-279 21:9 variant using `canvasH / 1600`
   for the recorded 3840x1600 look was superseded the same day and is kept in the docs as history.
   The old measured per-resolution tables (16:10 800p 138%, 21:9 136/215/290) are superseded and
-  the locator ring is height-proportional on every aspect. No loader API, shader or ini-contract
-  breaking changes.
+  the locator ring is height-proportional on every aspect. The shipped default INI templates
+  were reorganised with one-sentence comments for every setting (`visuals.ini` now gets a
+  commented first-run template; F-284). No loader API, shader or ini-contract breaking changes.
