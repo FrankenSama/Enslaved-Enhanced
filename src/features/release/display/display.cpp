@@ -5265,20 +5265,25 @@ const char* kDefaultIni =
     "[Display]\r\n"
     "; Master switch: 0 leaves the game's display settings untouched.\r\n"
     "Enabled=1\r\n"
-    "\r\n"
     "; 1 = pick the monitor's current 16:9/16:10/21:9 mode at startup; 0 = use Width/Height below.\r\n"
     "AutoResolution=1\r\n"
     "\r\n"
-    "; Render size in pixels; 0 = the game's choice, and ignored when AutoResolution=1.\r\n"
+    "; Render width in pixels; 0 = the game's choice and ignored when AutoResolution=1.\r\n"
     "Width=0\r\n"
+    "; Render height in pixels; 0 = the game's choice and ignored when AutoResolution=1.\r\n"
     "Height=0\r\n"
-    "\r\n"
     "; -1 = as the game asked, 0 = windowed, 1 = fullscreen.\r\n"
     "Fullscreen=-1\r\n"
-    "\r\n"
     "; 1 = borderless window covering the monitor; only used when Fullscreen=0.\r\n"
     "Borderless=0\r\n"
-    "\r\n"
+    "; Fullscreen refresh rate in Hz; 0 = let Direct3D pick.\r\n"
+    "RefreshHz=0\r\n"
+    "; 1 = if the fullscreen size is unavailable, use a borderless window at that render size.\r\n"
+    "BorderlessFallback=1\r\n"
+    "; 1 = keep the chosen size when the game asks for the desktop mode on level loads.\r\n"
+    "KeepResolutionOnReset=1\r\n"
+    "; 1 = rewrite the engine's own resize request to the size above so world and HUD stay in sync.\r\n"
+    "KeepEngineSize=1\r\n"
     "; 0 = no vertical sync, 1 = on; the game's own VSync row is ignored.\r\n"
     "VSync=0\r\n"
     "\r\n"
@@ -5289,55 +5294,31 @@ const char* kDefaultIni =
     "; The world renders to an offscreen target, so this only affects the HUD path;\r\n"
     "; the Visuals tab's MSAA value is the one that anti-aliases the scene.\r\n"
     "MSAA=0\r\n"
-    "\r\n"
-    "; 1 = update the water reflection every frame; 0 = the game's stock 40 Hz capture cadence.\r\n"
+    "\r\n"    "; 1 = update the water reflection every frame; 0 = the game's stock 40 Hz capture cadence.\r\n"
     "WaterReflectionUnlock=1\r\n"
-    "\r\n"
     "; Square water reflection target resolution: 256 = stock, 512, 1024 or 2048.\r\n"
     "WaterReflectionResolution=1024\r\n"
-    "\r\n"
     "; 1 = 10-bit SDR backbuffer (A2R10G10B10) in windowed/borderless mode (default); 0 = stock 8-bit.\r\n"
     "TenBitOutput=1\r\n"
-    "\r\n"
     "; 1 = keep foliage-family meshes visible at all distances (default); 0 = stock per-mesh draw distances.\r\n"
     "FoliageUncull=1\r\n"
-    "\r\n"
     "; 1 = keep Massive LOD buildings in their high-detail form at all distances (default); 0 = stock distance swaps.\r\n"
     "MassiveLodHighDetail=1\r\n"
-    "\r\n"
     "; 1 = fix the overbright D3D10 HUD by compositing the canvas pass in LDR (default); 0 = stock D3D10 HUD path.\r\n"
     "D3D10HudFix=1\r\n"
-    "\r\n"
     "; Cap the native D3D10 renderer's MSAA sample count: 1 = off/fastest (default), 2/4/8 = cap, 0 = engine stock.\r\n"
     "D3D10MaxMsaa=1\r\n"
     "\r\n"
-    "\r\n"
     "; 1 = Hor+ field of view on screens wider than 16:9; 0 = the game's own FOV.\r\n"
     "FovMode=1\r\n"
-    "\r\n"
     "; Percent of the calculated FOV widening (100 = full Hor+).\r\n"
     "FovStrength=100\r\n"
-    "\r\n"
     "; Maximum mapped FOV in degrees; 90 keeps the speed effect out of the fisheye range.\r\n"
     "FovMax=90\r\n"
-    "\r\n"
     "; Fixed FOV in degrees; 0 = use the live Hor+ map (positive is a diagnostic override).\r\n"
     "FovFixed=0\r\n"
-    "\r\n"
     "; Nominal FOV for the log line; the live value is read from the game.\r\n"
-    "BaseFov=65\r\n"
-    "\r\n"
-    "; Fullscreen refresh rate in Hz; 0 = let Direct3D pick.\r\n"
-    "RefreshHz=0\r\n"
-    "\r\n"
-    "; 1 = if the fullscreen size is unavailable, use a borderless window at that render size.\r\n"
-    "BorderlessFallback=1\r\n"
-    "\r\n"
-    "; 1 = keep the chosen size when the game asks for the desktop mode on level loads.\r\n"
-    "KeepResolutionOnReset=1\r\n"
-    "\r\n"
-    "; 1 = rewrite the engine's own resize request to the size above so world and HUD stay in sync.\r\n"
-    "KeepEngineSize=1\r\n";
+    "BaseFov=65\r\n";
 
 void WriteDefaultIniIfMissing(const std::string& path) {
     if (path.empty()) {
@@ -5356,6 +5337,102 @@ void WriteDefaultIniIfMissing(const std::string& path) {
     WriteFile(file, kDefaultIni, (DWORD)strlen(kDefaultIni), &written, NULL);
     CloseHandle(file);
     Log(EE_LEVEL_INFO, "display: wrote the default settings to %s", path.c_str());
+}
+
+const char* kDefaultVisualsIni =
+    "; Enslaved Enhanced - visual effects\r\n"
+    "; Edited by the F10 Visuals tab; delete this file to restore these defaults.\r\n"
+    "\r\n"
+    "[Visuals]\r\n"
+    "; 1 = enable the GT7 tonemapper; 0 = use the game's own tonemap.\r\n"
+    "TonemapEnabled=1\r\n"
+    "; Strength of the GT7 tonemapper, 0.00-1.00.\r\n"
+    "TonemapStrength=0.5\r\n"
+    "; Colour saturation multiplier, 0.50-2.00.\r\n"
+    "Saturation=1.05\r\n"
+    "\r\n"
+    "; Internal render resolution as a percent of output pixels, 100-400 (applies on the next launch).\r\n"
+    "Supersampling=100\r\n"
+    "; Offscreen world MSAA sample count: 0 = off, 2/4/8 = samples (experimental; enabling needs a restart).\r\n"
+    "MSAA=0\r\n"
+    "\r\n"
+    "; 1 = enable the bloom pass; 0 = off.\r\n"
+    "Bloom=1\r\n"
+    "; Brightness threshold where bloom starts, 0.50-4.00.\r\n"
+    "BloomThreshold=1.15\r\n"
+    "; Soft-knee width of the bloom threshold, 0.05-3.00.\r\n"
+    "BloomKnee=0.8\r\n"
+    "; Karis-average weighting for bloom, 0.00-1.00.\r\n"
+    "BloomKaris=1.0\r\n"
+    "; Bloom brightness multiplier, 0.00-2.00.\r\n"
+    "BloomStrength=1.0\r\n"
+    "\r\n"
+    "; Strength of the motion-blur replacement, 0.00-2.00 (active while the in-game MOTION BLUR option is on).\r\n"
+    "MotionBlurStrength=1.0\r\n"
+    "; Depth cutoff in world units for the motion-blur depth guard, 1-1000.\r\n"
+    "MotionBlurDepth=60\r\n"
+    "; 1 = force static/camera motion into the blur (hidden tuning); 0 = normal.\r\n"
+    "MotionForceCamera=0\r\n"
+    "; 1 = show the motion-blur debug depth view; 0 = off.\r\n"
+    "MotionDebug=0\r\n"
+    "; Shutter angle in degrees, 0-360, controlling motion-blur length.\r\n"
+    "MotionShutterAngle=180\r\n"
+    "; Motion-blur sample jitter amount, 0.00-1.00.\r\n"
+    "MotionBlurJitter=1.0\r\n"
+    "; Maximum motion-blur offset as a fraction of the screen, 0.001-0.100.\r\n"
+    "MotionBlurMaxUV=0.02\r\n"
+    "\r\n"
+    "; Global texture LOD bias, -3.0-1.0 (negative is sharper).\r\n"
+    "MipBias=0.0\r\n"
+    "; Model LOD bias, -3 highest detail to +3 lowest (0 = stock).\r\n"
+    "ModelLodBias=0\r\n"
+    "\r\n"
+    "; Hidden shadow depth bias at receiver lookups, 0.0-0.2.\r\n"
+    "ShadowBias=0.0\r\n"
+    "; Hidden shadow slope-scaled bias at receiver lookups, 0.0-8.0.\r\n"
+    "ShadowSlopeBias=0.0\r\n"
+    "; Hidden D3D10 shadow PCF disk radius in shadow-map texels, 0-20 (0 = shader default 10.0).\r\n"
+    "ShadowRadius=10.0\r\n"
+    "; 1 = D3D10 shadow-mask 3x3 denoise pass on; 0 = off (read-only hidden key).\r\n"
+    "ShadowDenoise=1\r\n"
+    "; Hidden post-tonemap unsharp-mask amount, 0.0-1.0.\r\n"
+    "Sharpen=0.0\r\n"
+    "\r\n"
+    "; Hidden D3D10 Specular AA strength, 0.0-1.0.\r\n"
+    "SpecularAAStrength=0.5\r\n"
+    "; Hidden D3D10 Specular AA variance scale, 0.0-512.0.\r\n"
+    "SpecularAAVariance=64.0\r\n"
+    "\r\n"
+    "; 1 = enable PCSS soft shadows on the D3D10 renderer; 0 = fixed-radius PCF.\r\n"
+    "ShadowPCSS=1\r\n"
+    "; PCSS penumbra width per unit of receiver-blocker depth difference, 200-4000.\r\n"
+    "ShadowPCSSScale=1600.0\r\n"
+    "; PCSS minimum filter radius in shadow-map texels, 1-16.\r\n"
+    "ShadowPCSSMinRadius=6.0\r\n"
+    "; PCSS maximum filter radius in shadow-map texels, 8-32 (keep near 18 with 32 taps).\r\n"
+    "ShadowPCSSMaxRadius=18.0\r\n"
+    "; PCSS blocker-search disk radius in shadow-map texels, 4-32.\r\n"
+    "ShadowPCSSSearchRadius=18.0\r\n";
+
+void WriteDefaultVisualsIniIfMissing(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        Log(EE_LEVEL_WARN, "display: could not write %s", path.c_str());
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(file, kDefaultVisualsIni,
+              (DWORD)strlen(kDefaultVisualsIni), &written, NULL);
+    CloseHandle(file);
+    Log(EE_LEVEL_INFO, "display: wrote the default visual settings to %s",
+        path.c_str());
 }
 
 void LoadSettings(const std::string& path) {
@@ -5611,64 +5688,7 @@ extern "C" __declspec(dllexport) int __cdecl EEPluginInitialize(const EELoaderAp
 
     g_visualsIniPath =
         directory.empty() ? std::string() : directory + "\\visuals.ini";
-    if (!g_visualsIniPath.empty() &&
-        GetFileAttributesA(g_visualsIniPath.c_str()) ==
-            INVALID_FILE_ATTRIBUTES) {
-        WritePrivateProfileStringA("Visuals", "TonemapEnabled", "1",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "TonemapStrength", "0.5",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "Saturation", "1.05",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MSAA", "0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "Supersampling", "100",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "Bloom", "1",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "BloomThreshold", "1.15",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "BloomKnee", "0.8",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "BloomKaris", "1.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "BloomStrength", "1.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionBlurStrength", "1.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionBlurDepth", "60",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionForceCamera", "0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionDebug", "0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionShutterAngle", "180",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionBlurJitter", "1.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MotionBlurMaxUV", "0.02",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "MipBias", "0.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ModelLodBias", "0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "Sharpen", "0.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "SpecularAAStrength", "0.5",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "SpecularAAVariance", "64.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ShadowPCSS", "1",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ShadowPCSSScale", "1600.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ShadowPCSSMinRadius", "6.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ShadowPCSSMaxRadius", "18.0",
-                                   g_visualsIniPath.c_str());
-        WritePrivateProfileStringA("Visuals", "ShadowPCSSSearchRadius", "18.0",
-                                   g_visualsIniPath.c_str());
-    }
+    WriteDefaultVisualsIniIfMissing(g_visualsIniPath);
     ReadVisualsIni();
     Log(EE_LEVEL_INFO,
         "display: visuals: tonemap=%d strength=%.2f saturation=%.2f msaa=%u "

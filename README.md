@@ -7,12 +7,16 @@ Quality-of-life plugin for **Enslaved: Odyssey to the West**
 - **Proper Resolution Scaling**: the in-game menu is inert, but with the patch you can render at any 16:9, 16:10 (Steam Deck) or 21:9 resolutions
 - **Borderless Window**: Lets you play at render resolutions above your supported monitor screen (and it's honestly the better option)
 - **16:10 (Steam Deck) & Ultrawide 21:9 Support**: 16:10 keeps the original hor FOV and gains vert+ view; 21:9 uses a Hor+ field of view mapped from the game's original value.
-- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider, 10-bit SDR output, every-frame 1024x1024 water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
+- **Visual Stack**: GT7 tonemapper + dither, 16-sample bloom, high-quality motion-blur, rotated PCF shadows + denoise, reshaded material lighting, specular AA, SSAA, Texture LOD bias slider, 10-bit SDR output, higher quality water reflections, foliage/Massive-LOD distance fixes and a Model LOD bias slider
 - **HUD Scaling fixes, Hide HUD, Text Scaling (including subtitles)**
 - **VSync Toggle** 
 - **Framerate Cap** (Automatically caps the frame rate around Chapter 13 where Pigsy can stall above 60 FPS)
 - **RTSS-Style Front-Edge Sync Framerate Limiter** (flat frametimes at the cost of some minor latency; similar to console game's smoothness)
-- **F10 / L3+R3 Settings panel**
+- **F10 / L3+R3 Settings panel**, localized in 11 languages: English, Español, Français, Deutsch,
+  Italiano, Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski and Русский (automatic
+  Windows language detection or a selector on the Panel tab; panel only - the game's text and
+  subtitles are unchanged)
+- **Check for updates** button on the Panel tab (queries the latest GitHub release and links to it)
 - **Startup logos skip**
 - **Optional debug menu**
 
@@ -64,6 +68,8 @@ An existing `.ini` is never overwritten by an update; delete one and the next la
 with the current defaults. The patch writes `EnslavedEnhanced\EnslavedEnhanced.log` and keeps the
 previous run as `EnslavedEnhanced.log.previous.log`. For a support report, attach both logs and the
 relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** buttons get you there.
+The panel language is stored in `hudgui.ini` as `[Panel] Language=auto|en|es|fr|de|it|pt-BR|cs|hu|id|pl|ru`
+(`auto` follows the Windows display language).
 
 ## Notes and known limitations
 
@@ -90,6 +96,7 @@ relevant `.ini`. The Panel page's **Open log folder** and **Copy log path** butt
 - **FrankenSama** - project and tuning.
 - **Dear ImGui 1.93.1** - MIT; bundled with its licence; see `THIRD-PARTY-NOTICES.md`.
 - Everything else is original work, MIT licensed; see `LICENSE`.
+- Not affiliated with or endorsed by Bandai Namco or Ninja Theory.
 
 ## Disclaimer
 

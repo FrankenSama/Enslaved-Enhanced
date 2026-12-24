@@ -5,7 +5,7 @@
 
 #define EE_PRODUCT_NAME  "Enslaved Enhanced"
 #define EE_LOADER_ROLE   "loader (dinput8 proxy)"
-#define EE_VERSION       "0.5.0"
+#define EE_VERSION       "0.5.1"
 #define EE_BUILD_DATE    __DATE__ " " __TIME__
 
 #endif /* EE_VERSION_H */

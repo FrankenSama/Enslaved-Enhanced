@@ -5,7 +5,7 @@ All notable changes to this project. The format follows Keep a Changelog; versio
 
 ## [Unreleased - DXVK edition] - 2026-12-20
 
-Unreleased **DXVK edition** line. Since 2026-12-19 it is intentionally based on the game's native **D3D10** renderer (`AllowD3D10=True` / `-d3d10`) running through **DXVK 3.2 x32** (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) to Vulkan, with the DX9-edition feature set ported to D3D10. It is not a public release; the shipped main build is 0.5.0 (D3D9/D3D10 native).
+Unreleased **DXVK edition** line. Since 2026-12-19 it is intentionally based on the game's native **D3D10** renderer (`AllowD3D10=True` / `-d3d10`) running through **DXVK 3.2 x32** (`dxgi.dll`, `d3d10core.dll`, `d3d11.dll`) to Vulkan, with the DX9-edition feature set ported to D3D10. It is not a public release; the shipped main build is 0.5.1 (D3D9/D3D10 native).
 
 ### D3D10 renderer base and shell port (2026-12-19/20)
 
@@ -35,14 +35,147 @@ Unreleased **DXVK edition** line. Since 2026-12-19 it is intentionally based on 
 - Backported all main DX9 work through **0.5.0** (`7dc09e1`): GT7 tonemap/bloom/motion-blur replacement/PCF shadows/reshaded lighting/SSAA, 16:10 and Steam Deck support, the redesigned F10 panel with gamepad control, front-edge frame limiter, every-frame 1024x1024 water reflections, 10-bit SDR output, foliage uncull, Massive-LOD high-detail buildings, Model LOD bias slider, 800p fixes, debug console, frame-rate unlock seeding and the native **D3D10 HUD fix** (`AllowD3D10` left to the player, `D3D10HudFix=1`).
 - Kept the DXVK-only paths on top of main: offscreen world **MSAA** (2x/4x/8x via D3D9 render-target substitution, DXVK Vulkan interop colour/depth resolve and the Visuals-tab MSAA setting; F-206/F-218 - experimental, not shippable as the general AA path, SSAA remains the chosen path), `Display MSAA` swap-chain knob, and the DXVK windowed presentation fix (`SWAPEFFECT_COPY -> DISCARD`; F-207).
 - Removed the diagnostic `Clear` hook from `display.asi` (investigation-only logging).
+- **v0.5.1 main features and hardening ported to the DXVK edition (2026-12-24):** brought over
+  the F-273..F-285 line: panel UI localization in 11 languages (including the DXVK-only MSAA/
+  PCSS Visuals strings), Panel-tab Check for updates, 16:9/16:10/21:9 command-icon height
+  formulas with the 4K default/editable icons, recorded 4K HUD reference defaults, the
+  reorganised commented default INI templates (the visuals.ini template includes the DXVK keys),
+  version 0.5.1, and the plain-text README-only release policy for main packaging.
 
 ### Kept/Removed from the DXVK line
 
 - Shadow tuning stays locked at `ShadowFilterRadius=10`, `ShadowDepthBias=0.1`, `ShadowFilterQualityBias=8`, `MaxShadowResolution=2048`, `ShadowTexelsPerPixel=2.0` (F-195, owner-approved).
 - The upscaler / DLAA / TAA track, contact shadows, in-mod AO and in-mod CMAA remain removed; ReShade CMAA2/MXAO are the AA/AO paths. DXVK interop types live in `src/core/dxvk_interop.h`.
 - Known DXVK-line parked items: `TEXTUREGROUP_World/WorldNormalMap LODBias=0` crashes the build; keep the stock values.
+## [0.5.1] - 2026-12-24
 
+### Added
 
+- **Panel localization (i18n) - 11 languages: English, Español, Français, Deutsch, Italiano,
+  Português (Brasil), Čeština, Magyar, Bahasa Indonesia, Polski, Русский.** The F10 panel UI
+  ships with eleven languages. English source strings are the lookup keys with per-language
+  tables (`src/features/release/hudgui/hudgui_i18n.inl`); a missing or empty entry falls back to
+  English. The Panel tab gains **Language > Panel language** with "Automatic (Windows display
+  language)" or an explicit choice; the selection is saved immediately as
+  `[Panel] Language=auto|en|es|fr|de|it|pt-BR|cs|hu|id|pl|ru` in `hudgui.ini`. All panel tabs,
+  hints, toolbar, sidebar, statistics box and status messages are translated. The feature is
+  **panel-only**: the game's own text, menus and subtitles are not changed. The embedded vector
+  font is merged with the Windows UI font for accented/Cyrillic glyphs, and the toolbar Close
+  button auto-sizes so longer translated labels (for example German "Schließen") are not
+  clipped.
+- **Check for updates (Panel tab).** A new **Updates** section shows the installed version and a
+  **Check for updates** button. It queries the latest GitHub release
+  (`FrankenSama/EnslavedEnhanced/releases/latest`) on a short-lived worker thread with WinHTTP so
+  the render loop never blocks, then reports "No newer release found (latest on GitHub: ...)" or
+  "Update available: ... (you have v...)" with an **Open release page** button; network, HTTP and
+  parse failures show a localized error. Nothing is requested unless the button is pressed; each
+  result is written to `EnslavedEnhanced.log`.
+- Version bumped to **0.5.1** (`src/loader/version.h`; loader log and panel show 0.5.1).
+
+- **Recorded 4K HUD reference values (F-276/F-281).** The owner's tuned 4K `hudscale.ini` values
+  are kept as the HUD reference baseline (HUD 92%, bars 68/-3/-7, status 81, ring 70 at -12/-19,
+  icons 300, orb text 50/39, subtitles 130, UI 100, menu 750/45; snapshot in
+  `research/artifacts/hudscale-locks-20261223/hudscale_16x9_4k.ini`). They are the visual
+  reference for the command-icon height formulas and the defaults written to a fresh `hudscale.ini`;
+  every resolution, including 3840x2160, stays editable in the F10 HUD tab and `hudscale.ini`.
+  (An earlier F-276 iteration locked the 4K HUD tab read-only; removed in F-281 because locking
+  4K is an accessibility regression.)
+
+### Changed
+
+- **16:9 locator ring / command icon consistency (F-277).** `hudscale.asi` now scales the
+  command-icon percentage by `canvasH / 2160` on 16:9 canvases (`canvasW * 9 == canvasH * 16`),
+  so the recorded 4K value `OverlayIconScale=300` becomes 200 at 1440p, 150 at 1080p and 100 at
+  720p. Command icons arrive as a fixed ~153.5 px engine tile, so before this they were 64% of
+  screen height at 720p vs 21% at 4K; now all four 16:9 resolutions keep the same 21.32% ratio.
+  The locator ring already scaled with canvas height and used normalized placement; the live
+  `OverlayScale` was aligned to the recorded 16:9 4K value 70. Verified full-zoom at
+  720p/1080p/1440p/4K: ring 87.4% of height and same normalized position, icons 21.3% of height,
+  0 errors.
+- **16:10 locator ring / command icon consistency (F-278).** The same `canvasH / 2160` height
+  formula now also applies to exact 16:10 canvases (`canvasW * 10 == canvasH * 16`), so the
+  recorded 4K `OverlayIconScale=300` becomes 111% at 800p, 167% at 1200p, 222% at 1600p and 333%
+  at 2400p, keeping the same 21.32% icon-to-height ratio as 16:9 at every 16:10 resolution. The
+  locator ring was already height-proportional and normalized on 16:10 at `OverlayScale=70`, so
+  no ring change was needed. The old 800p 138% special case (F-235) is superseded: AutoResolution,
+  the F10 Display 800p (16:10) preset, Reset HUD to established defaults and the localized hint
+  now use the shared 16:9/16:10 value 300 (the 21:9 per-resolution table follows in F-279 below). Verified
+  full-zoom at 800p/1200p/1600p: command icons 9.6% of height (same as 16:9 9.5-9.7%), ring
+  visible band 64.4-65.1% of height and same normalized position, 0 errors; 16:9 1080p regression
+  check unchanged.
+- **21:9 locator ring / command icon consistency (F-279).** The height formula now also covers
+  21:9 ultrawide canvases (aspect >= 2.1), anchored on the recorded 3840x1600 reference:
+  effective icon scale = configured `OverlayIconScale` x `canvasH / 1600`, so the stored 300
+  becomes 135% at 1680x720, 202.5% at 2560x1080, 270% at 3440x1440 and 300% at 3840x1600,
+  keeping the 3840x1600 icon-to-height ratio (28.78% tile, ~12.8% visible circle) identical at
+  every 21:9 resolution. The old F-168 measured per-resolution table (136/215/290/300) is
+  superseded: AutoResolution and the F10 Display 21:9 preset buttons now write 300 for every
+  preset, and the locator ring was already height-proportional and normalized at
+  `OverlayScale=70`. Verified full-zoom at 1680x720/2560x1080/3440x1440 windowed and 3840x1600 on
+  the native 3840x1600 desktop mode: icons 12.78/12.96/12.93/12.82% of height, ring visible band
+  63.9-65.2% of height and same normalized placement as 16:9/16:10, 0 errors; 16:9 1080p
+  regression unchanged (9.61%H, 150% effective). 21:9 initially kept its own 3840x1600-confirmed
+  look; superseded the same day by F-280 below.
+- **21:9 locator ring / command icon consistency (F-280, owner-approved default).** Owner asked
+  to try matching the smaller 4K 16:9 look on 21:9 and approved it as the new default. The 21:9
+  branch uses `canvasH / 2160` like 16:9/16:10 (stored 300 becomes 100% at 1680x720, 150% at
+  2560x1080, 200% at 3440x1440, 222.2% at 3840x1600), so 21:9 command icons are 21.32% of screen
+  height (visible circle 9.49-9.61%H) and visually match 16:9/16:10. Verified full-zoom at all
+  four 21:9 sizes including native 3840x1600: icons 9.61/9.58/9.56/9.49%H, ring unchanged (visible
+  band 63.6-65.3%H, same normalized placement), 0 errors; 16:9 1080p regression unchanged. The
+  F-279 3840x1600 reference (`canvasH / 1600`) remains documented as the historical alternative.
+- **4K command-icon default 300%, fully editable (F-283).** 300% remains the default
+  command-icon size at 4K and on every preset (`hudscale.ini` template, fallback defaults, F10
+  Display presets and Reset HUD defaults all use 300), and the F10 `Command icon %` slider stays
+  enabled at 4K so custom values are honoured: at 3840x2160 the height formula (`canvasH / 2160`)
+  leaves the stored value unchanged, so stored 200% renders at 200% (visible wrench icon 136.7 px
+  / 6.33%H) and stored 300% renders at 300% (205.1 px / 9.49%H). (An interim F-282 iteration
+  pinned 4K icons to 300% and disabled the slider; removed after owner clarified 300% should be
+  the default, not a lock.) Verified at 4K with F10 slider edit 200% -> 159% written live and
+  reloaded (`command icons 159%`), 0 errors.
+- **Shipped INI templates reorganised and commented (F-284).** The default `.ini` files written on
+  a fresh install were reviewed for layout and one-sentence comments: `EnslavedEnhanced.ini`,
+  `display.ini`, `framecap.ini`, `hudgui.ini` and `hudscale.ini` are grouped logically with every
+  setting commented (existing comments kept where already accurate; new comments for
+  `CommandOffsetX/Y`, `OrbTextDX/Y` and `Width`/`Height`; hudscale's `OverlayIconScale` comment
+  updated for the 0-300 4K reference), and `introskip.ini` stays as-is. `visuals.ini` now gets a
+  full commented first-run template (21 settings in six groups) instead of uncommented key
+  writes; it also includes the hidden `ShadowBias`/`ShadowSlopeBias` keys at their existing 0.0
+  defaults. No default values changed.
+- **Release packaging: single plain-text README (F-285).** From 0.5.1 onward the release folder and
+  zip ship documentation as a single Notepad-friendly plain-text `README.txt`
+  (`docs/RELEASE_README.txt`, ASCII with CRLF line endings, no Markdown). `INSTALL.txt`,
+  `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt` and `VERSION.txt` are no longer included;
+  `tools\build\package.ps1` enforces their absence and the payload is only `dinput8.dll`, the five
+  plugins, the shader blobs, `uninstall.bat` and `README.txt`. Install/uninstall instructions now
+  live in the README. Release package: `release\EnslavedEnhanced-0.5.1.zip` 1,197,826 B
+  `097908C2F6AF771EB7DC742E3712028CC1C8958F054198CCBDC844799F95679E`.
+- **Resolution / aspect-ratio hardening pass.** Checked title/menu text, the full gameplay HUD
+  (health/shield bars and glyphs, Trip's Status/locator ring, orb counter and HUD text),
+  subtitles and the F10 panel across the 16:9 (720p, 1080p, 1440p, 4K), 16:10 (800p, 1200p,
+  1600p; the 2400p preset stays for 2400p monitors) and 21:9 (720p, 1080p, 1440p, 1600p - the
+  3840x1600 preset verified on a native 3840x1600 desktop mode) presets. Height-based UI/HUD
+  scaling, frontend centering and subtitle centering held at every tested size/aspect; no
+  scaling-formula or shader regression was found. Evidence: `docs/4K_VERIFICATION.md` and
+  `research/artifacts/v051-hardening-20261222/`.
+- Build script passes `/utf-8` to MSVC so the UTF-8 translation table compiles cleanly.
+
+### Fixed
+
+- **4K HUD customisation unlocked (F-281).** Removed the F-276 3840x2160 locked-profile override
+  and the read-only HUD tab at 4K: `hudscale.asi` no longer applies a hard-coded profile on top
+  of `hudscale.ini`, `hudgui.asi` enables the HUD tab at every resolution, and
+  `hud_profiles.h` is removed. All resolutions including 4K are editable again (300% is the
+  default command-icon size at 4K, and the slider remains editable there); the recorded 4K
+  values remain the reference defaults/formula baseline. Verified at 3840x2160 with a modified
+  `hudscale.ini` (HUD 80%, glyph 50%, ring 99%, icon 200%): custom values shown and editable in
+  F10, a slider edit 80 -> 154 written live (`settings reloaded ... HUD 154%, icons 50%,
+  ring 99%, command icons 200%`), custom icon 200% rendering 136.6 px visible (2/3 of the 300%
+  reference), 0 errors; 1080p regression unchanged (150% effective).
+- **Toolbar Close button clipping in longer translations.** The fixed-width Close button now
+  widens to fit the translated label plus padding (fixes the clipped "Schließen" in German).
+- **Language dropdown popup height.** Combo popups now size to their item count, so the
+  12-entry panel language list (Automatic + 11 languages) is visible at once without scrolling.
 ## [0.5.0] - 2026-12-19
 
 ### Added

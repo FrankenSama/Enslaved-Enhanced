@@ -52,6 +52,8 @@ namespace {
 const EELoaderApi* g_api = NULL;
 std::string g_iniPath;
 
+bool CanvasSize(void* canvas, unsigned* width, unsigned* height);
+
 /* Offsets in the 0x170-byte UMKHUDWidget object (exp-021, confirmed live in
    F-056). */
 const uintptr_t kOffParentWidget  = 0x50;
@@ -1611,16 +1613,18 @@ const char* kDefaultIni =
     "OverlayOffsetX=-12\r\n"
     "; Ring shift, percent of the screen height (-19 is the PS3 position).\r\n"
     "OverlayOffsetY=-19\r\n"
-    "; Command icons around the ring, percent; 0 follows OverlayScale, max 300.\r\n"
+    "; Command icons around the ring as a 0-300 4K-reference percentage (300 default; 0 follows OverlayScale), scaled by canvas height below 4K and editable at 4K.\r\n"
     "OverlayIconScale=300\r\n"
-    "; Command-wheel icon shift, percent of the screen (0 = authored).\r\n"
+    "; Command-wheel icon shift left/right, percent of the screen (0 = authored).\r\n"
     "CommandOffsetX=0\r\n"
+    "; Command-wheel icon shift up/down, percent of the screen (0 = authored).\r\n"
     "CommandOffsetY=0\r\n"
     "; Aim reticle size, percent of the HUD factor; 0 turns it off.\r\n"
     "ReticleScale=100\r\n"
     "\r\n"
-    "; Orb counter number nudge in design pixels.\r\n"
+    "; Orb counter number nudge left/right in design pixels.\r\n"
     "OrbTextDX=50\r\n"
+    "; Orb counter number nudge up/down in design pixels.\r\n"
     "OrbTextDY=39\r\n"
     "; 1 = hold the counter on screen with DebugOrbValue.\r\n"
     "DebugOrb=0\r\n"
@@ -3396,9 +3400,36 @@ void ScaleTripRadialTile(void* canvas, void* material,
     const float relativeX = (baseX - kTileX) / kTileW;
     const float relativeY = (baseY - kTileY) / kTileH;
 
-    const float iconPct = g_settings.overlayIconScale == 0
-                              ? (float)g_settings.overlayScale
-                              : (float)g_settings.overlayIconScale;
+    float iconPct = g_settings.overlayIconScale == 0
+                        ? (float)g_settings.overlayScale
+                        : (float)g_settings.overlayIconScale;
+    /* Command icons arrive as a fixed ~153.5 px engine tile at every
+       resolution, while the ring scales with the canvas height. Scale the
+       icon percentage by the aspect family's recorded reference height so
+       the stored 300% reference keeps the same icon-to-screen ratio at
+       every resolution. 300% is the default on every preset including 4K,
+       and the slider value stays editable and honoured at 4K too (F-283):
+         16:9 / 16:10 -> canvasH / 2160 (recorded 3840x2160 look; at 4K this
+           is the stored value itself):
+           300% -> 100/150/200/300% at 720p/1080p/1440p/4K,
+           300% -> 111/167/222/333% at 800p/1200p/1600p/2400p
+           (same 21.32% of screen height tile rect);
+         21:9 (aspect >= 2.1) -> canvasH / 2160 as well (owner-approved
+           default, F-280: matches the 4K 16:9 look; the earlier F-279
+           variant used H/1600 for the recorded 3840x1600 look):
+           300% -> 100% at 1680x720, 150% at 2560x1080, 200% at 3440x1440,
+           222.2% at 3840x1600 (same 21.32% of screen height tile rect). */
+    if (canvasW > 0 &&
+        ((unsigned long long)canvasW * 9ull ==
+             (unsigned long long)canvasH * 16ull ||
+         (unsigned long long)canvasW * 10ull ==
+             (unsigned long long)canvasH * 16ull)) {
+        iconPct *= (float)canvasH / 2160.0f;
+    } else if (canvasW > 0 &&
+               (unsigned long long)canvasW * 10ull >=
+                   (unsigned long long)canvasH * 21ull) {
+        iconPct *= (float)canvasH / 2160.0f;
+    }
     /* The incoming icon rect is already in final pixels (153x153 at 21:9), so
        the percentage applies to it directly. Scaling by canvasH/720 here would
        double-scale it and is why the control looked inert. */
